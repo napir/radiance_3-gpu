@@ -28453,6 +28453,89 @@ static void paged_perf(const Plugin& pl, int64_t Q, int64_t CTX, int iters) {
     dfree_all();
 }
 
+/* --perfgemmaattn Q CTX [iters]: Gemma 4 26B-A4B's two prefill attention rows at its geometry and its
+ * int8 cache: the global layers (attn_window_h512_gqa8_i8kv, 2 KV heads, no window) and the sliding ones
+ * (attn_window_h256_gqa2_i8kv, 8 KV heads, window 1024), one sequence whose last Q of CTX tokens are the
+ * queries, causal, scale 1 as the engine passes it. A prefill step is this at Q = the chunk (2048) and
+ * CTX = the tokens so far. Bounded random contents as attn_numeric_case draws them, warm. Besides the
+ * time and the rate (4 head_dim heads FLOPs per visible (query, key) pair), it prints an FNV-1a hash of
+ * one launch's output, so a reworked kernel can be checked byte for byte against this one.
+ * R2D_PERF_ONLY=<row> times that row alone (for a counter run on one kernel). */
+static void gemma_attn_perf(const Plugin& pl, int64_t Q, int64_t CTX, int iters) {
+    if (iters <= 0) iters = 10;
+    if (Q < 1 || CTX < Q) { std::printf("--perfgemmaattn: need 1 <= Q <= CTX\n"); return; }
+    struct Row { const char* name; int64_t hd, gqa, kvh; int window; };
+    const Row rows[] = {
+        { "attn_window_h512_gqa8_i8kv", 512, 8, 2, 0 },
+        { "attn_window_h256_gqa2_i8kv", 256, 2, 8, 1024 },
+    };
+    const int64_t bs = 16, max_blocks = (CTX + bs - 1) / bs;
+    std::printf("Gemma 4 prefill attention, %lld query rows at the end of %lld tokens, int8 cache, "
+                "%d launches each\n", (long long)Q, (long long)CTX, iters);
+    for (const Row& rw : rows) {
+        if (const char* only = std::getenv("R2D_PERF_ONLY"); only && *only && std::strcmp(only, rw.name))
+            continue;
+        dfree_all();
+        const RadKernelInfo* r = find(pl, rw.name);
+        if (!r) { std::printf("  %-28s absent\n", rw.name); continue; }
+        const int64_t hd = rw.hd, q_heads = rw.kvh * rw.gqa, rowe = kvq_row_bytes(hd, 3);
+        double pairs = 0.0;
+        for (int64_t p = CTX - Q; p < CTX; ++p)
+            pairs += (double)(rw.window > 0 ? std::min<int64_t>(p + 1, rw.window) : p + 1);
+        const double flop = 4.0 * (double)hd * (double)q_heads * pairs;
+        std::vector<uint16_t> qh((size_t)(Q * q_heads * hd));
+        for (size_t i = 0; i < qh.size(); ++i) qh[i] = st_rand_bf16(i);
+        const int64_t nelem = max_blocks * rw.kvh * bs * rowe;
+        std::vector<uint8_t> kv((size_t)nelem);
+        kvq_fill_rows(kv, nelem, rowe, hd, 3);
+        void* d_q = dalloc(qh.size() * 2);
+        void* d_kv = dalloc(kv.size());
+        void* d_out = dalloc(qh.size() * 2);
+        if (!d_q || !d_kv || !d_out) { std::printf("  %-28s hipMalloc failed\n", rw.name); continue; }
+        st_memcpy(d_q, qh.data(), qh.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_kv, kv.data(), kv.size(), hipMemcpyHostToDevice);
+        st_memset(d_out, 0, qh.size() * 2);
+        std::vector<RadTensor> ts = {
+            T(d_q,   RAD_BF16, { Q, q_heads, hd }),
+            T(d_kv,  RAD_I8,   { max_blocks, rw.kvh, bs, rowe }),
+            TI32({ 1, max_blocks }, iota_i32(max_blocks)),
+            TI32({ 1 }, rep_i32(1, (int32_t)CTX)),
+            TF32({ 1, rw.kvh }, 1.0f),
+            TF32({ 1, rw.kvh }, 1.0f),
+            T(nullptr, RAD_I32, { 2 }),
+            T(d_out, RAD_BF16, { Q, q_heads, hd }),
+        };
+        absent(ts[6]);
+        std::vector<RadParam> ps = {
+            PI("q_len", Q), PI("head_dim", hd), PI("gqa", rw.gqa), PI("block_size", bs),
+            PI("causal", 1), PI("window", rw.window), PS("q_dtype", "bf16"), PS("kv_dtype", "i8"),
+            PF("scale", 1.0),
+        };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        a.world_size = 1;
+        if (r->scratch) {
+            const int64_t need = r->scratch(&a);
+            if (need > 0) { a.scratch = dalloc((size_t)need); a.scratch_bytes = need; }
+        }
+        const int rc = r->launch(&a, nullptr);
+        if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+            std::printf("  %-28s rc %d\n", rw.name, rc);
+            continue;
+        }
+        std::vector<uint8_t> oh(qh.size() * 2);
+        st_memcpy(oh.data(), d_out, oh.size(), hipMemcpyDeviceToHost);
+        uint64_t hsh = 1469598103934665603ull;
+        for (uint8_t c : oh) { hsh ^= c; hsh *= 1099511628211ull; }
+        const double us = st_time_us([&](int) { r->launch(&a, nullptr); }, iters, nullptr);
+        std::printf("  %-28s %9.3f ms  %7.1f TFLOP/s  out %016llx\n", rw.name, us / 1000.0,
+                    flop / (us * 1e6), (unsigned long long)hsh);
+    }
+    dfree_all();
+}
+
 /* --perfattn M HEADS [iters]: one long non-causal sequence of M rows through the head-128 dense
  * attention at HEADS heads -- attn_dense, and attn_prefix_self without a prefix at bf16 and int8
  * scores -- with q, k and v as columns of one fused projection, as a DiT step issues them. */
@@ -43803,6 +43886,9 @@ static void usage(void) {
                 "  --perfpaged Q CTX [iters]:  the paged prefill attention rows (head 256, gqa 6) at\n"
                 "                       Qwen3.8's TP2 rank, Q query rows ending a CTX-token context,\n"
                 "                       every KV layout.\n"
+                "  --perfgemmaattn Q CTX [iters]:  Gemma 4 26B-A4B's prefill attention rows (head 512\n"
+                "                       gqa 8 global, head 256 gqa 2 window 1024) at the int8 cache, Q\n"
+                "                       query rows ending a CTX-token context, with an output hash.\n"
                 "  --perfattn M HEADS [iters]:  the head-128 dense attention over one M-row\n"
                 "                       sequence: attn_dense and attn_prefix_self without a prefix at\n"
                 "                       bf16 and int8 scores, bf16 and fp8 P.V, and quant_cols_fp8\n"
@@ -43929,6 +44015,8 @@ int main(int argc, char** argv) {
     int attn_it = 5;
     long long pg_q = 0, pg_ctx = 0;
     int pg_it = 10;
+    long long ga_q = 0, ga_ctx = 0;
+    int ga_it = 10;
     int vsa_it = 0;
     bool vsa_local = false;
     const char* video_sec = nullptr;
@@ -44222,6 +44310,11 @@ int main(int argc, char** argv) {
             pg_q = std::strtoll(argv[++i], nullptr, 0);
             pg_ctx = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != '-') pg_it = (int)std::strtol(argv[++i], nullptr, 0);
+        } else if (!std::strcmp(argv[i], "--perfgemmaattn")) {
+            if (i + 2 >= argc) { usage(); return 2; }
+            ga_q = std::strtoll(argv[++i], nullptr, 0);
+            ga_ctx = std::strtoll(argv[++i], nullptr, 0);
+            if (i + 1 < argc && argv[i + 1][0] != '-') ga_it = (int)std::strtol(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--perfattn")) {
             if (i + 2 >= argc) { usage(); return 2; }
             attn_m = std::strtoll(argv[++i], nullptr, 0);
@@ -44269,6 +44362,15 @@ int main(int argc, char** argv) {
         paged_perf(pl, pg_q, pg_ctx, pg_it);
 #else
         skip("paged attention timing", "built without HIP");
+#endif
+        return 0;
+    }
+    if (ga_q > 0 && ga_ctx > 0) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        gemma_attn_perf(pl, ga_q, ga_ctx, ga_it);
+#else
+        skip("Gemma attention timing", "built without HIP");
 #endif
         return 0;
     }
