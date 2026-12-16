@@ -696,9 +696,9 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     __shared__ uint4 s_k[16 * KS / 16];
     __shared__ uint4 s_vt[HD * VS / 16];
     /* The slices' partial scores meet here. Head_dim 128 is one slice -- there is nothing to
-     * exchange -- so the stage costs neither the 16 KiB nor a barrier per key tile there. */
+     * exchange -- so the stage costs no LDS there (its second barrier a tile orders the staging). */
     __shared__ float4 s_x[NS > 1 ? kWWaves * 32 * 2 : 1];
-    __shared__ unsigned s_sc[KV8 == 2 ? 16 : 1];  /* a key's scales: K's f16 low, V's high */
+    __shared__ unsigned s_sc[KV8 == 2 ? 32 : 1];  /* a key's scales: K's f16 low, V's high; two tiles */
     __shared__ int s_scan[kWWaves];
     __shared__ int s_res[2];
 
@@ -775,37 +775,45 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
                                : -__builtin_inff();
     float m = sink, l = (A.sinks && h == 0) ? 1.0f : 0.0f;
 
-    /* ---- the key tiles, one paged block each, prefetched one ahead through registers */
+    /* ---- the key tiles, one paged block each. K and V are staged half a tile apart so a tile
+     * takes two barriers, not three: tile t+1's K goes to LDS right after tile t's scores (no wave
+     * reads K(t) past them) and tile t's V right after tile t-1's P.V. Each is prefetched through
+     * registers about a tile ahead of its LDS write. The arithmetic and its order are unchanged. */
     w4_t pk[KPT], pv[VPT][2];
     const w4_t zero4 = {0u, 0u, 0u, 0u};
     unsigned psc = 0u;
-    bool pre_ok = false;
-    auto fetch = [&](int kt) __attribute__((always_inline)) {
+    bool pk_ok = false, pv_ok = false, tok_k = false;
+    auto base_of = [&](int kt, bool& ok) __attribute__((always_inline)) {
         const int k0 = lo_a + kt * 16, lb = k0 >> 4;
         int blk = -1;
         if (lb < A.max_blocks && k0 < hi) blk = A.bt[(long long)s * A.bt_rs + lb];
-        pre_ok = blk >= 0;
+        ok = blk >= 0;
         /* never a null: see the scalar kernel's fetch */
-        const unsigned char* base =
-            A.kv + ((long long)(blk >= 0 ? blk : 0) * A.kv_sb + (long long)kh * A.kv_sh) * ESZ;
+        return A.kv + ((long long)(blk >= 0 ? blk : 0) * A.kv_sb + (long long)kh * A.kv_sh) * ESZ;
+    };
+    auto fetch_k = [&](int kt) __attribute__((always_inline)) {
+        const unsigned char* base = base_of(kt, pk_ok);
 #pragma unroll
         for (int j = 0; j < KPT; ++j) {
             const int idx = tid + j * kWThreads;
             pk[j] = zero4;
-            if (pre_ok && idx < NKI) {
+            if (pk_ok && idx < NKI) {
                 const int key = idx / NCH, ch = idx - key * NCH;
                 pk[j] = *(const w4_t*)(base + key * SLOT + ch * 16);
             }
         }
         if constexpr (KV8 == 2) {
             psc = 0u;
-            if (pre_ok && tid < 16) psc = *(const unsigned*)(base + tid * SLOT + 2 * HD);
+            if (pk_ok && tid < 16) psc = *(const unsigned*)(base + tid * SLOT + 2 * HD);
         }
+    };
+    auto fetch_v = [&](int kt) __attribute__((always_inline)) {
+        const unsigned char* base = base_of(kt, pv_ok);
 #pragma unroll
         for (int j = 0; j < VPT; ++j) {
             const int idx = tid + j * kWThreads;
             pv[j][0] = pv[j][1] = zero4;
-            if (pre_ok && idx < NVI) {
+            if (pv_ok && idx < NVI) {
                 const int kp = idx & 7, ch = idx >> 3;
                 const unsigned char* v0 = base + (2 * kp) * SLOT + HD * ESZ + ch * 16;
                 pv[j][0] = *(const w4_t*)v0;
@@ -816,12 +824,11 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
 
     unsigned char* kb = (unsigned char*)s_k;
     unsigned char* vb = (unsigned char*)s_vt;
-    if (nkt > 0) fetch(0);
-    for (int kt = 0; kt < nkt; ++kt) {
+    /* K(kt) and its scales (into the half of s_sc kt's parity picks) from pk */
+    auto put_k = [&](int kt) __attribute__((always_inline)) {
         const int k0 = lo_a + kt * 16;
-        const bool tok = pre_ok;                     /* this tile's block is present */
-        lds_barrier();                               /* the previous tile's LDS is consumed */
-
+        const bool tok = pk_ok;
+        tok_k = pk_ok;
         /* ---- K: [key][dim] as bf16 */
 #pragma unroll
         for (int j = 0; j < KPT; ++j) {
@@ -844,8 +851,13 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
             }
         }
         if constexpr (KV8 == 2) {
-            if (tid < 16) s_sc[tid] = psc;
+            if (tid < 16) s_sc[(kt & 1) * 16 + tid] = psc;
         }
+    };
+    /* V(kt) from pv */
+    auto put_v = [&](int kt) __attribute__((always_inline)) {
+        const int k0 = lo_a + kt * 16;
+        const bool tok = pv_ok;
         /* ---- V: [dim][key] as f16, two keys a dword; the row order rotated by 2 per 8-lane
          * group, so the four groups of a wave write four different rows mod 8 -- 32 banks */
 #pragma unroll
@@ -890,8 +902,21 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
                 }
             }
         }
-        lds_barrier();
-        if (kt + 1 < nkt) fetch(kt + 1);
+    };
+
+    if (nkt > 0) {
+        fetch_k(0);
+        fetch_v(0);
+        put_k(0);
+        if (nkt > 1) fetch_k(1);
+    }
+    for (int kt = 0; kt < nkt; ++kt) {
+        const int k0 = lo_a + kt * 16;
+        const bool tok = tok_k;                      /* this tile's block is present */
+        const int scb = (kt & 1) * 16;               /* this tile's half of s_sc */
+        lds_barrier();                               /* K(kt) is written; V(kt-1) is consumed */
+        put_v(kt);
+        if (kt + 1 < nkt) fetch_v(kt + 1);
 
         /* ---- S^T partial over this wave's slice: A = K rows (key n), B = Q^T (row n) */
         v8f sacc;
@@ -911,14 +936,20 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
             }
         }
         /* ---- the slices' partials meet: every slice sums them in slice order */
+        if constexpr (NS > 1) {
+            s_x[(wave * 2 + 0) * 32 + lane] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
+            s_x[(wave * 2 + 1) * 32 + lane] = make_float4(sacc[4], sacc[5], sacc[6], sacc[7]);
+        }
+        lds_barrier();                               /* s_x and V(kt) are written; K(kt) is consumed */
+        if (kt + 1 < nkt) {
+            put_k(kt + 1);
+            if (kt + 2 < nkt) fetch_k(kt + 2);
+        }
         float tot[8];
         if constexpr (NS == 1) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) tot[e] = sacc[e];
         } else {
-            s_x[(wave * 2 + 0) * 32 + lane] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
-            s_x[(wave * 2 + 1) * 32 + lane] = make_float4(sacc[4], sacc[5], sacc[6], sacc[7]);
-            __syncthreads();
 #pragma unroll
             for (int j = 0; j < NS; ++j) {
                 float v[8];
@@ -940,7 +971,8 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
         if constexpr (KV8 == 2) {
 #pragma unroll
             for (int e = 0; e < 8; ++e)
-                tot[e] *= (float)__builtin_bit_cast(_Float16, (unsigned short)(s_sc[2 * e + h] & 0xffffu));
+                tot[e] *= (float)__builtin_bit_cast(_Float16,
+                                                    (unsigned short)(s_sc[scb + 2 * e + h] & 0xffffu));
         }
 
         /* ---- online softmax, row n: eight keys here, eight in lane ^ 16. Element e is key
@@ -1000,7 +1032,8 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
                     const int e = 2 * w + k2;
                     /* a masked key's scale is whatever its slot holds: its zero stays zero */
                     const float pe = (float)pp[k2];
-                    const float vs = (float)__builtin_bit_cast(_Float16, (unsigned short)(s_sc[2 * e + h] >> 16));
+                    const float vs = (float)__builtin_bit_cast(_Float16,
+                                                               (unsigned short)(s_sc[scb + 2 * e + h] >> 16));
                     pp[k2] = pe != 0.0f ? (_Float16)(pe * vs) : (_Float16)0.0f;
                 }
                 pw[w] = __builtin_bit_cast(uint32_t, pp);
