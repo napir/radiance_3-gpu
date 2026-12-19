@@ -1950,11 +1950,17 @@ static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_d
 /* attn_numeric_case over a ragged batch: sequence i has qlens[i] query rows ending a context of
  * ctxs[i], the rows packed through cu_seqlens and q_len the longest query (as the engine passes it).
  * Each sequence owns its own blocks, the table walking them backwards, so a row that reads another
- * sequence's keys or misplaces a tile fails the oracle. Same tolerance and negative control. */
+ * sequence's keys or misplaces a tile fails the oracle. `hole`: one block inside the visible keys of
+ * each sequence with 48 or more keys before its query is absent (-1), so its keys are masked, not
+ * read as zeros. Physical block 0 is never in the table and holds NaN (what a recycled slot may
+ * hold): the kernel reads an absent block from block 0, so V staged without its zeroing turns a
+ * row NaN with an fp8 or bf16 cache (a NaN key only feeds its own score, which the mask replaces,
+ * and int8 codes are never NaN). Same tolerance and negative control. Kept apart from attn_numeric_case, whose one
+ * sequence and single block table every existing row relies on. */
 static void attn_varlen_numeric_case(const Plugin& pl, const char* name, int64_t head_dim,
                                      int64_t gqa, const char* kv_dtype, int window,
                                      const std::vector<int64_t>& qlens,
-                                     const std::vector<int64_t>& ctxs) {
+                                     const std::vector<int64_t>& ctxs, bool hole = false) {
     if (!sel(name) && !sel("attn_varlen")) return;
     const RadKernelInfo* r = find(pl, name);
     if (!r) { ok(name, false, "row absent"); return; }
@@ -1973,8 +1979,10 @@ static void attn_varlen_numeric_case(const Plugin& pl, const char* name, int64_t
     std::vector<int32_t> bt((size_t)(seqs * max_blocks), -1);
     for (int64_t i = 0, b0 = 0; i < seqs; ++i) {
         const int64_t nb = (ctxs[(size_t)i] + bs - 1) / bs;
-        for (int64_t b = 0; b < nb; ++b) bt[(size_t)(i * max_blocks + b)] = (int32_t)(nblk - 1 - (b0 + b));
+        for (int64_t b = 0; b < nb; ++b) bt[(size_t)(i * max_blocks + b)] = (int32_t)(nblk - (b0 + b));
         b0 += nb;
+        if (hole && ctxs[(size_t)i] - qlens[(size_t)i] >= 48)
+            bt[(size_t)(i * max_blocks + (ctxs[(size_t)i] - qlens[(size_t)i]) / bs - 2)] = -1;
     }
     const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
     const int kvq = kvq_of(kv_dtype);
@@ -1985,7 +1993,7 @@ static void attn_varlen_numeric_case(const Plugin& pl, const char* name, int64_t
 
     std::vector<uint16_t> qh((size_t)(total_q * q_heads * head_dim));
     for (size_t i = 0; i < qh.size(); ++i) qh[i] = st_rand_bf16((uint32_t)i + 5u);
-    const int64_t nelem = nblk * kv_heads * bs * rowe;
+    const int64_t blk_elems = kv_heads * bs * rowe, nelem = (nblk + 1) * blk_elems;
     std::vector<uint8_t> kv((size_t)nelem * ew);
     for (int64_t e = 0; e < nelem; ++e) {
         const size_t bo = (size_t)e * ew;
@@ -1993,6 +2001,18 @@ static void attn_varlen_numeric_case(const Plugin& pl, const char* name, int64_t
         else { const uint16_t h = st_rand_bf16((uint32_t)e); kv[bo] = (uint8_t)h; kv[bo + 1] = (uint8_t)(h >> 8); }
     }
     if (kvq) kvq_fill_rows(kv, nelem, rowe, head_dim, kvq);
+    /* block 0: NaN -- E4M3 0x7f, bf16 0x7fc0, and for int8 NaN f16 scales (K low, V high) */
+    for (int64_t r0 = 0; r0 < blk_elems; r0 += rowe) {
+        if (kvq == 3) {
+            const uint8_t nan_sc[4] = { 0x00, 0x7e, 0x00, 0x7e };
+            std::memcpy(&kv[(size_t)(r0 + 2 * head_dim)], nan_sc, 4);
+        } else {
+            for (int64_t e = r0; e < r0 + rowe; ++e) {
+                if (kv_is_fp8) kv[(size_t)e] = 0x7f;
+                else { kv[(size_t)e * 2] = 0xc0; kv[(size_t)e * 2 + 1] = 0x7f; }
+            }
+        }
+    }
 
     void* d_q = dalloc(qh.size() * 2);
     void* d_kv = dalloc(kv.size());
@@ -2002,7 +2022,7 @@ static void attn_varlen_numeric_case(const Plugin& pl, const char* name, int64_t
     st_memcpy(d_kv, kv.data(), kv.size(), hipMemcpyHostToDevice);
     std::vector<RadTensor> ts = {
         T(d_q,   RAD_BF16, { total_q, q_heads, head_dim }),
-        T(d_kv,  kvdt,     { nblk, kv_heads, bs, rowe }),
+        T(d_kv,  kvdt,     { nblk + 1, kv_heads, bs, rowe }),
         TI32({ seqs, max_blocks }, bt),
         TI32({ seqs }, used),
         TF32({ seqs, kv_heads }, 1.0f),
@@ -2042,7 +2062,8 @@ static void attn_varlen_numeric_case(const Plugin& pl, const char* name, int64_t
     std::string shape;
     for (int64_t i = 0; i < seqs; ++i)
         shape += fmt("%s%lld/%lld", i ? " " : "", (long long)qlens[(size_t)i], (long long)ctxs[(size_t)i]);
-    const std::string nm = fmt("%s varlen numeric (q/ctx %s, window %d)", name, shape.c_str(), window);
+    const std::string nm = fmt("%s varlen numeric (q/ctx %s, window %d%s)", name, shape.c_str(), window,
+                               hole ? ", a block absent" : "");
     ok(nm.c_str(), nbad == 0,
        fmt("max_err=%.5g bad=%d/%d first bad row %lld", max_err, nbad, (int)oref.size(),
            (long long)first_bad));
@@ -40180,10 +40201,11 @@ static void device_phase(const Plugin& pl) {
     /* The WMMA leg (a query of >= 64 rows) at Gemma 4's geometries, its two caches and int8.
      * h512: an 8-bit cache stages V by half chunks (VH) and reads K and V rows pre-shifted for the
      * dpp8 WMMA; bf16 takes neither. q_len 129 leaves a one-position last tile (8 positions a
-     * workgroup at gqa 8), ctx 300 a partial last block, and ctx == q_len is a fresh prompt whose
-     * first tiles see one and two key tiles. The ragged batches go through cu_seqlens (find_tile;
-     * h512 takes its tiles last first), one sequence shorter than a tile. h256 gqa 2: the sliding
-     * layers' window of 1024 with the context past it, and a short window. */
+     * workgroup at gqa 8), ctx 300 a partial last block, and ctx == q_len is a fresh prompt (no
+     * keys before the query). The ragged batches go through cu_seqlens (find_tile;
+     * h512 takes its tiles last first), one sequence shorter than a tile, with and without a
+     * block absent inside the visible keys. h256 gqa 2: the sliding layers' window of 1024 with
+     * the context past it, and a short window. */
     for (const char* kvd : { "fp8_e4m3", "bf16", "i8" }) {
         const char* kn = !std::strcmp(kvd, "bf16") ? "bf16kv" : !std::strcmp(kvd, "i8") ? "i8kv" : "fp8kv";
         const std::string w512 = fmt("attn_window_h512_gqa8_%s", kn);
@@ -40191,14 +40213,16 @@ static void device_phase(const Plugin& pl) {
         for (const int win : { 0, 64 }) {
             attn_numeric_case(pl, w512.c_str(), 512, 8, 129, kvd, win, 300);
             attn_numeric_case(pl, w512.c_str(), 512, 8, 64, kvd, win, 64);
-            attn_varlen_numeric_case(pl, w512.c_str(), 512, 8, kvd, win, { 129, 5, 64, 40 },
-                                     { 300, 5, 64, 211 });
+            for (const bool hole : { false, true })
+                attn_varlen_numeric_case(pl, w512.c_str(), 512, 8, kvd, win, { 129, 5, 64, 40 },
+                                         { 300, 5, 64, 211 }, hole);
         }
         for (const int win : { 1024, 64 }) {
             attn_numeric_case(pl, w256.c_str(), 256, 2, 129, kvd, win, 1300);
             attn_numeric_case(pl, w256.c_str(), 256, 2, 64, kvd, win, 64);
-            attn_varlen_numeric_case(pl, w256.c_str(), 256, 2, kvd, win, { 129, 5, 70, 40 },
-                                     { 1300, 5, 70, 211 });
+            for (const bool hole : { false, true })
+                attn_varlen_numeric_case(pl, w256.c_str(), 256, 2, kvd, win, { 129, 5, 70, 40 },
+                                         { 1300, 5, 70, 211 }, hole);
         }
     }
     /* LFM3: 16 query heads over 4 kv heads at head_dim 128, full and with its 256-token window; the
