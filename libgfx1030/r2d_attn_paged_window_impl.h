@@ -623,8 +623,9 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
  * gather is 32 bytes at the un-split offset. V goes transposed ([dim][key], 48-byte rows) because
  * P.V reduces over keys; two keys are packed per dword so a gfx1151 A fragment is eight dwords of
  * sixteen keys in order, and the dword index is rotated per lane group so a wave's 32 writes hit 32
- * banks. An fp8 cache is widened on load (exact). Keys outside the range or in a missing block are
- * written as zeros, since 0 * NaN from a recycled slot is still NaN.
+ * banks (head_dim 512 with an 8-bit cache instead pads the tile by 32 bytes every 8 dim rows: see
+ * VH in attn_wmma_kernel). An fp8 cache is widened on load (exact). Keys outside the range or in
+ * a missing block are written as zeros, since 0 * NaN from a recycled slot is still NaN.
  *
  * P and V in f16, Q and K in bf16: bf16 P leaves up to 2^-9 |v| error per output (up to 0.25% of the
  * V range against f64, 4x the scalar kernel), while f16 runs at the same rate with 11 bits. bf16 V
@@ -675,6 +676,37 @@ __device__ __forceinline__ void kv8x16_f16(const w4_t w, uint32_t (&out)[8]) {
     }
 }
 
+/* r2d_wmma_f16 (r2d_common.h), the same dot2c sequence and so the same bits, with the A rows
+ * placed by the caller instead of by DPP: lane L reads A row 2 * (L & 7) + (L >> 4) from LDS, and
+ * acc[e] takes lane e of its 8-lane group by dpp8. That is what row_shl:1 + row_share:2e delivered,
+ * without the eight v_mov_b32_dpp (and their back-to-back dependency), and dpp8 issues at full rate
+ * on gfx1030 where row_share runs at half (measured: 2.45 vs 1.26 G dot2c/s a SIMD). Local to this
+ * kernel: it needs A rows already placed per lane, which only this kernel's LDS staging provides. */
+template <typename V16H>
+__device__ __forceinline__ v8f wmma_f16_sh(const uint32_t (&au)[8], V16H b, v8f c) {
+    uint32_t bu[8];
+    float acc[8];
+    __builtin_memcpy(bu, &b, 32);
+    __builtin_memcpy(acc, &c, 32);
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const uint32_t ash = au[k], bk = bu[k];
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 dpp8:[0,0,0,0,0,0,0,0]" : "+v"(acc[0]) : "v"(ash), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 dpp8:[1,1,1,1,1,1,1,1]" : "+v"(acc[1]) : "v"(ash), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 dpp8:[2,2,2,2,2,2,2,2]" : "+v"(acc[2]) : "v"(ash), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 dpp8:[3,3,3,3,3,3,3,3]" : "+v"(acc[3]) : "v"(ash), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 dpp8:[4,4,4,4,4,4,4,4]" : "+v"(acc[4]) : "v"(ash), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 dpp8:[5,5,5,5,5,5,5,5]" : "+v"(acc[5]) : "v"(ash), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 dpp8:[6,6,6,6,6,6,6,6]" : "+v"(acc[6]) : "v"(ash), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 dpp8:[7,7,7,7,7,7,7,7]" : "+v"(acc[7]) : "v"(ash), "v"(bk));
+    }
+#endif
+    v8f out;
+    __builtin_memcpy(&out, acc, 32);
+    return out;
+}
+
 template <int HD, int GQA, int KV8>
 __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     using G = WGeo<HD>;
@@ -686,7 +718,13 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     constexpr int CW = 16 / ESZ;                  /* cache elements one 16-byte load carries */
     constexpr int NCH = HD / CW;                  /* such chunks a head */
     constexpr int NKI = 16 * NCH;                 /* K items a tile: (key, chunk) */
-    constexpr int NVI = 8 * NCH;                  /* V items a tile: (key pair, chunk) */
+    /* Head_dim 512 with a 1-byte cache: a V item is half a chunk, so all 512 threads stage V
+     * (not half of them), and the V^T tile gets VPAD bytes after every 8 dim rows instead of
+     * the per-lane row rotation: a wave's four (chunk, half) groups then start 8 banks apart
+     * and every lane writes its elements in order, with no lane-dependent select. */
+    constexpr bool VH = HD == 512 && KV8 != 0;
+    constexpr int VPAD = VH ? 32 : 0;
+    constexpr int NVI = (VH ? 16 : 8) * NCH;      /* V items a tile: (key pair, chunk[, half]) */
     constexpr int KPT = (NKI + kWThreads - 1) / kWThreads;
     constexpr int VPT = (NVI + kWThreads - 1) / kWThreads;
     constexpr int NKS = G::DQ / 16;                 /* 16-wide dim runs a wave walks */
@@ -694,7 +732,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     static_assert(KS % 16 == 0 && VS % 16 == 0, "16-byte LDS rows");
 
     __shared__ uint4 s_k[16 * KS / 16];
-    __shared__ uint4 s_vt[HD * VS / 16];
+    __shared__ uint4 s_vt[(HD * VS + (HD / 8) * VPAD) / 16];
     /* The slices' partial scores meet here. Head_dim 128 is one slice -- there is nothing to
      * exchange -- so the stage costs no LDS there (its second barrier a tile orders the staging). */
     __shared__ float4 s_x[NS > 1 ? kWWaves * 32 * 2 : 1];
@@ -704,7 +742,11 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
 
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int rg = wave / NS, sl = wave - rg * NS;
-    const int tile = (int)blockIdx.x, kh = (int)blockIdx.y;
+    /* Head_dim 512: tiles run last first. A causal query's later tiles see more keys, and the
+     * dispatcher starts blocks in blockIdx order, so the longest blocks start first and the
+     * short ones fill the tail. Which block computes which tile changes nothing else. */
+    const int tile = HD == 512 ? (int)(gridDim.x - 1 - blockIdx.x) : (int)blockIdx.x;
+    const int kh = (int)blockIdx.y;
 
     /* ---- which sequence, and which slice of its query: as the scalar kernel, at this BQ */
     int s = -1, lt = 0;
@@ -814,10 +856,18 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
             const int idx = tid + j * kWThreads;
             pv[j][0] = pv[j][1] = zero4;
             if (pv_ok && idx < NVI) {
-                const int kp = idx & 7, ch = idx >> 3;
-                const unsigned char* v0 = base + (2 * kp) * SLOT + HD * ESZ + ch * 16;
-                pv[j][0] = *(const w4_t*)v0;
-                pv[j][1] = *(const w4_t*)(v0 + SLOT);
+                if constexpr (VH) {                  /* (key pair, half chunk): 8 bytes a key */
+                    const int kp = idx & 7, hf = (idx >> 3) & 1, ch = idx >> 4;
+                    const unsigned char* v0 = base + (2 * kp) * SLOT + HD * ESZ + ch * 16 + hf * 8;
+                    const uint2 a = *(const uint2*)v0, b = *(const uint2*)(v0 + SLOT);
+                    pv[j][0] = w4_t{a.x, a.y, 0u, 0u};
+                    pv[j][1] = w4_t{b.x, b.y, 0u, 0u};
+                } else {
+                    const int kp = idx & 7, ch = idx >> 3;
+                    const unsigned char* v0 = base + (2 * kp) * SLOT + HD * ESZ + ch * 16;
+                    pv[j][0] = *(const w4_t*)v0;
+                    pv[j][1] = *(const w4_t*)(v0 + SLOT);
+                }
             }
         }
     };
@@ -858,11 +908,32 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     auto put_v = [&](int kt) __attribute__((always_inline)) {
         const int k0 = lo_a + kt * 16;
         const bool tok = pv_ok;
-        /* ---- V: [dim][key] as f16, two keys a dword; the row order rotated by 2 per 8-lane
-         * group, so the four groups of a wave write four different rows mod 8 -- 32 banks */
+        /* ---- V: [dim][key] as f16, two keys a dword. VH: an item is 8 dim rows, VPAD bytes after
+         * every 8; otherwise the row order is rotated by 2 per 8-lane group, so the four groups of
+         * a wave write four different rows mod 8 -- 32 banks */
 #pragma unroll
         for (int j = 0; j < VPT; ++j) {
             const int idx = tid + j * kWThreads;
+            if constexpr (VH) {
+                if (idx < NVI) {
+                    const int kp = idx & 7, hf = (idx >> 3) & 1, ch = idx >> 4;
+                    const int ka = k0 + 2 * kp, kb1 = ka + 1;
+                    const w4_t wa = (tok && ka >= lo && ka < hi) ? pv[j][0] : zero4;
+                    const w4_t wb = (tok && kb1 >= lo && kb1 < hi) ? pv[j][1] : zero4;
+                    const unsigned ia[2] = {wa.x, wa.y}, ib[2] = {wb.x, wb.y};
+                    const int dim0 = ch * CW + hf * 8;   /* 8 dim rows, one VPAD block */
+                    unsigned* col = (unsigned*)(vb + dim0 * VS + (dim0 >> 3) * VPAD) + kp;
+#pragma unroll
+                    for (int q = 0; q < 2; ++q) {
+                        float fa[4], fb[4];
+                        kv8x4<KV8>(ia[q], fa);
+                        kv8x4<KV8>(ib[q], fb);
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) col[(q * 4 + e) * (VS / 4)] = WP::pk(fa[e], fb[e]);
+                    }
+                }
+                continue;
+            }
             if (idx < NVI) {
                 const int kp = idx & 7, ch = idx >> 3;
                 const int ka = k0 + 2 * kp, kb1 = ka + 1;
@@ -925,13 +996,27 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
         {
             /* One accumulator: a second hides the chain latency but costs 12 VGPRs, and the extra
              * waves hide latency better than the shorter chain does. */
-            const unsigned char* ka = kb + n * KS + sl * G::DQ * 2;
+            /* SH: each lane reads the A row wmma_f16_sh broadcasts from it */
+            constexpr bool SH = HD == 512 && KV8 != 0;
+            const int an = SH ? 2 * (n & 7) + h : n;
+            const unsigned char* ka = kb + an * KS + sl * G::DQ * 2;
+            /* head_dim 512: the next A fragment is read before this WMMA, so its LDS latency
+             * hides behind the current WMMA's 64 dot2c instead of stalling the wave */
+            constexpr bool PF = HD == 512;
+            uint4 c0 = *(const uint4*)ka, c1 = *(const uint4*)(ka + 16);
 #pragma unroll
             for (int kc = 0; kc < NKS; ++kc) {
-                const uint4 u0 = *(const uint4*)(ka + kc * 32);
-                const uint4 u1 = *(const uint4*)(ka + kc * 32 + 16);
+                uint4 u0 = c0, u1 = c1;
+                if (!PF) {
+                    u0 = *(const uint4*)(ka + kc * 32);
+                    u1 = *(const uint4*)(ka + kc * 32 + 16);
+                } else if (kc + 1 < NKS) {
+                    c0 = *(const uint4*)(ka + (kc + 1) * 32);
+                    c1 = *(const uint4*)(ka + (kc + 1) * 32 + 16);
+                }
                 const uint32_t w8[8] = { u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w };
-                sacc = WQ::wmma(WQ::mk(w8), qf[kc], sacc);
+                if constexpr (SH) sacc = wmma_f16_sh(w8, qf[kc], sacc);
+                else sacc = WQ::wmma(WQ::mk(w8), qf[kc], sacc);
                 sched_barrier();
             }
         }
@@ -1046,7 +1131,10 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
         const WP::frag pf = WP::mk(pw16);
 
         /* ---- O^T += V^T * P^T in f16: A = V^T rows (dim n of the chunk), the sixteen keys */
-        const unsigned char* va = vb + (sl * G::DQ + n) * VS;
+        constexpr bool SHV = HD == 512 && KV8 != 0;  /* A rows pre-shifted, as K's */
+        const int vd = sl * G::DQ + (SHV ? 2 * (n & 7) + h : n);
+        const unsigned char* va = vb + vd * VS + (vd >> 3) * VPAD;
+        constexpr int VMC = 16 * VS + 2 * VPAD;      /* bytes between 16-dim runs of V^T */
         if constexpr (KV8) {
             /* x * 1 = x, so a wave whose rows all kept their max skips the rescale. With an fp8
              * cache that is ~4% at head_dim 512; with bf16 the split loop measured ~10% slower,
@@ -1055,19 +1143,28 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
 #pragma unroll
                 for (int mc = 0; mc < NKS; ++mc) oacc[mc] *= corr;
             }
+            constexpr bool PF = HD == 512;               /* as the S^T loop: read ahead */
+            uint4 c0 = *(const uint4*)va, c1 = *(const uint4*)(va + 16);
 #pragma unroll
             for (int mc = 0; mc < NKS; ++mc) {
-                const uint4 u0 = *(const uint4*)(va + mc * 16 * VS);
-                const uint4 u1 = *(const uint4*)(va + mc * 16 * VS + 16);
+                uint4 u0 = c0, u1 = c1;
+                if (!PF) {
+                    u0 = *(const uint4*)(va + mc * VMC);
+                    u1 = *(const uint4*)(va + mc * VMC + 16);
+                } else if (mc + 1 < NKS) {
+                    c0 = *(const uint4*)(va + (mc + 1) * VMC);
+                    c1 = *(const uint4*)(va + (mc + 1) * VMC + 16);
+                }
                 const uint32_t w8[8] = { u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w };
-                oacc[mc] = WP::wmma(WP::mk(w8), pf, oacc[mc]);
+                if constexpr (SHV) oacc[mc] = wmma_f16_sh(w8, pf, oacc[mc]);
+                else oacc[mc] = WP::wmma(WP::mk(w8), pf, oacc[mc]);
                 sched_barrier();
             }
         } else {
 #pragma unroll
             for (int mc = 0; mc < NKS; ++mc) {
-                const uint4 u0 = *(const uint4*)(va + mc * 16 * VS);
-                const uint4 u1 = *(const uint4*)(va + mc * 16 * VS + 16);
+                const uint4 u0 = *(const uint4*)(va + mc * VMC);
+                const uint4 u1 = *(const uint4*)(va + mc * VMC + 16);
                 const uint32_t w8[8] = { u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w };
                 oacc[mc] *= corr;
                 oacc[mc] = WP::wmma(WP::mk(w8), pf, oacc[mc]);
