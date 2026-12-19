@@ -148,8 +148,18 @@ struct QsaIndexer {
      * list, the block keys, the tail store), for a caller that issues them behind another block's
      * launches (deferrable, below). */
     bool store_keys(RadCtx* c, const RadBatch* batch, int part = 0, rad_buf k_src = 0) const;
+    /* Under a smaller attention world (Geom::attn_world < world, e.g. Flash-Next at TP3: two KV
+     * heads, rank 2 attention-zero) the sharded select and projection are off. Their all_gathers
+     * span the whole world, but the attention-zero rank resolves its `use` differently
+     * (AttnGatedQ::qsa_use returns kQsaSelect for it, while an attention rank inside the exact
+     * range takes kQsaUnread/kQsaOnce), so the ranks disagreed on whether to issue op_gather_k:
+     * ranks 0 and 1 waited in the all_gather while rank 2 went on to the next all-reduce, and the
+     * whole world stalled on the first prefill of >= 256 tokens. Every rank runs the unsharded
+     * path instead, which issues no collective. */
+    bool shard_ok() const { return g.attn_world == g.world; }
     bool will_shard_select(const RadBatch* batch) const {
-        if (!on() || !op_select_part || !op_gather_sel || !op_gather_nsel || !op_gather_sequ)
+        if (!on() || !shard_ok() || !op_select_part || !op_gather_sel || !op_gather_nsel ||
+            !op_gather_sequ)
             return false;
         const int64_t T = batch->n_tok;
         const int64_t PR = c.plane_rows > 0 ? c.plane_rows : T;
@@ -161,7 +171,8 @@ struct QsaIndexer {
                batch->phase == RAD_PHASE_PREFILL && batch->ckpt_cut <= 0;
     }
     bool will_shard_proj(const RadBatch* batch, int use, bool first) const {
-        if (!on() || !op_pack_k || !op_gather_k || proj.w4 || proj.row_i8) return false;
+        if (!on() || !shard_ok() || !op_pack_k || !op_gather_k || proj.w4 || proj.row_i8)
+            return false;
         const int64_t T = batch->n_tok;
         if (batch->n_seq != 1 || g.world <= 1 || T < 256 || (T % g.world) != 0) return false;
         if (batch->phase != RAD_PHASE_PREFILL || batch->ckpt_cut > 0 || rope_mixed(batch))
