@@ -2412,7 +2412,12 @@ extern "C" int r2d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     if (nblocks < 1) nblocks = 1;
     const int tail_nbt = mhc_tail_nbt(a, cfgv, in, rows, n);
-    const bool use_host_mb = in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
+    /* Payload-aware transport: a peer (device.p2p == 1) world-4 instance owns the same shared
+     * pinned-host mailbox as the host instance (ar_setup sets shared_host_mb and rank 0's
+     * sc_h/fl_h). A small decode-band message uses that mailbox; a prefill-sized one stays on the
+     * peer scratch once it no longer fits host_slot_bytes. Pure function of the message and the
+     * instance geometry, so every rank takes the same branch; the fold is unchanged. */
+    const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
                              in->world == 4 && tail_nbt == 0 &&
                              rows * n * 2 <= in->host_slot_bytes;
 #define R2D_AMP_REST                                                                               \
@@ -2506,7 +2511,9 @@ static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_wor
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     if (nblocks < 1) nblocks = 1;
     const int tail_nbt = mhc_tail_nbt(a, cfgv, in, rows, n);
-    const bool use_host_mb = in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
+    /* As in r2d_rad_ar_mhc_post_collapse_rmsnorm: the peer instance's shared pinned-host mailbox
+     * carries the small decode-band message, the peer scratch the prefill-sized one. */
+    const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
                              expect_world == 4 && tail_nbt == 0 &&
                              rows * n * 2 <= in->host_slot_bytes;
     const int e =
