@@ -314,6 +314,197 @@ TEST(nemochonk_declare_nano_and_flash_world1_and_world4) {
     }
 }
 
+
+/* World 3 (TP3): n_head = 16 (Nano) / 32 (Flash) does not divide by 3, so geom_from's
+ * attn_replicate_ok keeps every DSA head on every rank through the tp_dsa=false path. The
+ * shared expert (expert_hidden_dim 4096 / 7168 % 3 != 0) and the dense FFN (hidden_dim
+ * 16384 / 28672 % 3 != 0) replicate too, GDP (24 heads % 3 == 0) splits, routed experts
+ * split 172/170/170 and the vocabulary splits unevenly. No all-reduce follows the replicated
+ * DSA, shared expert or dense FFN outputs; only the embedding, GDP and routed-expert latent
+ * outputs all-reduce. */
+TEST(nemochonk_declare_world3_replicated_attention_and_experts) {
+    const int64_t counts[3] = { 172, 170, 170 };
+    const int64_t bases[3]  = { 0, 172, 342 };
+    const int64_t spans[3][2] = { { 0, 87424 }, { 87424, 87424 }, { 174848, 87296 } };
+    for (bool flash : { false, true }) {
+        NcMeta m(flash);
+        const int64_t Hq      = flash ? 32 : 16;
+        const int64_t Dff     = flash ? 28672 : 16384;
+        const int64_t Dexp    = flash ? 7168 : 4096;
+        const int64_t n_dsa   = flash ? 12 : 8;
+        const int64_t n_router = flash ? 36 : 28;
+        const int64_t n_gdp   = flash ? 40 : 32;
+
+        /* geometry option alone: the flag is required at world 3, and does not change world 2. */
+        {
+            RadBuildCtx ctx = nc_ctx(0, 3);
+            rad::arch::Geom g{};
+            CHECK_EQ(rad::arch::geom_from(g, &m.meta, &ctx, "bf16", RAD_BF16, true, false),
+                     RAD_E_INVAL);
+            CHECK_EQ(rad::arch::geom_from(g, &m.meta, &ctx, "bf16", RAD_BF16, true, false, true),
+                     RAD_OK);
+            CHECK_EQ(g.n_head, Hq);
+            CHECK_EQ(g.n_head_kv, 1);
+            CHECK_EQ(g.kv_off, 0);
+            CHECK_EQ(g.attn_world, 3);
+            CHECK(!g.attn_zero);
+            CHECK_EQ(g.n_ff, Dff);
+            RadBuildCtx ctx2 = nc_ctx(1, 2);
+            rad::arch::Geom g2{};
+            CHECK_EQ(rad::arch::geom_from(g2, &m.meta, &ctx2, "bf16", RAD_BF16, true, false, true),
+                     RAD_OK);
+            CHECK_EQ(g2.n_head, Hq / 2);
+            CHECK_EQ(g2.n_head_kv, 1);
+            CHECK_EQ(g2.kv_off, 0);
+        }
+
+        /* no --expert-split at world 3: 512 experts do not divide by 3, so declare refuses. */
+        {
+            RadBuilder b{};
+            RadBuildCtx ctx = nc_ctx(0, 3);
+            ctx.max_spec = 3;
+            CHECK_EQ(nemochonk::declare(&b, &m.meta, &ctx), RAD_E_UNSUPPORTED);
+        }
+
+        for (int rank = 0; rank < 3; ++rank) {
+            RadBuilder b{};
+            RadBuildCtx ctx = nc_ctx(rank, 3);
+            ctx.max_spec = 3;
+            ctx.expert_split = "172,170,170";
+            CHECK_EQ(nemochonk::declare(&b, &m.meta, &ctx), RAD_OK);
+
+            const auto* mdl = nemochonk::g_models[rank].get();
+            CHECK(mdl != nullptr);
+            if (!mdl) continue;
+            CHECK_EQ(mdl->g.n_head, Hq);
+            CHECK_EQ(mdl->g.n_head_kv, 1);
+            CHECK_EQ(mdl->g.kv_off, 0);
+            CHECK_EQ(mdl->g.attn_world, 3);
+            CHECK(!mdl->g.attn_zero);
+            CHECK_EQ(mdl->n_expert_local, counts[rank]);
+            CHECK_EQ(mdl->expert_base, bases[rank]);
+            CHECK_EQ(mdl->g.vocab_off, spans[rank][0]);
+            CHECK_EQ(mdl->g.n_vocab, spans[rank][1]);
+
+            int n_dsa_w = 0, n_dsa_wo = 0, n_dense_w1 = 0, n_dense_w2 = 0;
+            int n_sh_w1 = 0, n_sh_w2 = 0, n_emb = 0, n_head_sh = 0;
+            int moe_blk = -1;
+            for (size_t bi = 0; bi < mdl->blocks.size(); ++bi)
+                if (mdl->blocks[bi].spec.ffn == nemochonk::FFN_MOE) { moe_blk = (int)bi; break; }
+            CHECK(moe_blk >= 0);
+            const std::string pre = "blk." + std::to_string(moe_blk) + ".exp.";
+            bool saw_first = false, saw_last = false, saw_prev = false;
+            bool saw_mtp_first = false, saw_mtp_last = false;
+            const std::string first = pre + std::to_string(bases[rank]) + ".w1.weight";
+            const std::string last  = pre + std::to_string(bases[rank] + counts[rank] - 1) +
+                                      ".w1.weight";
+            const std::string prev  = pre + std::to_string(bases[rank] - 1) + ".w1.weight";
+            const std::string mtp_first = "mtp.blk.0.exp." + std::to_string(bases[rank]) +
+                                          ".w1.weight";
+            const std::string mtp_last  = "mtp.blk.0.exp." +
+                                          std::to_string(bases[rank] + counts[rank] - 1) +
+                                          ".w1.weight";
+            for (const auto& w : b.weights) {
+                if (w.name == first) saw_first = true;
+                if (w.name == last) saw_last = true;
+                if (w.name == prev) saw_prev = true;
+                if (w.name == mtp_first) saw_mtp_first = true;
+                if (w.name == mtp_last) saw_mtp_last = true;
+                auto ends = [&](const char* sfx) {
+                    const size_t n = std::strlen(sfx);
+                    return w.name.size() >= n &&
+                           w.name.compare(w.name.size() - n, n, sfx) == 0;
+                };
+                if (ends(".dsa_wq.weight")) {
+                    ++n_dsa_w;
+                    CHECK_EQ(w.d.shape[0], Hq * 256);
+                    CHECK_EQ(w.d.shard, (int)RAD_SHARD_NONE);
+                } else if (ends(".dsa_wo.weight")) {
+                    ++n_dsa_wo;
+                    CHECK_EQ(w.d.shape[1], Hq * 256);
+                    CHECK_EQ(w.d.shard, (int)RAD_SHARD_NONE);
+                } else if (ends(".dff_w1.weight")) {
+                    ++n_dense_w1;
+                    CHECK_EQ(w.d.shape[0], Dff);
+                    CHECK_EQ(w.d.shard, (int)RAD_SHARD_NONE);
+                } else if (ends(".dff_w2.weight")) {
+                    ++n_dense_w2;
+                    CHECK_EQ(w.d.shape[1], Dff);
+                    CHECK_EQ(w.d.shard, (int)RAD_SHARD_NONE);
+                } else if (ends(".moe_sh_w1.weight")) {
+                    ++n_sh_w1;
+                    CHECK_EQ(w.d.shape[0], Dexp);
+                    CHECK_EQ(w.d.shard, (int)RAD_SHARD_NONE);
+                } else if (ends(".moe_sh_w2.weight")) {
+                    ++n_sh_w2;
+                    CHECK_EQ(w.d.shape[1], Dexp);
+                    CHECK_EQ(w.d.shard, (int)RAD_SHARD_NONE);
+                } else if (w.name == "token_embd.weight" || w.name == "output.weight") {
+                    ++n_emb;
+                    CHECK_EQ(w.d.shape[0], spans[rank][1]);
+                    CHECK_EQ(w.d.shard, (int)RAD_SHARD_ROW);
+                    CHECK(w.span_set);
+                    CHECK_EQ(w.span_lo, spans[rank][0]);
+                    CHECK_EQ(w.span_hi, spans[rank][0] + spans[rank][1]);
+                }
+            }
+            CHECK(saw_first);
+            CHECK(saw_last);
+            CHECK(saw_mtp_first);
+            CHECK(saw_mtp_last);
+            if (rank > 0) CHECK(!saw_prev);
+            CHECK_EQ(n_dsa_w, n_dsa + 1);
+            CHECK_EQ(n_dsa_wo, n_dsa + 1);
+            CHECK_EQ(n_dense_w1, n_dense_w2);
+            CHECK(n_dense_w1 > 0);
+            CHECK_EQ(n_sh_w1, n_router + 1);
+            CHECK_EQ(n_sh_w2, n_router + 1);
+            CHECK_EQ(n_emb, 2);
+
+            int n_attn = 0, n_ar_embed = 0, n_ar_uout = 0, n_ar_zout = 0, n_ar_shout = 0;
+            int n_gdp_ops = 0, n_router_ops = 0, n_mxfp4 = 0;
+            auto bname = [&](rad_buf h) -> const char* {
+                return (h && h <= (rad_buf)b.bufs.size()) ? b.bufs[h - 1].name.c_str() : "";
+            };
+            for (const auto& op : b.ops) {
+                if (op.op == "sparse_mqa_attn") {
+                    ++n_attn;
+                    for (const auto& p : op.p)
+                        if (p.key == "n_head") { CHECK_EQ(p.ival, Hq); ++n_head_sh; }
+                } else if (op.op == "gdp_recurrence") {
+                    ++n_gdp_ops;
+                } else if (op.op == "router_sigmoid_topk") {
+                    ++n_router_ops;
+                } else if (op.op == "moe_gemm_q") {
+                    ++n_mxfp4;
+                } else if (op.op == "all_reduce") {
+                    for (rad_buf h : op.writes) {
+                        const std::string n = bname(h);
+                        if (n == "x_emb") ++n_ar_embed;
+                        else if (n == "u_out") ++n_ar_uout;
+                        else if (n == "moe.z_out") ++n_ar_zout;
+                        else if (n == "moe.sh_out") ++n_ar_shout;
+                    }
+                }
+            }
+            CHECK_EQ(n_attn, n_dsa + 1);
+            CHECK_EQ(n_head_sh, n_dsa + 1);
+            CHECK_EQ(n_gdp_ops, n_gdp);
+            CHECK_EQ(n_router_ops, n_router + 1);
+            CHECK_EQ(n_mxfp4, (n_router + 1) * 2);
+            CHECK_EQ(n_ar_embed, 1);
+            /* GDP only: DSA and dense FFN add no all-reduce at world 3. */
+            CHECK_EQ(n_ar_uout, n_gdp_ops);
+            /* routed-expert latent output: trunk + MTP. */
+            CHECK_EQ(n_ar_zout, n_router_ops);
+            /* shared expert replicated on every rank, no all-reduce. */
+            CHECK_EQ(n_ar_shout, 0);
+
+            nemochonk::g_models[rank].reset();
+        }
+    }
+}
+
 TEST(nemochonk_declare_mtp_and_probe_nano_vs_flash) {
     for (bool flash : { false, true }) {
         NcMeta m(flash);
