@@ -1478,10 +1478,18 @@ inline bool aligned_shard_span(int64_t total, int world, int rank, int64_t align
  * `attn_world_ok`: the plugin's attention block supports a smaller attention world
  * (Geom::attn_world): it declares the attention-zero fill and zero KV group and spans projections
  * by `attn_rank`. Only rad_block_attn_gated_q.h does. Otherwise a world the KV head count
- * neither divides nor is a multiple of is refused. */
+ * neither divides nor is a multiple of is refused.
+ *
+ * `attn_replicate_ok`: the plugin's attention block carries every query and KV head on every
+ * rank when the world does not fit the head counts. geom_from then leaves g.n_head = n_head_all,
+ * g.n_head_kv = n_head_kv_all and g.kv_off = 0 instead of refusing the world; the plugin must
+ * declare no all-reduce on its attention output and compute the same result on every rank.
+ * Only NemoChonk opts in: at world 3 the tp_dsa=false path holds all 16 (Nano) or 32 (Flash)
+ * heads and skips the DSA all-reduce. When attn_fits(aw) is true (world 1, 2 and 4 for
+ * NemoChonk) the split path below is unchanged. */
 inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
                      const char* dtype, uint32_t act_dtype, bool arch_splits_ff = false,
-                     bool attn_world_ok = false) {
+                     bool attn_world_ok = false, bool attn_replicate_ok = false) {
     if (!m || !c) return RAD_E_INVAL;
     if (c->is_draft) {
         /* A draft scope would need a second set of per-rank handles and name-map namespace; an
@@ -1571,30 +1579,37 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
                 g.attn_world, g.attn_world, g.world - 1);
     }
     const int aw = g.attn_world, ar = g.attn_rank;
-    if ((s = divide_or_fail(g.n_head_all, aw, "n_head", &g.n_head)) < 0) return s;
-    /* KV heads are replicated when there are fewer than ranks, which requires world to be a
-     * multiple of the KV head count. With 24 query heads over 2 KV heads at world 4, ranks {0,1}
-     * need only KV head 0 and ranks {2,3} only KV head 1. Each rank declares n_head_kv 1 and reads
-     * its head's row-span of k/v at `kv_off`; kv_dim(), gqa() and the blocks then treat a
-     * replicated rank like a split one. The replicating ranks hold identical KV weights, at no
-     * extra VRAM per rank versus the TP2 split. */
-    if (aw > g.n_head_kv_all) {
-        /* Holds for the attention world by construction; checked for the plain world. */
-        if (aw % g.n_head_kv_all != 0) {
-            fprintf(stderr, "radiance: world_size = %d cannot replicate n_head_kv = %lld; "
-                            "replication needs world to be a multiple of the KV head count\n",
-                    aw, (long long)g.n_head_kv_all);
-            return RAD_E_INVAL;
-        }
-        g.n_head_kv = 1;   /* aw / n_head_kv_all ranks share each KV head */
-        g.kv_off    = (ar / (aw / g.n_head_kv_all)) * g.head_dim;
-    } else if ((s = divide_or_fail(g.n_head_kv_all, aw, "n_head_kv", &g.n_head_kv)) < 0) {
-        return s;
+    if (attn_replicate_ok && !attn_fits(aw)) {
+        /* The plugin replicates its whole attention on every rank (see attn_replicate_ok). */
+        g.n_head    = g.n_head_all;
+        g.n_head_kv = g.n_head_kv_all;
+        g.kv_off    = 0;
     } else {
-        /* A split rank uses the plain row-shard, except under a smaller attention world, where
-         * the even shard over `world` is the wrong cut and the block spans
-         * [kv_off, kv_off + kv_dim) instead. */
-        g.kv_off = aw == g.world ? 0 : ar * g.n_head_kv * g.head_dim;
+        if ((s = divide_or_fail(g.n_head_all, aw, "n_head", &g.n_head)) < 0) return s;
+        /* KV heads are replicated when there are fewer than ranks, which requires world to be a
+         * multiple of the KV head count. With 24 query heads over 2 KV heads at world 4, ranks
+         * {0,1} need only KV head 0 and ranks {2,3} only KV head 1. Each rank declares n_head_kv 1
+         * and reads its head's row-span of k/v at `kv_off`; kv_dim(), gqa() and the blocks then
+         * treat a replicated rank like a split one. The replicating ranks hold identical KV
+         * weights, at no extra VRAM per rank versus the TP2 split. */
+        if (aw > g.n_head_kv_all) {
+            /* Holds for the attention world by construction; checked for the plain world. */
+            if (aw % g.n_head_kv_all != 0) {
+                fprintf(stderr, "radiance: world_size = %d cannot replicate n_head_kv = %lld; "
+                                "replication needs world to be a multiple of the KV head count\n",
+                        aw, (long long)g.n_head_kv_all);
+                return RAD_E_INVAL;
+            }
+            g.n_head_kv = 1;   /* aw / n_head_kv_all ranks share each KV head */
+            g.kv_off    = (ar / (aw / g.n_head_kv_all)) * g.head_dim;
+        } else if ((s = divide_or_fail(g.n_head_kv_all, aw, "n_head_kv", &g.n_head_kv)) < 0) {
+            return s;
+        } else {
+            /* A split rank uses the plain row-shard, except under a smaller attention world,
+             * where the even shard over `world` is the wrong cut and the block spans
+             * [kv_off, kv_off + kv_dim) instead. */
+            g.kv_off = aw == g.world ? 0 : ar * g.n_head_kv * g.head_dim;
+        }
     }
     if (arch_splits_ff && g.world > 1 && g.n_ff_all % g.world != 0) {
         g.n_ff = g.n_ff_all;   /* the plugin slices it (see the parameter's comment) */

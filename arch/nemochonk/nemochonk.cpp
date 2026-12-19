@@ -464,8 +464,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Model& m = *owned;
     m.nm = Names(ctx->scope);
 
-    /* arch_splits_ff = true: experts are split across world ranks; trunk is replicated. */
-    RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16, /*arch_splits_ff=*/true));
+    /* arch_splits_ff = true: experts are split across world ranks; trunk is replicated.
+     * attn_replicate_ok = true: a world that does not divide n_head (world 3) runs all DSA heads
+     * on every rank through the tp_dsa=false path, which declares no all-reduce on its output. */
+    RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16, /*arch_splits_ff=*/true,
+                           /*attn_world_ok=*/false, /*attn_replicate_ok=*/true));
     RAD_ARCH_TRY(parse_config(meta, m.c));
 
     const Geom& g = m.g;
@@ -715,6 +718,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.w_lm_head = decl_w(b, nm.f("output.weight"), RAD_BF16, { g.n_vocab, D },
                          RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     if (!m.w_emb || !m.w_out_read || !m.w_out_norm || !m.w_lm_head) return RAD_E_INVAL;
+    /* Ragged vocab shards (world 3): give the loader each rank's checkpoint row span. Without
+     * it share.cpp takes the even-share path and refuses 262144 rows that do not divide by 3. */
+    if (g.world > 1 && g.n_vocab_all % g.world) {
+        RAD_ARCH_TRY(rad_weight_shard_span(b, m.w_emb, g.vocab_off, g.vocab_off + g.n_vocab));
+        RAD_ARCH_TRY(rad_weight_shard_span(b, m.w_lm_head, g.vocab_off, g.vocab_off + g.n_vocab));
+    }
 
     m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
                        RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", D),
