@@ -1175,6 +1175,16 @@ struct LinearQ {
         }
         return rad_weight_shard_span_parts(b, ws, slo, shi, stot, n);
     }
+    /* This rank's [lo, hi) rows of a RAD_SHARD_ROW weight where the even share is not the cut:
+     * a replicated KV head (Geom::kv_off), or an uneven aligned share. The scale view takes the
+     * same rows in its own row units. */
+    int  span(RadBuilder* b, int64_t lo, int64_t hi) const {
+        RAD_ARCH_TRY(rad_weight_shard_span(b, w, lo, hi));
+        if (!ws) return RAD_OK;
+        if (ws_row_div == 1) return rad_weight_shard_span(b, ws, lo, hi);
+        if (lo % ws_row_div || hi % ws_row_div) return RAD_E_INVAL;
+        return rad_weight_shard_span(b, ws, lo / ws_row_div, hi / ws_row_div);
+    }
 };
 
 /* A linear's name map, declared before its weight because the weight's encoding is looked up
@@ -2109,6 +2119,9 @@ struct DenseQ {
     bool       w8h = false;
     int64_t    g8 = RAD_SCALE_GROUP;
     int64_t    w_rb = 0;
+    /* Scale-view columns per weight column when the w8h scale is a single plane [N][K/g8];
+     * 1 for a composite scale view (scale,scale.col; scale,scale.1) at [N][K]. */
+    int64_t    ws_col_div = 1;
     /* Set before declare by a block that declares the int8 activation pair such a weight reads;
      * any other block's activations are E4M3, so declare refuses the weight there. */
     bool       w8h_ok = false;
@@ -2168,6 +2181,46 @@ struct DenseQ {
             return RAD_E_INVAL;
         }
         return rad_weight_shard_span(b, s, lo / RAD_SCALE_GROUP, hi / RAD_SCALE_GROUP);
+    }
+    /* This rank's [lo, hi) columns of a RAD_SHARD_COL weight where the even share is not the cut
+     * (an uneven aligned FFN width); the w8h scale view takes the same columns in its units. */
+    int span_col(RadBuilder* b, int64_t lo, int64_t hi) const {
+        RAD_ARCH_TRY(rad_weight_shard_span(b, w, lo, hi));
+        if (!s) return RAD_OK;
+        if (w8h) {
+            if (ws_col_div <= 1) return rad_weight_shard_span(b, s, lo, hi);
+            if (lo % ws_col_div || hi % ws_col_div) return RAD_E_INVAL;
+            return rad_weight_shard_span(b, s, lo / ws_col_div, hi / ws_col_div);
+        }
+        if (mx) {
+            RAD_ARCH_TRY(rad_weight_shard_span(b, s, lo / RAD_MX_GROUP, hi / RAD_MX_GROUP));
+            return rad_weight_shard_span(b, ref, lo / RAD_MX_GROUP, hi / RAD_MX_GROUP);
+        }
+        if (lo % RAD_SCALE_GROUP || hi % RAD_SCALE_GROUP) return RAD_E_INVAL;
+        return rad_weight_shard_span(b, s, lo / RAD_SCALE_GROUP, hi / RAD_SCALE_GROUP);
+    }
+    /* A span per stacked row part (rad_weight_shard_span_parts): the w8h and MXFP4 scale views
+     * take the same rows, a block-fp8 scale plane its 128-row blocks. */
+    int span_parts(RadBuilder* b, const int64_t* lo, const int64_t* hi, const int64_t* total,
+                   int n) const {
+        auto parts = [&](rad_weight x, int64_t div) -> int {
+            if (!x) return RAD_OK;
+            int64_t plo[RAD_MAX_ROW_PARTS], phi[RAD_MAX_ROW_PARTS], ptot[RAD_MAX_ROW_PARTS];
+            for (int g = 0; g < n && g < RAD_MAX_ROW_PARTS; ++g) {
+                if (div > 1 && (lo[g] % div || hi[g] % div || total[g] % div)) return RAD_E_INVAL;
+                plo[g] = lo[g] / div;
+                phi[g] = hi[g] / div;
+                ptot[g] = total[g] / div;
+            }
+            return rad_weight_shard_span_parts(b, x, plo, phi, ptot, n);
+        };
+        RAD_ARCH_TRY(parts(w, 1));
+        if (!s) return RAD_OK;
+        if (w8h || mx) {
+            RAD_ARCH_TRY(parts(s, 1));
+            return mx ? parts(ref, 1) : RAD_OK;
+        }
+        return parts(s, RAD_SCALE_GROUP);
     }
     /* `gemm_nt_q` over this weight, `fp8a8`, `i8a8h` or `mxfp4a8` as it was declared, ranged
      * M 1..hi. `split_n`, when set, is the stored width a row slice takes its K split from
@@ -2251,6 +2304,8 @@ inline int DenseQ::declare_w8h(RadBuilder* b, const char* wn, const char* sn,
     ref = 0;
     w8h = true;
     g8 = linear_w8h_group(enc);
+    ws_col_div = (linear_w8h_scale2(enc) || linear_w8h_rowf(enc) || linear_is_iq8r(enc))
+                     ? 1 : g8;
     if (N % 16 || K % g8) {
         fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; a rotated int8 weight takes "
                         "rows in 16s and K in whole %lld-column scale groups\n",

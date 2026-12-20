@@ -1460,6 +1460,10 @@ static const RadConstraint cGemmNtQMultiIqr[] = {
     C_GE("M", 1), C_LE("M", 4), C_DIV("K", 256), C_DIV("N0", 16), C_EQ("group", 128),
     C_IN("dtype", "i8a8 i8a8h"),
 };
+static const RadConstraint cGemmNtQMultiIqrTiled[] = {
+    C_GE("M", 5), C_DIV("K", 256), C_DIV("N0", 128), C_EQ("group", 128),
+    C_IN("dtype", "i8a8 i8a8h"),
+};
 /* The gated fold over an IQR gate_up weight, to the 16-token band libr4d's row serves (the plugin
  * declares it no wider): the gated width a whole number of 128-column groups, silu only. */
 static const RadConstraint cGemmNtQGatedIqr[] = {
@@ -1566,6 +1570,9 @@ static const RadConstraint cArRmsNormQuantFp8[] = {
 /* The rotated int8 twins: `n DIV 128`, since a rotation block cannot straddle the end of a row
  * (which also gives the all-reduce's 16B words). */
 static const RadConstraint cRmsNormHadQuantI8g[] = {
+    C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cRmsNormPostI8g[] = {
     C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cArRmsNormHadQuantI8g[] = {
@@ -1973,7 +1980,7 @@ static const RadTunable tArQ84[] = {
  * all-reduce pinned, 4 blocks beat 8 by about 1.6 % at 18K-64K tokens, and 8 beat 16 and 24. */
 static const int64_t kArNblocksLane4[] = { 0, 4, 8, 16, 24 };
 static const RadTunable tArTs4Lane[] = {
-  { "nblocks",  kArNblocksLane4, NELEM(kArNblocksLane4), 8, "blocks in the grid. 0 = scale with the message and clamp" },
+  { "nblocks",  kArNblocksLane4, NELEM(kArNblocksLane4), 4, "blocks in the grid. 0 = scale with the message and clamp" },
   { "nthreads", kArNthreads, NELEM(kArNthreads), 1024, "threads per block" },
   { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_waitcnt_vscnt, 1 = vmcnt" },
   { "acq",      kArAcq,      NELEM(kArAcq),      0, "acquire fence after the flag read" },
@@ -5391,7 +5398,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "factor a 128-K block (IQR-V4's form), bf16 C; the product within f32 rounding",
   RAD_DOMAIN_DEVICE, R2D_PRIO_GEMM_FP8_M16,
   ROW(cGemmNtIqrM64), NOTUNE,
-  nullptr, nullptr, r2d_rad_gemm_iqr_m64, r2d_rad_gemm_iqr_scratch,
+  r2d_init_iqr_wcache, r2d_fini_iqr_wcache, r2d_rad_gemm_iqr_m64, r2d_rad_gemm_iqr_scratch,
   r2d_rad_layout_iqr, r2d_rad_relayout_iqr,
   nullptr, r2d_rad_unrelayout_iqr },
 
@@ -5406,6 +5413,17 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_layout_iqr_multi, r2d_rad_relayout_iqr_multi,
   nullptr, r2d_rad_unrelayout_iqr_multi },
 
+{ "gemm_iqr_multi_tiled", "gemm_nt_q_multi", "gemm",
+  "up to five prefill GEMMs over IQR weights in one launch: the 128x128x64 tile over every "
+  "slice's column tiles",
+  "M >= 5; K a multiple of 256; N0 a multiple of 128; group 128",
+  "as gemm_iqr_tiled, each slice its own weight planes and output",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_GEMM_FP8_TILED,
+  ROW(cGemmNtQMultiIqrTiled), NOTUNE,
+  r2d_init_iqr_wcache, r2d_fini_iqr_wcache, r2d_rad_gemm_iqr_multi, r2d_rad_gemm_iqr_multi_scratch,
+  r2d_rad_layout_iqr_multi, r2d_rad_relayout_iqr_multi,
+  nullptr, r2d_rad_unrelayout_iqr_multi },
+
 { "gemm_iqr_gated", "gemm_nt_q_gated", "gemm",
   "gemm_iqr_nt_m64 over a gate_up weight into the op's scratch, then gated_had_quant_i8g over the "
   "product: two launches behind one op (libr4d folds the quantiser into the GEMM's epilogue)",
@@ -5415,7 +5433,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "with an f32 scale per (row, 128) and an optional bf16 product: the pair's bytes by construction",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cGemmNtQGatedIqr), NOTUNE,
-  nullptr, nullptr, r2d_rad_gemm_iqr_gated, r2d_rad_gemm_iqr_gated_scratch,
+  r2d_init_iqr_wcache, r2d_fini_iqr_wcache, r2d_rad_gemm_iqr_gated, r2d_rad_gemm_iqr_gated_scratch,
   r2d_rad_layout_iqr, r2d_rad_relayout_iqr, nullptr, r2d_rad_unrelayout_iqr },
 
 { "gemm_iqr_tiled", "gemm_nt_q", "gemm",
@@ -5425,7 +5443,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "as gemm_iqr_nt_m64",
   RAD_DOMAIN_DEVICE, R2D_PRIO_GEMM_FP8_TILED,
   ROW(cGemmNtIqrTiled), NOTUNE,
-  nullptr, nullptr, r2d_rad_gemm_iqr_tiled, r2d_rad_gemm_iqr_scratch,
+  r2d_init_iqr_wcache, r2d_fini_iqr_wcache, r2d_rad_gemm_iqr_tiled, r2d_rad_gemm_iqr_scratch,
   r2d_rad_layout_iqr, r2d_rad_relayout_iqr,
   nullptr, r2d_rad_unrelayout_iqr },
 
@@ -6152,6 +6170,17 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cHadQuantI8gWide), NOTUNE,
   nullptr, nullptr, r2d_rad_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
   r2d_shape_rmsnorm_had_quant_i8g },
+
+{ "rmsnorm_post_had_quant_i8g", "rmsnorm_post_had_quant_i8g", "quant",
+  "post-norm + residual add + centered rmsnorm + 128-wide Hadamard + int8 quantiser in one pass",
+  "n a multiple of 128 and group 128; one workgroup per row; centered f32 gains (wadd, wadd_post); "
+  "post_eps and eps",
+  "bf16 a/x, f32 gains, int8 q with an f32 scale per (row, 128 columns); x holds the updated "
+  "residual; byte-identical to rmsnorm(a) + add + rmsnorm_had_quant_i8g",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cRmsNormPostI8g), NOTUNE,
+  nullptr, nullptr, r2d_rad_rmsnorm_post_had_quant_i8g, nullptr, nullptr, nullptr,
+  r2d_shape_rmsnorm_post_had_quant_i8g },
 
 { "gated_quant_fp8", "gated_quant_fp8", "quant",
   "an elementwise gated product and the fp8 activation quantiser in one pass; `act` silu is "

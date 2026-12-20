@@ -286,6 +286,10 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
     constexpr int KLATE = ((OPT & O_KLATE) && KWIDE && !KVP && !OLDV4) ? 1 : 0;
     typedef DT16<F16> D;
     typedef typename D::frag frag16;
+    auto wmma16 = [](const frag16& a, const frag16& b, const v8f& c) -> v8f {
+        if constexpr (F16 && HEAD_DIM < 256) return r2d_wmma_f16_da(a, b, c);
+        else return D::wmma(a, b, c);
+    };
 
     // QX (head_dim 256): the query is held once, not twice. A B operand is replicated in both
     // half-waves, but each half only multiplies its own copy (header), so register i carries
@@ -337,7 +341,7 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
     // split sp walks its share of the workgroup's tile range, then writes its unnormalised O and its
     // (m, l) for r2d_attn_prefill_merge to combine. One split is the plain kernel.
     const int nsplit = (a.splits > 1 && a.scratch) ? a.splits : 1;
-    const int qb = blockIdx.x, kvh = blockIdx.y;
+    const int qb = (int)gridDim.x - 1 - (int)blockIdx.x, kvh = blockIdx.y;
     const int seq = (int)blockIdx.z / nsplit, sp = (int)blockIdx.z - seq * nsplit;
     const int ctx = a.seqused_k[seq];
 
@@ -781,8 +785,8 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
                         }
                         const frag16 qs = r2d_swap16_frag<D>(qf[i]);
                         if (SGB) sched_barrier();
-                        s = D::wmma(kb[0], qf[i], s);
-                        s = D::wmma(kb[1], qs, s);
+                        s = wmma16(kb[0], qf[i], s);
+                        s = wmma16(kb[1], qs, s);
                     }
                 } else
                 #pragma unroll
@@ -799,7 +803,7 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
                     }
                     if (SGB) sched_barrier();
                     #pragma unroll
-                    for (int j = 0; j < PF; ++j) s = D::wmma(kb[j], qf[g + j], s);
+                    for (int j = 0; j < PF; ++j) s = wmma16(kb[j], qf[g + j], s);
                 }
             }
             if (KLATE && mt == MT - 1 && ti + 1 < ntiles) fetchK(k0 + TILE, blkn);
@@ -876,7 +880,7 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
                     }
                     if (SGB) sched_barrier();
                     #pragma unroll
-                    for (int j = 0; j < PF; ++j) acc[g + j] = D::wmma(vb[j], p16, acc[g + j]);
+                    for (int j = 0; j < PF; ++j) acc[g + j] = wmma16(vb[j], p16, acc[g + j]);
                 }
             }
         }

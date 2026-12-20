@@ -258,6 +258,55 @@ inline void r2d_ar_hip_sys_fence(hipStream_t st) {
   (void)hipStreamWaitEvent(st, ev, 0);
 }
 
+constexpr uint8_t kR2dArFenceAgent   = 4u;       // kFenceOverridePeer (agent-scope only)
+constexpr uint8_t kR2dArFenceAcqSys  = 4u | 1u;  // kFenceOverridePeer | kFenceAcquireSystem
+constexpr uint8_t kR2dArFenceRelSys  = 4u | 2u;  // kFenceOverridePeer | kFenceReleaseSystem
+constexpr uint8_t kR2dArFenceBothSys = 4u | 3u;  // kFenceOverridePeer | kFenceAcquireSystem | kFenceReleaseSystem
+
+inline void r2d_ar_aql_next_fence(hipStream_t st, uint8_t mask) {
+  using owns_fn_t = int (*)(void*);
+  using set_fn_t  = void (*)(uint8_t);
+  static owns_fn_t owns_fn =
+      reinterpret_cast<owns_fn_t>(dlsym(RTLD_DEFAULT, "rad_aql_owns_stream"));
+  static set_fn_t set_fn =
+      reinterpret_cast<set_fn_t>(dlsym(RTLD_DEFAULT, "rad_aql_set_next_fence"));
+  if (owns_fn && set_fn && owns_fn((void*)st)) set_fn(mask);
+}
+
+// RDNA2 Table 38/39 non-polluting GL2 (slc dlc = Hit-No-Allocate) helpers for coarse P2P collectives.
+__device__ __forceinline__ void r2d_ar_store_nt_u4(uint4* dst, uint4 v) {
+  typedef unsigned int v4u __attribute__((ext_vector_type(4)));
+  const uint64_t addr = (uint64_t)(uintptr_t)dst;
+  const v4u vec{v.x, v.y, v.z, v.w};
+  asm volatile("global_store_dwordx4 %0, %1, off slc dlc\n" :: "v"(addr), "v"(vec) : "memory");
+}
+
+__device__ __forceinline__ void r2d_ar_store_nt_i4(int4* dst, int4 v) {
+  typedef unsigned int v4u __attribute__((ext_vector_type(4)));
+  const uint64_t addr = (uint64_t)(uintptr_t)dst;
+  const v4u vec{(unsigned)v.x, (unsigned)v.y, (unsigned)v.z, (unsigned)v.w};
+  asm volatile("global_store_dwordx4 %0, %1, off slc dlc\n" :: "v"(addr), "v"(vec) : "memory");
+}
+
+__device__ __forceinline__ void r2d_ar_store_nt_u1(unsigned int* dst, unsigned int v) {
+  const uint64_t addr = (uint64_t)(uintptr_t)dst;
+  asm volatile("global_store_dword %0, %1, off slc dlc\n" :: "v"(addr), "v"(v) : "memory");
+}
+
+__device__ __forceinline__ uint4 r2d_ar_load_nt_u4(const uint4* src) {
+  typedef unsigned int v4u __attribute__((ext_vector_type(4)));
+  const v4u vec = __builtin_nontemporal_load((const v4u*)src);
+  return make_uint4(vec[0], vec[1], vec[2], vec[3]);
+}
+__device__ __forceinline__ int4 r2d_ar_load_nt_i4(const int4* src) {
+  typedef int v4i __attribute__((ext_vector_type(4)));
+  const v4i vec = __builtin_nontemporal_load((const v4i*)src);
+  return make_int4(vec[0], vec[1], vec[2], vec[3]);
+}
+__device__ __forceinline__ unsigned int r2d_ar_load_nt_u1(const unsigned int* src) {
+  return __builtin_nontemporal_load(src);
+}
+
 // Host side: checks stride and grid against the real allocations. Every scratch, flag and seq
 // pointer comes from hipMalloc / hipIpcOpenMemHandle, so the runtime can report its extent; a
 // pointer it cannot size is refused.

@@ -18,7 +18,7 @@ using std::max;
 #define B_BLOCK_SIZE  16
 
 // ---- prefill ---------------------------------------------------------------------------------
-#define P_NWARPS 16
+#define P_NWARPS 8
 #define P_TILE   32
 #define P_OPT    3430923
 
