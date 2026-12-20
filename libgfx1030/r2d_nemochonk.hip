@@ -2077,7 +2077,9 @@ extern "C" int r2d_rad_dsa_token_score(const RadArgs* a, RadStream stream) {
         const char* e = std::getenv("RAD_DSA_SCORE_TILED");
         return !(e && e[0] == '0');
     }();
-    if (tiled_ok && n == kScN && h <= kScH && rows >= kScRows) {
+    /* J181 (V620, 262k cached): tiled wins from 128 rows (1.46-2.06x) and loses below (0.07x at
+     * 16-64 rows, where the per-key kernel's early exit is cheaper than the tile set-up). */
+    if (tiled_ok && n == kScN && h <= kScH && rows >= 128) {
         const dim3 tgrid((unsigned)((out.shape[1] + kScKeys - 1) / kScKeys),
                          (unsigned)((rows + kScRows - 1) / kScRows));
         return R2D_EMIT(stream, dsa_token_score_tiled_kernel, tgrid, dim3(128), 0,
