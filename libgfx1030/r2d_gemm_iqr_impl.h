@@ -59,6 +59,7 @@ struct Operands {
     long long scratch_bytes;
     void* instance;
     long long M, N, K, nkb, a_ld, sa_ld;
+    long long w_rows, w_row;
     uint32_t word;
     bool chain;   /* the chained forms (r2d_chain.h): the engine resolved the row with chain = 1 */
 };
@@ -66,9 +67,10 @@ struct Operands {
 struct IqrWCacheKey {
     const void* w;
     const void* s;
-    uint32_t N, K, word;
+    uint32_t N, K, word, wN, wrow;
     bool operator==(const IqrWCacheKey& o) const {
-        return w == o.w && s == o.s && N == o.N && K == o.K && word == o.word;
+        return w == o.w && s == o.s && N == o.N && K == o.K && word == o.word &&
+               wN == o.wN && wrow == o.wrow;
     }
 };
 
@@ -77,6 +79,7 @@ struct IqrWCacheHash {
         size_t h = std::hash<const void*>{}(k.w);
         h ^= std::hash<const void*>{}(k.s) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= (size_t)k.N * 1315423911ULL ^ ((size_t)k.K << 16) ^ k.word;
+        h ^= (size_t)k.wN * 2654435761ULL ^ ((size_t)k.wrow << 7);
         return h;
     }
 };
@@ -110,7 +113,7 @@ inline IqrWSlot iqr_wcache_get(void* instance, const Ctx& c, uint32_t N, long lo
     IqrWSlot out{};
     if (!instance || !iqr_wcache_enabled()) return out;
     auto* inst = static_cast<IqrWCacheInst*>(instance);
-    const IqrWCacheKey key{ c.W, c.S, N, (uint32_t)K, word };
+    const IqrWCacheKey key{ c.W, c.S, N, (uint32_t)K, word, c.N, c.w_row };
     std::lock_guard<std::mutex> lk(inst->mu);
     auto it = inst->map.find(key);
     if (it != inst->map.end()) {
@@ -165,7 +168,12 @@ inline int operands(const RadArgs* a, Operands* g) {
     if (g->M < 1 || r2d_numel(g->y) % g->M) return R2D_NO(RAD_E_SHAPE);
     g->N = r2d_numel(g->y) / g->M;
     g->K = g->b->shape[1];
-    if (g->b->shape[0] != g->N || g->N % 16 || g->K % kFK) return R2D_NO(RAD_E_SHAPE);
+    g->w_row = r2d_geti_or(a, "w_row", 0);
+    g->w_rows = r2d_geti_or(a, "w_rows", 0);
+    if (g->w_rows <= 0) g->w_rows = g->N;
+    if (g->w_rows < g->N || g->w_row < 0 || g->w_row + g->N > g->w_rows)
+        return R2D_NO(RAD_E_SHAPE);
+    if (g->b->shape[0] != g->w_rows || g->N % 16 || g->K % kFK) return R2D_NO(RAD_E_SHAPE);
     g->nkb = g->K / kBlock;
     if (g->a->shape[0] != g->M || r2d_numel(g->a) != g->M * g->K) return R2D_NO(RAD_E_SHAPE);
     if (g->as->shape[0] != g->M || g->as->shape[1] != g->nkb) return R2D_NO(RAD_E_SHAPE);
@@ -175,7 +183,10 @@ inline int operands(const RadArgs* a, Operands* g) {
     if (!r2d_aligned(g->a->data, 16) || !r2d_aligned(g->b->data, 256)) return R2D_NO(RAD_E_ALIGN);
     if (g->a_ld % 16) return R2D_NO(RAD_E_ALIGN);   /* the B fragment's 16-byte reads */
     const Form f = form(g->word);
-    if (is_trellis(f.kind) && g->N % ((long long)1 << f.lrun)) return R2D_NO(RAD_E_SHAPE);
+    if ((g->w_rows != g->N || g->w_row != 0) && !is_trellis(f.kind))
+        return R2D_NO(RAD_E_SHAPE);
+    if (is_trellis(f.kind) && (g->w_rows % ((long long)1 << f.lrun) || g->w_row % 16))
+        return R2D_NO(RAD_E_SHAPE);
     return RAD_OK;
 }
 
@@ -183,8 +194,9 @@ inline Ctx ctx_of(const Operands& g) {
     Ctx c{};
     c.W = (const uint8_t*)g.b->data;
     c.S = (const uint8_t*)g.bs->data;
-    c.N = (uint32_t)g.N;
+    c.N = (uint32_t)g.w_rows;
     c.nkb = (uint32_t)g.nkb;
+    c.w_row = (uint32_t)g.w_row;
     const Form f = form(g.word);
     c.run_tiles = is_trellis(f.kind) ? (1u << f.lrun) / 16u : 1u;
     return c;
@@ -303,6 +315,7 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
         D::stage(s_tab, c, tid, KW * kWave);
         __syncthreads();
     }
+    const uint32_t wrt = rt + (c.w_row >> 4);
 
     float acc[16][MT];
 #pragma unroll
@@ -326,7 +339,7 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
             cf_ptr = r2d_gptr<float>(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
     }
 
-    typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb), nxt;
+    typename D::Raw cur = D::fetch(c, wrt, wave, lane, wave < c.nkb), nxt;
     uint32_t xc[MT], xn[MT];
     float as_cur[MT], as_nxt[MT];
     float fs_cur = 0.0f, fs_nxt = 0.0f;
@@ -340,7 +353,7 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
     }
     for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
         if (kb + KW < c.nkb) {
-            nxt = D::fetch(c, rt, kb + KW, lane, true);
+            nxt = D::fetch(c, wrt, kb + KW, lane, true);
             const uint32_t kb_n = (uint32_t)__builtin_amdgcn_readfirstlane(kb + KW);
 #pragma unroll
             for (uint32_t m = 0; m < MT; ++m) {
@@ -352,7 +365,7 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
         if constexpr (!D::MAD) {
             uint32_t w[16];
             D::rows(cur, c, 1.0f, w);
-            const uint16_t* sp = (const uint16_t*)c.S + ((size_t)rt * c.nkb + kb) * 16u;
+            const uint16_t* sp = (const uint16_t*)c.S + ((size_t)wrt * c.nkb + kb) * 16u;
 #pragma unroll
             for (uint32_t m = 0; m < MT; ++m) {
                 const float asm_ = as_cur[m];
@@ -369,7 +382,7 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
         if constexpr (!ROWF) {
             /* A bf16 scale a (row, 128) (libr4d's UNS form): each row's sum folded with its own
              * scale, the activation's bias sum taken off in the dot. */
-            const uint16_t* sp = (const uint16_t*)c.S + ((size_t)rt * c.nkb + kb) * 16u;
+            const uint16_t* sp = (const uint16_t*)c.S + ((size_t)wrt * c.nkb + kb) * 16u;
             uint32_t xs[MT][4];
             int xsum[MT];
 #pragma unroll
@@ -514,6 +527,7 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     }
     uint8_t* const tr = s_tr + wave * kTrBytes;
     const uint32_t rt = blockIdx.x, row0 = rt * 16u;
+    const uint32_t wrt = rt + (c.w_row >> 4);
     const uint32_t m0 = blockIdx.y * 16u * NT;
     const uint32_t mg = M - m0 < 16u * NT ? M - m0 : 16u * NT;
     /* Token tile j is the group's tokens 16 j .. 16 j + 15; native non-DPP sdot4 over 8x4
@@ -542,10 +556,10 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         }
     }
     uint32_t nflush = 0;
-    typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb), nxt;
+    typename D::Raw cur = D::fetch(c, wrt, wave, lane, wave < c.nkb), nxt;
     for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
         if constexpr (NT > 1) {
-            if (kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
+            if (kb + KW < c.nkb) nxt = D::fetch(c, wrt, kb + KW, lane, true);
         }
         uint32_t w[16];
         D::rows(cur, c, 1.0f, w);
@@ -619,7 +633,7 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
             }
         }
         if constexpr (NT == 1) {
-            if (kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
+            if (kb + KW < c.nkb) nxt = D::fetch(c, wrt, kb + KW, lane, true);
         }
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
         __builtin_amdgcn_wave_barrier();
@@ -691,7 +705,8 @@ void iqr_decode_to_i8_kernel(Ctx c, int8_t* __restrict__ W_out, uint32_t K, uint
         __syncthreads();
     }
     const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & (kWave - 1u);
-    const bool sp_ok = D::MAD && (c.run_tiles == 8u) && ((rt0 & 7u) == 0u) && ((nunits / c.nkb) % 8u == 0u);
+    const bool sp_ok = D::MAD && (c.run_tiles == 8u) && ((rt0 & 7u) == 0u) &&
+                       ((nunits / c.nkb) % 8u == 0u);
     if (sp_ok) {
         const uint32_t kb = blockIdx.x % c.nkb;
         const uint32_t rg = blockIdx.x / c.nkb;
@@ -792,8 +807,10 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
     const float* sp = XS + (size_t)(tid < 64u ? (m0 + tid < M ? m0 + tid : M - 1u) : 0u) * xs_ld;
     const uint32_t ncol0 = n_off + n0 + wn * 32u + ln * 4u;
     const uint32_t ncol1 = ncol0 + 16u;
+    const uint32_t wcol0 = c.w_row + ncol0;
+    const uint32_t wcol1 = wcol0 + 16u;
     const uint16_t* wsp0 = ROWF ? nullptr
-                                : ((const uint16_t*)c.S + ((size_t)(ncol0 >> 4) * c.nkb * 16u + ln * 4u));
+                                : ((const uint16_t*)c.S + ((size_t)(wcol0 >> 4) * c.nkb * 16u + ln * 4u));
     const uint16_t* wsp1 = ROWF ? nullptr : (wsp0 + (size_t)c.nkb * 16u);
 
     float acc[4][8];
@@ -951,8 +968,8 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
     float rsc[8];
     if constexpr (ROWF) {
         const float* rbase = (const float*)c.S;
-        const r2d_u32x4 v0 = *(iqr_g4u)(rbase + ncol0);
-        const r2d_u32x4 v1 = *(iqr_g4u)(rbase + ncol1);
+        const r2d_u32x4 v0 = *(iqr_g4u)(rbase + wcol0);
+        const r2d_u32x4 v1 = *(iqr_g4u)(rbase + wcol1);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             rsc[k]     = __uint_as_float(v0[k]);
@@ -1023,8 +1040,10 @@ __device__ __forceinline__ void iqr_pf_dot4_128_core(Ctx c, const int8_t* __rest
     const float* sp = XS + (size_t)(tid < 128u ? (m0 + tid < M ? m0 + tid : M - 1u) : 0u) * xs_ld;
     const uint32_t ncol0 = n_off + n0 + wn * 32u + ln * 4u;
     const uint32_t ncol1 = ncol0 + 16u;
+    const uint32_t wcol0 = c.w_row + ncol0;
+    const uint32_t wcol1 = wcol0 + 16u;
     const uint16_t* wsp0 = ROWF ? nullptr
-                                : ((const uint16_t*)c.S + ((size_t)(ncol0 >> 4) * c.nkb * 16u + ln * 4u));
+                                : ((const uint16_t*)c.S + ((size_t)(wcol0 >> 4) * c.nkb * 16u + ln * 4u));
     const uint16_t* wsp1 = ROWF ? nullptr : (wsp0 + (size_t)c.nkb * 16u);
 
     float acc[8][8];
@@ -1178,8 +1197,8 @@ __device__ __forceinline__ void iqr_pf_dot4_128_core(Ctx c, const int8_t* __rest
     float rsc[8];
     if constexpr (ROWF) {
         const float* rbase = (const float*)c.S;
-        const r2d_u32x4 v0 = *(iqr_g4u)(rbase + ncol0);
-        const r2d_u32x4 v1 = *(iqr_g4u)(rbase + ncol1);
+        const r2d_u32x4 v0 = *(iqr_g4u)(rbase + wcol0);
+        const r2d_u32x4 v1 = *(iqr_g4u)(rbase + wcol1);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             rsc[k]     = __uint_as_float(v0[k]);
@@ -1396,8 +1415,8 @@ __device__ __forceinline__ void iqr_pf_dot4_k128_core(Ctx c, const int8_t* __res
     }
 
     const float* rbase = (const float*)c.S;
-    const r2d_u32x4 v0 = *(iqr_g4u)(rbase + ncol0);
-    const r2d_u32x4 v1 = *(iqr_g4u)(rbase + ncol1);
+    const r2d_u32x4 v0 = *(iqr_g4u)(rbase + c.w_row + ncol0);
+    const r2d_u32x4 v1 = *(iqr_g4u)(rbase + c.w_row + ncol1);
     float rsc[8];
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -1502,7 +1521,7 @@ void iqr_pf_splitk_reduce_kernel(Ctx c, const float* __restrict__ partial, uint1
             s.x += p.x; s.y += p.y; s.z += p.z; s.w += p.w;
         }
         if constexpr (ROWF) {
-            const float4 r = *(const float4*)((const float*)c.S + n_off + c0);
+            const float4 r = *(const float4*)((const float*)c.S + c.w_row + n_off + c0);
             s.x *= r.x; s.y *= r.y; s.z *= r.z; s.w *= r.w;
         }
         *(iqr_g2uw)(Y + (size_t)m * N + n_off + c0) =
@@ -1537,8 +1556,8 @@ void iqr_pf_splitk_reduce_gated_kernel(Ctx c, const float* __restrict__ partial,
         su.x += pu.x; su.y += pu.y; su.z += pu.z; su.w += pu.w;
     }
     if constexpr (ROWF) {
-        const float4 rg = *(const float4*)((const float*)c.S + c0);
-        const float4 ru = *(const float4*)((const float*)c.S + n + c0);
+        const float4 rg = *(const float4*)((const float*)c.S + c.w_row + c0);
+        const float4 ru = *(const float4*)((const float*)c.S + c.w_row + n + c0);
         sg.x *= rg.x; sg.y *= rg.y; sg.z *= rg.z; sg.w *= rg.w;
         su.x *= ru.x; su.y *= ru.y; su.z *= ru.z; su.w *= ru.w;
     }
@@ -1602,7 +1621,8 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
                 using CH = decltype(ch_tag);
                 const uint32_t nunits = (N / 16u) * c.nkb;
                 rc = R2D_EMIT(stream, (iqr_decode_to_i8_kernel<F, CH>), dim3((nunits + 7u) / 8u),
-                              dim3(256), 0, c, w_i8, (uint32_t)g.K, nunits, 0u, cached_flag);
+                              dim3(256), 0, c, w_i8, (uint32_t)g.K, nunits,
+                              (uint32_t)(c.w_row >> 4), cached_flag);
                 if (rc != RAD_OK) return R2D_NO(RAD_E_DEVICE);
                 const uint32_t ns = N;
                 const uint32_t n0 = 0u;
@@ -1666,7 +1686,8 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
                     const uint32_t ns = std::min(n_chunk, N - n0);
                     const uint32_t nunits = (ns / 16u) * c.nkb;
                     rc = R2D_EMIT(stream, (iqr_decode_to_i8_kernel<F, CH>), dim3((nunits + 7u) / 8u),
-                                  dim3(256), 0, c, w_i8, (uint32_t)g.K, nunits, n0 / 16u,
+                                  dim3(256), 0, c, w_i8, (uint32_t)g.K, nunits,
+                                  (uint32_t)(n0 / 16u + (c.w_row >> 4)),
                                   (uint32_t*)nullptr);
                     if (rc != RAD_OK) break;
                     uint32_t sk = iqr_pf_sk(M, ns, c.nkb);
@@ -1790,8 +1811,8 @@ int launch_multi_form(const IqrMultiSlices& S, uint32_t total_blocks, uint32_t M
         for (uint32_t s = 0u; s < S.n; ++s) {
             const uint32_t nunits = (S.N[s] / 16u) * S.c[s].nkb;
             rc = R2D_EMIT(stream, (iqr_decode_to_i8_kernel<F, R2dUnchained>),
-                          dim3((nunits + 7u) / 8u), dim3(256), 0, S.c[s], S.w[s], K, nunits, 0u,
-                          S.wflag[s]);
+                          dim3((nunits + 7u) / 8u), dim3(256), 0, S.c[s], S.w[s], K, nunits,
+                          (uint32_t)(S.c[s].w_row >> 4), S.wflag[s]);
             if (rc != RAD_OK) return R2D_NO(RAD_E_DEVICE);
         }
         const dim3 pgrid(nt, (M + 127u) / 128u);

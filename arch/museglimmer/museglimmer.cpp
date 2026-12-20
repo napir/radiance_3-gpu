@@ -312,6 +312,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.layers.resize((size_t)g.n_layer);
     RAD_ARCH_TRY(m.layers[0].rq.probe(b, nm, g, nm.f("blk.0.attn_q"),
                                       { nm.ckpt("%s.0.self_attn.q_proj.weight", pre) }));
+    int64_t q_run = 0;
     {
         RadEncoding e0{};
         const bool known = weight_enc(b, nm.f("blk.0.attn_q.weight"), &e0);
@@ -320,13 +321,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.iqr_v4 = known && !m.iq8r && form == W8hForm::Trellis && linear_w8h_mad(e0);
         m.rotated_i8 = m.iq8r || m.iqr_v4;
         if (m.rotated_i8) m.rot_group = linear_w8h_group(e0);
+        if (m.iqr_v4) {
+            const RadEncPlane* tp = rad_enc_plane(&e0, "trellis");
+            if (tp && tp->block[0] > 0) q_run = tp->block[0];
+        }
     }
-    /* IQR-V4's computed trellis tail-bites over runs of `tcq_rows` weight rows. The rank's
-     * feed-forward share must start and end on a run boundary, or the boundary rows decode
-     * against the wrong continuation; cut the gate_up weight's runs into uneven rank widths
-     * (39 runs of 512 on 4 ranks: 10, 10, 10, 9). Probe layer 0's gate_up now to read its run
-     * width; the block's later declare reuses that map. */
-    int64_t ff_align = 0, ff_lo = 0, ff_hi = 0;
+    /* IQR-V4's computed trellis tail-bites over runs of `tcq_rows` weight rows, and IQ8R's
+     * activations scale per 256 columns: the feed-forward share starts and ends on a whole
+     * aligned block (trellis run or activation group). Probe layer 0's gate_up now to read the
+     * trellis run width; the block's later declare reuses that map. */
+    int64_t ff_align = m.iq8r ? m.rot_group : 0, ff_lo = 0, ff_hi = 0;
     if (m.iqr_v4) {
         RAD_ARCH_TRY(m.layers[0].rgu.probe(
             b, nm, g, nm.f("blk.0.ffn_gate_up"),
@@ -341,7 +345,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!aligned_shard_span(g.n_ff_all, g.world, g.rank, ff_align, &ff_lo, &ff_hi)) {
         fprintf(stderr, "radiance: museglimmer: feed-forward width %lld does not split over %d "
                         "ranks%s\n", (long long)g.n_ff_all, g.world,
-                ff_align > 0 ? " on whole trellis runs" : "");
+                ff_align > 0 ? " on whole aligned blocks" : "");
         return RAD_E_UNSUPPORTED;
     }
     if (ff_align > 0) g.n_ff = ff_hi - ff_lo;
@@ -352,6 +356,27 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "feed-forward %lld)\n", (long long)m.rot_group, (long long)g.n_embd,
                 (long long)q_dim, (long long)g.n_ff);
         return RAD_E_UNSUPPORTED;
+    }
+    /* An IQR-V4 q/gate rank narrower than the trellis run loads the whole containing run and
+     * feeds its slice to the GEMM at `w_row`; the continuation of the first row tile stays in
+     * the stored run instead of crossing ranks. */
+    bool q_extended = false;
+    int64_t q_w_row = 0, q_span_lo = 0, q_span_hi = 0;
+    if (m.iqr_v4 && q_run > q_dim) {
+        const int64_t q_full = q_dim * g.world;
+        if (q_run <= q_full) {
+            if (q_run % q_dim || q_full % q_run) {
+                fprintf(stderr, "radiance: museglimmer: attention width %lld over %d ranks does "
+                                "not split on %lld-row trellis runs\n", (long long)q_full,
+                        g.world, (long long)q_run);
+                return RAD_E_UNSUPPORTED;
+            }
+            q_extended = true;
+            const int64_t row0 = (int64_t)g.rank * q_dim;
+            q_span_lo = (row0 / q_run) * q_run;
+            q_span_hi = q_span_lo + q_run;
+            q_w_row = row0 - q_span_lo;
+        }
     }
 
     /* ---- activation buffers, sized at max_tok and shared by every layer; liveness over the
@@ -458,7 +483,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           std::initializer_list<const char*> src, int64_t n_out, int64_t n_in,
                           int shard, const ActQ& a, rad_buf y,
                           std::initializer_list<int64_t> parts,
-                          int64_t span_lo = 0, int64_t span_hi = 0) -> int {
+                          int64_t span_lo = 0, int64_t span_hi = 0,
+                          int64_t expect_run = 0) -> int {
         if (!L.mapped) RAD_ARCH_TRY(L.probe(b, nm, g, base, src));
         const char* wn = nm.f("%s.weight", base);
         RadEncoding e{};
@@ -474,6 +500,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "rotated trunk (layer 0 attn_q selects %s)\n", wn, en,
                     m.iq8r ? "IQ8R" : "computed-trellis IQR");
             return RAD_E_DTYPE;
+        }
+        if (expect_run > 0) {
+            const RadEncPlane* tp = rad_enc_plane(&e, "trellis");
+            if (!tp || tp->block[0] != expect_run) {
+                fprintf(stderr, "radiance: '%s' has trellis runs of %lld rows, not the %lld-row "
+                                "run its rank slice expects\n", wn,
+                        (long long)(tp ? tp->block[0] : 0), (long long)expect_run);
+                return RAD_E_DTYPE;
+            }
         }
         return L.declare(b, nm, g, base, n_out, n_in, shard, grp_layer((int)l), src, a, y, 0,
                          parts, span_lo, span_hi);
@@ -553,10 +588,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * quantiser's where the norm writes none. The three after q read it as fed. */
             ActQ h_shared = m.a_h;
             h_shared.q8_fed = h_shared.q8_rot = true;
+            if (q_extended) {
+                lay.rq.w_rows = lay.rgate.w_rows = q_run;
+                lay.rq.w_row = lay.rgate.w_row = q_w_row;
+            }
             RAD_ARCH_TRY(rot_linear(l, lay.rq, nm.f("blk.%d.attn_q", (int)l), {src_q}, q_dim,
-                                    g.n_embd, RAD_SHARD_ROW, m.a_h, m.b_q, {}));
+                                    g.n_embd, RAD_SHARD_ROW, m.a_h, m.b_q, {},
+                                    q_extended ? q_span_lo : 0, q_extended ? q_span_hi : 0,
+                                    q_run));
             RAD_ARCH_TRY(rot_linear(l, lay.rgate, nm.f("blk.%d.attn_gate", (int)l), {src_gate},
-                                    q_dim, g.n_embd, RAD_SHARD_ROW, h_shared, m.b_gate, {}));
+                                    q_dim, g.n_embd, RAD_SHARD_ROW, h_shared, m.b_gate, {},
+                                    q_extended ? q_span_lo : 0, q_extended ? q_span_hi : 0,
+                                    q_run));
             RAD_ARCH_TRY(rot_linear(l, lay.rk, nm.f("blk.%d.attn_k", (int)l), {src_k}, kv_dim,
                                     g.n_embd, RAD_SHARD_ROW, h_shared, m.b_k, {}));
             RAD_ARCH_TRY(rot_linear(l, lay.rv, nm.f("blk.%d.attn_v", (int)l), {src_v}, kv_dim,
@@ -598,6 +641,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         if (m.rotated_i8 && m.iqr_v4 && m.rot_group == RAD_SCALE_GROUP &&
             (g.n_embd % 256) == 0 && (q_dim % 128) == 0 && (kv_dim % 128) == 0 &&
+            lay.rq.w_rows == lay.rq.N && lay.rgate.w_rows == lay.rgate.N &&
             lay.rq.iqr && lay.rgate.iqr && lay.rk.iqr && lay.rv.iqr &&
             lay.rq.w && lay.rgate.w && lay.rk.w && lay.rv.w &&
             lay.rq.ws && lay.rgate.ws && lay.rk.ws && lay.rv.ws &&

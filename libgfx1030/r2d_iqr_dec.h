@@ -58,6 +58,7 @@ struct Ctx {
     const int8_t* tab;      /* the form's table, staged in LDS */
     uint32_t N, nkb;
     uint32_t run_tiles;     /* a trellis run's 16-row tiles */
+    uint32_t w_row;         /* first weight row of this GEMM's output slice */
 };
 
 /* The LDS tile a unit is transposed through: 16 rows of 128 bytes and 16 of padding. gfx11's
@@ -126,13 +127,14 @@ __device__ __forceinline__ uint32_t bf16_bits(float x) {
 /* A row's own scale for 128-K block kb, as bf16 bits. */
 template <class F>
 __device__ __forceinline__ uint32_t own_scale(const Ctx& c, uint32_t r, uint32_t kb) {
-    const size_t i = ((size_t)(r / 16u) * c.nkb + kb) * 16u + r % 16u;
+    const uint32_t wr = c.w_row + r;
+    const size_t i = ((size_t)(wr / 16u) * c.nkb + kb) * 16u + wr % 16u;
     if constexpr (F::SC == kBf16) {
         return r2d_gptr<uint16_t>(c.S)[i];
     } else {
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
         const float R2D_IQR_GADDR* s2 = r2d_gptr<float>(c.S + s2_off(f, c.N, (int64_t)c.nkb * 128));
-        return bf16_bits(s2[F::SC == kE4m3Row ? r : 0u] * e4m3(r2d_gptr<uint8_t>(c.S)[i]));
+        return bf16_bits(s2[F::SC == kE4m3Row ? wr : 0u] * e4m3(r2d_gptr<uint8_t>(c.S)[i]));
     }
 }
 /* The scale the GEMM folds a row's block kb at: its own, or with LRB its block's. */
@@ -141,7 +143,7 @@ __device__ __forceinline__ uint32_t fold_scale(const Ctx& c, uint32_t r, uint32_
     if constexpr (F::LRB != 0) {
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
         const uint16_t R2D_IQR_GADDR* bp = r2d_gptr<uint16_t>(c.S + blk_off(f, c.N, (int64_t)c.nkb * 128));
-        return bp[(size_t)(r >> F::LRB) * c.nkb + kb];
+        return bp[(size_t)((c.w_row + r) >> F::LRB) * c.nkb + kb];
     } else {
         return own_scale<F>(c, r, kb);
     }
@@ -163,7 +165,7 @@ __device__ __forceinline__ float fold_f32(const Ctx& c, uint32_t r, uint32_t kb)
 /* The factor row r's sums take in the epilogue: its kRowF32 scale, else 1. */
 template <class F>
 __device__ __forceinline__ float row_scale(const Ctx& c, uint32_t r) {
-    if constexpr (F::SC == kRowF32) return r2d_gptr<float>(c.S)[r];
+    if constexpr (F::SC == kRowF32) return r2d_gptr<float>(c.S)[c.w_row + r];
     else { (void)c; (void)r; return 1.0f; }
 }
 
@@ -435,7 +437,7 @@ struct Dec {
         if constexpr (F::KIND == kZero) {
             constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
             const uint8_t* zp = c.W + aux_off(f, c.N, (int64_t)c.nkb * 128) +
-                                ((size_t)rt * c.nkb + kb) * 16u;
+                                ((size_t)(rt + (c.w_row >> 4)) * c.nkb + kb) * 16u;
             const uint4 z4 = *r2d_gptr<uint4>(zp);   /* the tile's 16 rows, one byte each */
             const uint32_t zd[4] = { z4.x, z4.y, z4.z, z4.w };
 #pragma unroll
