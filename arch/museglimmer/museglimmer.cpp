@@ -1030,7 +1030,9 @@ static void qkv_multi_step(RadCtx* c, const Model& m, const Layer& y, int64_t T,
  * a slice folds its words as the whole step does. */
 static int64_t overlap_split(const Model& m, int64_t T) {
     if (!m.overlap || T < 2 * kOverlapRows) return 0;
-    return (T / 2) / 128 * 128;
+    int64_t k = ((T + 127) / 128) / 2;
+    if ((k & 1) && k > 1) --k;        /* even 128-row slices: the 18-tile multi fills all 36 CUs */
+    return k * 128;
 }
 
 static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int64_t cut) {
@@ -1041,6 +1043,19 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
     auto reduce = [&](rad_op op, int64_t r0, int64_t n) {
         lanes_ok = lanes_ok && rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK;
         RAD_ISSUE_N(c, op, n * E, brow_slice(m.b_h, r0, n, E), RAD_NONE);
+        lanes_ok = rad_lane(c, 0) == RAD_OK && lanes_ok;
+    };
+    /* The all-reduce and the fused FFN post-norm/quant that consumes it on lane 1, so the norm
+     * rides behind the other slice's compute instead of the critical lane 0. */
+    auto reduce_norm = [&](rad_op op, int64_t r0, int64_t n, const Layer& y) {
+        lanes_ok = lanes_ok && rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK;
+        RAD_ISSUE_N(c, op, n * E, brow_slice(m.b_h, r0, n, E), RAD_NONE);
+        if (y.op_fused_ffn)
+            RAD_ISSUE_N(c, y.op_fused_ffn, n,
+                        brow_slice(m.b_h, r0, n, E), RAD_W(y.w_post),
+                        brow_slice(m.b_x, r0, n, E), RAD_W(y.w_fnorm),
+                        brow_slice(m.a_h.cq(), r0, n, E),
+                        brow_slice(m.a_h.cs(), r0, n, E / m.rot_group));
         lanes_ok = rad_lane(c, 0) == RAD_OK && lanes_ok;
     };
     auto join_back = [&] { lanes_ok = rad_lane_join(c, 1, 0) == RAD_OK && lanes_ok; };
@@ -1149,13 +1164,15 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
             RAD_ISSUE_N(c, y.op_add, n, brow_slice(m.b_x, r0, n, E),
                         brow_slice(m.b_h, r0, n, E), brow_slice(m.b_x, r0, n, E));
     };
-    auto ffn = [&](const Layer& y, int64_t r0, int64_t n) {
-        if (y.op_fused_ffn)
-            RAD_ISSUE_N(c, y.op_fused_ffn, n,
-                        brow_slice(m.b_h, r0, n, E), RAD_W(y.w_post),
-                        brow_slice(m.b_x, r0, n, E), RAD_W(y.w_fnorm),
-                        brow_slice(m.a_h.cq(), r0, n, E),
-                        brow_slice(m.a_h.cs(), r0, n, E / m.rot_group));
+    auto ffn = [&](const Layer& y, int64_t r0, int64_t n, bool norm_done = false) {
+        if (y.op_fused_ffn) {
+            if (!norm_done)
+                RAD_ISSUE_N(c, y.op_fused_ffn, n,
+                            brow_slice(m.b_h, r0, n, E), RAD_W(y.w_post),
+                            brow_slice(m.b_x, r0, n, E), RAD_W(y.w_fnorm),
+                            brow_slice(m.a_h.cq(), r0, n, E),
+                            brow_slice(m.a_h.cs(), r0, n, E / m.rot_group));
+        }
         else if (y.nq_ffn.op) y.nq_ffn.step(c, T, r0, n);
         else
             RAD_ISSUE_N(c, y.op_fnorm, n, brow_slice(m.b_x, r0, n, E), RAD_W(y.w_fnorm),
@@ -1210,21 +1227,21 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
             attend_slice(y, li, a0, an, true);
             out_proj(y, a0, an);
             if (li > 0) join_back();             /* previous layer's feed-forward, slice B */
-            reduce(y.op_ar_att_ov ? y.op_ar_att_ov : y.op_ar, a0, an);
+            reduce_norm(y.op_ar_att_ov ? y.op_ar_att_ov : y.op_ar, a0, an, y);
             if (li > 0) join_ff(li - 1, b0, bn);
             proj(y, b0, bn);
             attend_slice(y, li, b0, bn, false);
             out_proj(y, b0, bn);
             join_back();                         /* attention, slice A */
-            reduce(y.op_ar_att_ov ? y.op_ar_att_ov : y.op_ar, b0, bn);
+            reduce_norm(y.op_ar_att_ov ? y.op_ar_att_ov : y.op_ar, b0, bn, y);
 
             join_att(y, a0, an);
-            ffn(y, a0, an);
+            ffn(y, a0, an, y.op_fused_ffn != 0);
             join_back();                         /* attention, slice B */
             reduce(y.op_ar_ff_ov ? y.op_ar_ff_ov : y.op_ar, a0, an);
 
             join_att(y, b0, bn);
-            ffn(y, b0, bn);
+            ffn(y, b0, bn, y.op_fused_ffn != 0);
             join_back();                         /* feed-forward, slice A */
             reduce(y.op_ar_ff_ov ? y.op_ar_ff_ov : y.op_ar, b0, bn);
         }
