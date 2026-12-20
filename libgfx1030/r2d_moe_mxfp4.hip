@@ -174,6 +174,7 @@ constexpr int MX_RM_F32    = 8;              /* sorted rows a med-batch block ow
 constexpr int MX_COLS_W    = 4;              /* output columns per wave (med-batch) */
 constexpr int MX_WAVES_F32 = 4;              /* 4 waves (128 threads) per block     */
 constexpr int MX_BN_F32    = MX_WAVES_F32 * MX_COLS_W; /* 16 output columns/block   */
+constexpr int MX_LDS_ROW   = 20;             /* prefill LDS row: 16 K-pairs + pad, 16-B aligned */
 
 /* Native gfx1030 32x64 LDS-tiled v_dot2_f32_f16 prefill/batched MXFP4 MoE kernel:
  * Every finite E4M3 activation and every E2M1 weight is 100% bit-exact in FP16, and v_dot2_f32_f16
@@ -188,8 +189,12 @@ __global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
     uint16_t* __restrict__ y, MxMeta m) {
     __shared__ uint16_t sh_e4m3_h[256];
     __shared__ uint32_t sh_e2m1_h2[256];
-    __shared__ uint32_t sh_a[MX_RM_FDOT2][17];
-    __shared__ uint32_t sh_w[MX_BN][17];
+    /* Rows padded to 20 words (80 B): 16-B aligned so the inner loop reads 4 K-pairs with one
+     * ds_read_b128. Columns are owned interleaved (tx, tx+16, tx+32, tx+48), so the 8 lanes of
+     * an LDS pass start their b128 reads on banks 20*tx mod 32 = {0,20,8,28,16,4,24,12}: no
+     * conflicts. */
+    __shared__ __attribute__((aligned(16))) uint32_t sh_a[MX_RM_FDOT2][MX_LDS_ROW];
+    __shared__ __attribute__((aligned(16))) uint32_t sh_w[MX_BN][MX_LDS_ROW];
     __shared__ int      sh_ar[MX_RM_FDOT2];
     __shared__ float    sh_act[MX_RM_FDOT2];
     __shared__ float    sh_sb[MX_BN];
@@ -197,7 +202,7 @@ __global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
 
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
-    const int tx   = tid & 15;   /* 0..15 -> 4 cols each = 64 cols */
+    const int tx   = tid & 15;   /* 0..15 -> cols tx, tx+16, tx+32, tx+48 = 64 cols */
     const int ty   = tid >> 4;   /* 0..7  -> 4 rows each = 32 rows */
 
     const int r0   = (int)blockIdx.x * MX_RM_FDOT2;
@@ -312,7 +317,7 @@ __global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
             for (int ci = 0; ci < 4; ++ci) total[ri][ci] = 0.f;
 
         const int r_base = ty * 4;
-        const int c_base = tx * 4;
+        const int c_base = tx;       /* interleaved: cols c_base + 16 * ci */
         const int lbase  = lane & ~3;
         const int woff   = 4 * sub;
 
@@ -381,32 +386,28 @@ __global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
 #pragma unroll
                     for (int ci = 0; ci < 4; ++ci) sub_acc[ri][ci] = 0.f;
 
+                /* Same accumulation order as one K-pair at a time (k2 = 0..15 ascending per
+                 * output): each uint4 holds K-pairs 4*k4 .. 4*k4+3, consumed x, y, z, w. */
 #pragma unroll
-                for (int k2 = 0; k2 < 16; ++k2) {
-                    const uint32_t a0  = sh_a[r_base + 0][k2];
-                    const uint32_t a1  = sh_a[r_base + 1][k2];
-                    const uint32_t a2  = sh_a[r_base + 2][k2];
-                    const uint32_t a3  = sh_a[r_base + 3][k2];
-                    const uint32_t wc0 = sh_w[c_base + 0][k2];
-                    const uint32_t wc1 = sh_w[c_base + 1][k2];
-                    const uint32_t wc2 = sh_w[c_base + 2][k2];
-                    const uint32_t wc3 = sh_w[c_base + 3][k2];
-                    sub_acc[0][0] = mx_fdot2(sub_acc[0][0], a0, wc0);
-                    sub_acc[0][1] = mx_fdot2(sub_acc[0][1], a0, wc1);
-                    sub_acc[0][2] = mx_fdot2(sub_acc[0][2], a0, wc2);
-                    sub_acc[0][3] = mx_fdot2(sub_acc[0][3], a0, wc3);
-                    sub_acc[1][0] = mx_fdot2(sub_acc[1][0], a1, wc0);
-                    sub_acc[1][1] = mx_fdot2(sub_acc[1][1], a1, wc1);
-                    sub_acc[1][2] = mx_fdot2(sub_acc[1][2], a1, wc2);
-                    sub_acc[1][3] = mx_fdot2(sub_acc[1][3], a1, wc3);
-                    sub_acc[2][0] = mx_fdot2(sub_acc[2][0], a2, wc0);
-                    sub_acc[2][1] = mx_fdot2(sub_acc[2][1], a2, wc1);
-                    sub_acc[2][2] = mx_fdot2(sub_acc[2][2], a2, wc2);
-                    sub_acc[2][3] = mx_fdot2(sub_acc[2][3], a2, wc3);
-                    sub_acc[3][0] = mx_fdot2(sub_acc[3][0], a3, wc0);
-                    sub_acc[3][1] = mx_fdot2(sub_acc[3][1], a3, wc1);
-                    sub_acc[3][2] = mx_fdot2(sub_acc[3][2], a3, wc2);
-                    sub_acc[3][3] = mx_fdot2(sub_acc[3][3], a3, wc3);
+                for (int k4 = 0; k4 < 4; ++k4) {
+                    uint4 av[4], wv[4];
+#pragma unroll
+                    for (int ri = 0; ri < 4; ++ri)
+                        av[ri] = *reinterpret_cast<const uint4*>(&sh_a[r_base + ri][4 * k4]);
+#pragma unroll
+                    for (int ci = 0; ci < 4; ++ci)
+                        wv[ci] = *reinterpret_cast<const uint4*>(&sh_w[c_base + 16 * ci][4 * k4]);
+#pragma unroll
+                    for (int ri = 0; ri < 4; ++ri)
+#pragma unroll
+                        for (int ci = 0; ci < 4; ++ci) {
+                            float acc = sub_acc[ri][ci];
+                            acc = mx_fdot2(acc, av[ri].x, wv[ci].x);
+                            acc = mx_fdot2(acc, av[ri].y, wv[ci].y);
+                            acc = mx_fdot2(acc, av[ri].z, wv[ci].z);
+                            acc = mx_fdot2(acc, av[ri].w, wv[ci].w);
+                            sub_acc[ri][ci] = acc;
+                        }
                 }
 
                 const float act0 = sh_act[r_base + 0];
@@ -415,7 +416,7 @@ __global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
                 const float act3 = sh_act[r_base + 3];
 #pragma unroll
                 for (int ci = 0; ci < 4; ++ci) {
-                    const float sb = sh_sb[c_base + ci];
+                    const float sb = sh_sb[c_base + 16 * ci];
                     total[0][ci] += (sub_acc[0][ci] * act0) * sb;
                     total[1][ci] += (sub_acc[1][ci] * act1) * sb;
                     total[2][ci] += (sub_acc[2][ci] * act2) * sb;
@@ -432,9 +433,9 @@ __global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
             const bool a_ok = sh_ar[ty * 4 + ri] >= 0;
 #pragma unroll
             for (int ci = 0; ci < 4; ++ci) {
-                const int n = n0 + tx * 4 + ci;
+                const int n = n0 + tx + 16 * ci;
                 if (n < m.N)
-                    y[(long)r * m.yr + n] = (sh_cok[tx * 4 + ci] && a_ok)
+                    y[(long)r * m.yr + n] = (sh_cok[tx + 16 * ci] && a_ok)
                         ? r2d::f32_to_bf16(total[ri][ci])
                         : (uint16_t)0;
             }
