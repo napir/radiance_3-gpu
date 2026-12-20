@@ -6988,7 +6988,7 @@ static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libgfx1030",
     "0.1.0",
-    "the RDNA2 (gfx103x) kernel library, validated on Radeon Pro V620 (gfx1030): DPP16 16x16x16 "
+    "the RDNA2 (gfx103x) kernel library, validated on Radeon Pro V620 (gfx1030): DPP 16x16x16 "
     "matrix emulation, paged and dense attention, gated delta net, all-reduce over P2P uncached "
     "VRAM or a host-memory mailbox, skinny and tiled quantised/IQR-V4 GEMMs, and rotate-and-"
     "quantise fusions; op schemas, row names and stored weight layouts shared with libr4d",

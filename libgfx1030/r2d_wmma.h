@@ -63,8 +63,8 @@ __device__ __forceinline__ int d_row(int lane, int e) { return 2 * e + (lane >> 
 __device__ __forceinline__ int half(int lane) { return lane >> 4; }
 
 // ---- the instruction ----------------------------------------------------------
-// RDNA2 (gfx103x) emulates wave32 16x16x16 WMMA via DPP16 row_shl:1 + row_share:{0..14}
-// (r2d_common.h), preserving the exact replicated-half fragment layout.
+// RDNA2 (gfx103x) emulates wave32 16x16x16 WMMA with quad_perm + v_permlane16 placement and
+// dpp8 dots (r2d_common.h), preserving the exact replicated-half fragment layout.
 __device__ __forceinline__ v8f mma(v16bf a, v16bf b, v8f c) {
     return r2d_wmma_bf16(a, b, c);
 }
