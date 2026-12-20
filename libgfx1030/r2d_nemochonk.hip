@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -1111,6 +1112,211 @@ __global__ __launch_bounds__(128) void dsa_token_score_kernel(
     }
 }
 
+/* Tiled prefill variant of dsa_token_score (n == 128, heads <= 4).
+ *
+ * The per-key kernel above spends one wave reduction per (query, key, head) and re-reads every
+ * key once per query row, so a chunked prefill of T rows over C cached keys costs T * C key
+ * loads and T * C * heads wave reductions -- the term that turns quadratic at long context.
+ *
+ * Here a 128-thread block owns 16 query rows x 32 keys. Query and key bytes are decoded once
+ * into LDS as fp16 pairs (E4M3 is exact in fp16), and each thread accumulates a 2-row x 2-key
+ * register tile with v_dot2_f32_f16 (fp32 accumulate, exact products), so no cross-lane
+ * reduction is needed and each key is read once per 16 rows. A block whose rows belong to more
+ * than one sequence takes the scalar path below, which follows the reference semantics.
+ * Masking, ReLU, head coefficients, key scale and norm follow dsa_token_score_kernel. */
+constexpr int kScRows = 16;   /* query rows per block          */
+constexpr int kScKeys = 32;   /* keys per block                */
+constexpr int kScN    = 128;  /* indexer head dim (fp8 bytes)  */
+constexpr int kScH    = 4;    /* max indexer heads             */
+constexpr int kScRowW = kScN / 2 + 4; /* u32 (fp16 pairs) per LDS row, 16-B aligned, padded */
+
+typedef _Float16 sc_f16x2 __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float sc_fdot2(float acc, uint32_t a, uint32_t b) {
+    return __builtin_amdgcn_fdot2(__builtin_bit_cast(sc_f16x2, a), __builtin_bit_cast(sc_f16x2, b),
+                                  acc, false);
+}
+
+__global__ __launch_bounds__(128) void dsa_token_score_tiled_kernel(
+    const uint8_t* __restrict__ q, const float* __restrict__ qs,
+    const float* __restrict__ gate, const uint8_t* __restrict__ cache,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, float* __restrict__ out, DsaScoreMeta m) {
+    __shared__ uint16_t sh_h[256];                                   /* E4M3 -> fp16 bits    */
+    __shared__ float    sh_f[256];                                   /* E4M3 -> f32          */
+    __shared__ __attribute__((aligned(16))) uint32_t sq[kScRows * kScH][kScRowW];
+    __shared__ __attribute__((aligned(16))) uint32_t sk[kScKeys][kScRowW];
+    __shared__ float sh_coef[kScRows][kScH];
+    __shared__ float sh_ksc[kScKeys];
+    __shared__ int   sh_kok[kScKeys];
+    __shared__ int   sh_seq[kScRows], sh_rem[kScRows];
+    __shared__ int   sh_mixed, sh_maxrem;
+
+    const int tid = (int)threadIdx.x;
+    const int tb  = (int)blockIdx.x * kScKeys;
+    const int rb  = (int)blockIdx.y * kScRows;
+
+    {
+        const float f0 = r2d_fp8::e4m3((uint32_t)tid);
+        const float f1 = r2d_fp8::e4m3((uint32_t)(tid + 128));
+        sh_f[tid] = f0;
+        sh_f[tid + 128] = f1;
+        const uint32_t p = __builtin_bit_cast(uint32_t, (sc_f16x2)__builtin_amdgcn_cvt_pkrtz(f0, f1));
+        sh_h[tid] = (uint16_t)(p & 0xFFFFu);
+        sh_h[tid + 128] = (uint16_t)(p >> 16);
+    }
+    if (tid < kScRows) {
+        const int o_r = rb + tid;
+        int s = -1, rem = 0;
+        if (o_r < m.rows) {
+            const int r = m.row0 + o_r;
+            for (int i = 0; i < m.seqs; ++i)
+                if (r >= cu[(long)i * m.cur] && r < cu[(long)(i + 1) * m.cur]) { s = i; break; }
+            const int p = (s >= 0) ? pos[(long)r * m.pos_s] : -1;
+            rem = (s >= 0 && p >= 0) ? max(0, p - m.window + 1) : 0;
+        }
+        sh_seq[tid] = s;
+        sh_rem[tid] = rem;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int s0 = -1, mixed = 0, mr = 0;
+        for (int i = 0; i < kScRows; ++i) {
+            const int s = sh_seq[i];
+            if (s < 0) continue;
+            if (s0 < 0) s0 = s; else if (s != s0) mixed = 1;
+            mr = max(mr, sh_rem[i]);
+        }
+        sh_mixed = mixed;
+        sh_maxrem = (s0 < 0) ? 0 : mr;
+    }
+    __syncthreads();
+
+    /* Nothing in this tile is a live (row, key) pair: write the reference -inf and leave. */
+    if (tb >= sh_maxrem) {
+        for (int i = tid; i < kScRows * kScKeys; i += 128) {
+            const int o_r = rb + i / kScKeys, tok = tb + i % kScKeys;
+            if (o_r < m.rows && tok < m.cols) out[(long)o_r * m.op + tok] = -INFINITY;
+        }
+        return;
+    }
+
+    if (tid < kScRows * kScH) {
+        const int ri = tid / kScH, h = tid % kScH;
+        const int o_r = rb + ri;
+        float cf = 0.f;
+        if (o_r < m.rows && h < m.heads && sh_seq[ri] >= 0) {
+            const int r = m.row0 + o_r;
+            cf = qs[(long)r * m.qsr + (long)h * m.qsc] * gate[(long)r * m.gr + (long)h * m.gc];
+        }
+        sh_coef[ri][h] = cf;
+    }
+
+    if (sh_mixed) {
+        /* Rows of more than one sequence (batched prefill boundary): reference-order scalar path. */
+        __syncthreads();
+        for (int i = tid; i < kScRows * kScKeys; i += 128) {
+            const int ri = i / kScKeys, o_r = rb + ri, tok = tb + i % kScKeys;
+            if (o_r >= m.rows || tok >= m.cols) continue;
+            const int seq = sh_seq[ri];
+            float res = -INFINITY;
+            if (seq >= 0 && tok < sh_rem[ri]) {
+                const int pg = bt[(long)seq * m.btr + (long)(tok / m.bs) * m.btc];
+                if (pg >= 0 && pg < m.pages) {
+                    const uint8_t* kp = cache + (long)pg * m.kp + (long)(tok % m.bs) * m.kt;
+                    const int r = m.row0 + o_r;
+                    float sum = 0.f;
+                    for (int h = 0; h < m.heads; ++h) {
+                        const uint8_t* qp = q + (long)r * m.qr + (long)h * m.qh;
+                        float dot = 0.f;
+                        for (int d = 0; d < m.n; ++d) dot = fmaf(sh_f[kp[d]], sh_f[qp[d]], dot);
+                        sum += fmaxf(dot, 0.f) * sh_coef[ri][h];
+                    }
+                    res = sum * (*(const float*)(kp + m.n)) * m.norm;
+                }
+            }
+            out[(long)o_r * m.op + tok] = res;
+        }
+        return;
+    }
+
+    /* Stage the query tile: [row][head][128 bytes] -> fp16 pairs. 16 rows x 4 heads x 32 words. */
+    for (int j = tid; j < kScRows * kScH * (kScN / 4); j += 128) {
+        const int w = j % (kScN / 4), rh = j / (kScN / 4);
+        const int ri = rh / kScH, h = rh % kScH, o_r = rb + ri;
+        uint32_t b = 0u;
+        if (o_r < m.rows && h < m.heads && sh_seq[ri] >= 0)
+            b = nc_bytes4(q + (long)(m.row0 + o_r) * m.qr + (long)h * m.qh + 4 * w);
+        sq[rh][2 * w]     = (uint32_t)sh_h[b & 0xFFu] | ((uint32_t)sh_h[(b >> 8) & 0xFFu] << 16);
+        sq[rh][2 * w + 1] = (uint32_t)sh_h[(b >> 16) & 0xFFu] | ((uint32_t)sh_h[b >> 24] << 16);
+    }
+    /* Stage the key tile of the tile's sequence. */
+    int seq = -1;
+    for (int i = 0; i < kScRows; ++i) if (sh_seq[i] >= 0) { seq = sh_seq[i]; break; }
+    if (tid < kScKeys) {
+        const int tok = tb + tid;
+        int ok = 0;
+        float ksc = 0.f;
+        if (tok < m.cols && tok < sh_maxrem) {
+            const int pg = bt[(long)seq * m.btr + (long)(tok / m.bs) * m.btc];
+            if (pg >= 0 && pg < m.pages) {
+                ok = 1;
+                ksc = *(const float*)(cache + (long)pg * m.kp + (long)(tok % m.bs) * m.kt + m.n);
+            }
+        }
+        sh_kok[tid] = ok;
+        sh_ksc[tid] = ksc;
+    }
+    __syncthreads();
+    for (int j = tid; j < kScKeys * (kScN / 4); j += 128) {
+        const int w = j % (kScN / 4), kk = j / (kScN / 4), tok = tb + kk;
+        uint32_t b = 0u;
+        if (sh_kok[kk]) {
+            const int pg = bt[(long)seq * m.btr + (long)(tok / m.bs) * m.btc];
+            b = nc_bytes4(cache + (long)pg * m.kp + (long)(tok % m.bs) * m.kt + 4 * w);
+        }
+        sk[kk][2 * w]     = (uint32_t)sh_h[b & 0xFFu] | ((uint32_t)sh_h[(b >> 8) & 0xFFu] << 16);
+        sk[kk][2 * w + 1] = (uint32_t)sh_h[(b >> 16) & 0xFFu] | ((uint32_t)sh_h[b >> 24] << 16);
+    }
+    __syncthreads();
+
+    /* Thread tile: rows rg*2 + {0,1}, keys kg + 16 * {0,1}. */
+    const int rg = tid >> 4, kg = tid & 15;
+    const int r0 = rg * 2, k0 = kg, k1 = kg + 16;
+    float score[2][2] = {{0.f, 0.f}, {0.f, 0.f}};
+    for (int h = 0; h < m.heads; ++h) {
+        float acc[2][2] = {{0.f, 0.f}, {0.f, 0.f}};
+#pragma unroll 4
+        for (int w4 = 0; w4 < kScN / 2; w4 += 4) {
+            const uint4 qa = *reinterpret_cast<const uint4*>(&sq[(r0 + 0) * kScH + h][w4]);
+            const uint4 qb = *reinterpret_cast<const uint4*>(&sq[(r0 + 1) * kScH + h][w4]);
+            const uint4 ka = *reinterpret_cast<const uint4*>(&sk[k0][w4]);
+            const uint4 kb = *reinterpret_cast<const uint4*>(&sk[k1][w4]);
+            acc[0][0] = sc_fdot2(sc_fdot2(sc_fdot2(sc_fdot2(acc[0][0], qa.x, ka.x), qa.y, ka.y), qa.z, ka.z), qa.w, ka.w);
+            acc[0][1] = sc_fdot2(sc_fdot2(sc_fdot2(sc_fdot2(acc[0][1], qa.x, kb.x), qa.y, kb.y), qa.z, kb.z), qa.w, kb.w);
+            acc[1][0] = sc_fdot2(sc_fdot2(sc_fdot2(sc_fdot2(acc[1][0], qb.x, ka.x), qb.y, ka.y), qb.z, ka.z), qb.w, ka.w);
+            acc[1][1] = sc_fdot2(sc_fdot2(sc_fdot2(sc_fdot2(acc[1][1], qb.x, kb.x), qb.y, kb.y), qb.z, kb.z), qb.w, kb.w);
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int j = 0; j < 2; ++j) score[i][j] += fmaxf(acc[i][j], 0.f) * sh_coef[r0 + i][h];
+    }
+
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int ri = r0 + i, o_r = rb + ri;
+        if (o_r >= m.rows) continue;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int kk = j ? k1 : k0, tok = tb + kk;
+            if (tok >= m.cols) continue;
+            const bool live = sh_seq[ri] >= 0 && tok < sh_rem[ri] && sh_kok[kk];
+            out[(long)o_r * m.op + tok] = live ? score[i][j] * sh_ksc[kk] * m.norm : -INFINITY;
+        }
+    }
+}
+
 /* ========================================================================== dsa_token_select */
 
 constexpr int kSelThreads = 256;
@@ -2115,6 +2321,21 @@ extern "C" int r2d_rad_dsa_token_score(const RadArgs* a, RadStream stream) {
     meta.bs = (int)bs; meta.window = (int)win; meta.row0 = (int)row0;
     meta.heads = (int)h; meta.n = (int)n;
     meta.norm = 1.0f / std::sqrt((float)(h * n));
+
+    /* Prefill (>= 16 rows) at NemoChonk's indexer shape takes the tiled kernel. RAD_DSA_SCORE_TILED=0
+     * keeps the per-key kernel, for A/B and as an escape hatch. */
+    static const bool tiled_ok = [] {
+        const char* e = std::getenv("RAD_DSA_SCORE_TILED");
+        return !(e && e[0] == '0');
+    }();
+    if (tiled_ok && n == kScN && h <= kScH && rows >= kScRows) {
+        const dim3 tgrid((unsigned)((out.shape[1] + kScKeys - 1) / kScKeys),
+                         (unsigned)((rows + kScRows - 1) / kScRows));
+        return R2D_EMIT(stream, dsa_token_score_tiled_kernel, tgrid, dim3(128), 0,
+                        (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
+                        (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
+                        (const int32_t*)cu.data, (float*)out.data, meta);
+    }
 
     const uint32_t shmem = (uint32_t)(h * n);
     const dim3 grid((unsigned)((out.shape[1] + 31) / 32), (unsigned)rows);
