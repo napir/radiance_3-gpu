@@ -183,7 +183,9 @@ constexpr int MX_LDS_ROW   = 20;             /* prefill LDS row: 16 K-pairs + pa
  * per weight row with 100% coalescing on both HBM2 and zero-copy PCIe, halving weight re-reads
  * via 32-row tiling (4x4 outputs/thread, 8.4 KiB LDS) while preserving exact (sub * act) * sb
  * accumulation order per 32-K E8M0 scale group. */
-__global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
+/* v2b: ask for 8 waves/SIMD (<= 128 VGPRs) so latency is hidden by occupancy (J175: 4 waves). */
+__global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8)))
+void mx_moe_prefill_fdot2_kernel(
     const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
     uint16_t* __restrict__ y, MxMeta m) {
