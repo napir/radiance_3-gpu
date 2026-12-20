@@ -255,16 +255,13 @@ __global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
     const int part_w1 = cin_w1 ? (n_w1 / fy) : 0;
     const int wth_w1  = cin_w1 ? (n_w1 % fy) : 0;
 
-    int wn_w0[2], wn_w1[2];
-    bool cok_w0[2], cok_w1[2];
-#pragma unroll
-    for (int q = 0; q < 2; ++q) {
-        const int fc = m.n[q] / m.parts;
-        wn_w0[q]  = part_w0 * fc + wth_w0;
-        cok_w0[q] = cin_w0 && (wth_w0 < fc);
-        wn_w1[q]  = part_w1 * fc + wth_w1;
-        cok_w1[q] = cin_w1 && (wth_w1 < fc);
-    }
+    /* Per-class row index and column-valid flag, as named scalars: indexing a private array
+     * with the runtime class put it in scratch (rocprofv3, J175: 84 B scratch per lane). */
+    const int fc_c0 = m.n[0] / m.parts, fc_c1 = m.n[1] / m.parts;
+    const int  wn_w0_c0 = part_w0 * fc_c0 + wth_w0, wn_w0_c1 = part_w0 * fc_c1 + wth_w0;
+    const int  wn_w1_c0 = part_w1 * fc_c0 + wth_w1, wn_w1_c1 = part_w1 * fc_c1 + wth_w1;
+    const bool cok_w0_c0 = cin_w0 && (wth_w0 < fc_c0), cok_w0_c1 = cin_w0 && (wth_w0 < fc_c1);
+    const bool cok_w1_c0 = cin_w1 && (wth_w1 < fc_c0), cok_w1_c1 = cin_w1 && (wth_w1 < fc_c1);
 
     int lo = 0, hi = m.experts;
     while (lo + 1 < hi) {
@@ -282,6 +279,10 @@ __global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
 
         const int cls = e & 1;
         const int kc  = m.k[cls];
+        const bool cok0 = cls ? cok_w0_c1 : cok_w0_c0;
+        const bool cok1 = cls ? cok_w1_c1 : cok_w1_c0;
+        const int  wn0  = cls ? wn_w0_c1 : wn_w0_c0;
+        const int  wn1  = cls ? wn_w1_c1 : wn_w1_c0;
         const uint8_t* wbase = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1);
         const uint8_t* sbase = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1);
 
@@ -298,15 +299,15 @@ __global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
             sh_ar[tid] = t;
         }
         if (sub == 0) {
-            sh_cok[row_w0] = cok_w0[cls] ? (uint8_t)1 : (uint8_t)0;
-            sh_cok[row_w1] = cok_w1[cls] ? (uint8_t)1 : (uint8_t)0;
+            sh_cok[row_w0] = cok0 ? (uint8_t)1 : (uint8_t)0;
+            sh_cok[row_w1] = cok1 ? (uint8_t)1 : (uint8_t)0;
         }
         __syncthreads();
 
-        const uint8_t* wrow0 = wbase + (long)(cok_w0[cls] ? wn_w0[cls] : 0) * m.wrow[cls];
-        const uint8_t* srow0 = sbase + (long)(cok_w0[cls] ? wn_w0[cls] : 0) * m.srow[cls];
-        const uint8_t* wrow1 = wbase + (long)(cok_w1[cls] ? wn_w1[cls] : 0) * m.wrow[cls];
-        const uint8_t* srow1 = sbase + (long)(cok_w1[cls] ? wn_w1[cls] : 0) * m.srow[cls];
+        const uint8_t* wrow0 = wbase + (long)(cok0 ? wn0 : 0) * m.wrow[cls];
+        const uint8_t* srow0 = sbase + (long)(cok0 ? wn0 : 0) * m.srow[cls];
+        const uint8_t* wrow1 = wbase + (long)(cok1 ? wn1 : 0) * m.wrow[cls];
+        const uint8_t* srow1 = sbase + (long)(cok1 ? wn1 : 0) * m.srow[cls];
         const int ar_a = sh_ar[row_w0];
         const uint8_t* ap_a = (ar_a >= 0) ? (aq + (long)ar_a * m.ar) : nullptr;
 
@@ -327,18 +328,20 @@ __global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
             uint4 w1_16 = make_uint4(0u, 0u, 0u, 0u);
             uint32_t s0_4 = 0x7f7f7f7fu;
             uint32_t s1_4 = 0x7f7f7f7fu;
-            if (cok_w0[cls]) {
+            if (cok0) {
                 __builtin_memcpy(&w0_16, wrow0 + (kb >> 1) + 16 * sub, 16);
                 if (sub == 0) __builtin_memcpy(&s0_4, srow0 + (kb >> 5), 4);
             }
-            if (cok_w1[cls]) {
+            if (cok1) {
                 __builtin_memcpy(&w1_16, wrow1 + (kb >> 1) + 16 * sub, 16);
                 if (sub == 0) __builtin_memcpy(&s1_4, srow1 + (kb >> 5), 4);
             }
             if (tid < MX_RM_FDOT2)
                 sh_act[tid] = (sh_ar[tid] >= 0) ? as[(long)sh_ar[tid] * m.asr + (kb >> 7)] : 0.f;
 
-#pragma unroll
+/* Rolled: unrolling the 4 scale groups let the compiler software-pipeline them and use all
+                 * 256 VGPRs (4 waves/SIMD, 25 % occupancy, 65 % of wave cycles waiting -- J175). */
+#pragma unroll 1
             for (int g = 0; g < 4; ++g) {
                 /* Coalesced 32B sector loads for A[32][32] -> sh_a[32][16] (f16x2). */
                 uint2 a8 = make_uint2(0u, 0u);
@@ -375,8 +378,8 @@ __global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
                 sh_w[row_w1][woff + 3] = sh_e2m1_h2[b1 >> 24];
 
                 if (sub == 0) {
-                    sh_sb[row_w0] = cok_w0[cls] ? mx_e8m0((s0_4 >> (8 * g)) & 0xFFu) : 0.f;
-                    sh_sb[row_w1] = cok_w1[cls] ? mx_e8m0((s1_4 >> (8 * g)) & 0xFFu) : 0.f;
+                    sh_sb[row_w0] = cok0 ? mx_e8m0((s0_4 >> (8 * g)) & 0xFFu) : 0.f;
+                    sh_sb[row_w1] = cok1 ? mx_e8m0((s1_4 >> (8 * g)) & 0xFFu) : 0.f;
                 }
                 __syncthreads();
 
