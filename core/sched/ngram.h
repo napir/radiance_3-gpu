@@ -11,7 +11,8 @@
  * latest occurrence and its length n, and its tokens are the sequence's own, compared on every
  * probe, so the index is exact: a hit is a true earlier occurrence, a miss means there is none.
  * One table holds every length; it doubles past half full, so memory is about 8 bytes per token
- * per pattern length (16 MiB for 400k tokens and lengths 2..4), allocated as the sequence grows.
+ * per pattern length (16 MiB for 400k tokens and lengths 2..4; 58 MiB for the default 2..12),
+ * allocated as the sequence grows.
  *
  * The proposal itself is a guess like any drafter's: the verify step emits the target's own
  * tokens whatever it proposes (core/sample/accept.h), so the index changes speed, never text.
