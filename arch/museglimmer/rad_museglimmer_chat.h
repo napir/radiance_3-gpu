@@ -21,10 +21,11 @@
  *   </atem:function_calls>
  *
  * String parameters are written raw, everything else as JSON (the template's `tojson`); the
- * section opener is the constrained-decoding trigger, and it is also the reasoning break: a call
- * turn's channel header names the tool rather than `user`, so the answer's `reasoning_close`
- * does not match there and the reasoning block runs to the section, swallowing the `<|eom|>` and
- * the header.
+ * section opener is the constrained-decoding trigger and the reasoning break. The model may also
+ * chain assistant messages in one turn (one tool call per message): `<|eom|><|start|>assistant`
+ * separates them and each channel header names the next recipient (`user`, `commentary`, `self`,
+ * or a tool). The parser reads those headers as framing, so no header reaches content or
+ * reasoning.
  */
 #pragma once
 #include "rad_builder.h"

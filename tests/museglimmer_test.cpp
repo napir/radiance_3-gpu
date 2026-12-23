@@ -923,10 +923,10 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
          * weight's two row parts say so. */
         check_gate_up_concat(b, 256 / world);
 
-        /* Nothing else quantised: the norms stay f32 gains, the head reads at its codes' dtype
+        /* Nothing else quantised: the norms keep their source bf16 gains (exact in f32), the head reads at its codes' dtype
          * (bf16 here), the tower is untouched (absent at no budget). */
         CHECK(find_w(b, "blk.0.attn_norm.weight") != nullptr);
-        CHECK_EQ(find_w(b, "blk.0.attn_norm.weight")->d.dtype, (uint32_t)RAD_F32);
+        CHECK_EQ(find_w(b, "blk.0.attn_norm.weight")->d.dtype, (uint32_t)RAD_BF16);
         CHECK(find_w(b, "v.patch.weight") == nullptr);
 
         /* The steps: a decode batch inside the a16 band issues only cast + w4a16_asym per linear;
@@ -1456,24 +1456,232 @@ TEST(museglimmer_ct_serves_an_iq4r_v4_trunk) {
             CHECK_EQ(m.rot_group, 128);
             CHECK(m.a_h.q8_fed);
             CHECK(m.a_ffn.q8_fed);
-            CHECK(!m.a_attn.q8_fed);
+            CHECK(m.a_attn.q8_fed);
             CHECK_EQ(count_op(b, "gemm_nt_q"), 56);
+            CHECK_EQ(count_op(b, "gemm_nt_q_multi"), 8);
             CHECK_EQ(count_op(b, "gemm_nt"), 0);
             for (const RecOp& o : b.ops)
                 if (o.op == "gemm_nt_q") {
                     CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
                     CHECK_EQ(pint(&o, "group"), 128);
                 }
+            for (const RecOp& o : b.ops)
+                if (o.op == "gemm_nt_q_multi") {
+                    CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+                    CHECK_EQ(pint(&o, "group"), 128);
+                    CHECK_EQ(o.w.size(), size_t(8));
+                    CHECK_EQ(pint(&o, "src0"), 0);
+                    CHECK_EQ(pint(&o, "src3"), 0);
+                }
             for (int pass = 0; pass < 2; ++pass) {
                 auto k = pass == 0 ? kit(b, { 1, 1, 1, 1 }, {}) : kit(b, {}, { 200 });
                 auto v = step_checked(b, k.get(), rank, world);
                 const auto is = issued_ops(b, *v[0]);
-                CHECK_EQ(count_issued(is, "gemm_nt_q"), 56);
-                CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 16);
+                CHECK_EQ(count_issued(is, "gemm_nt_q"), pass == 0 ? 56 : 24);
+                CHECK_EQ(count_issued(is, "gemm_nt_q_multi"), pass == 0 ? 0 : 8);
+                CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 1);
+                CHECK_EQ(count_issued(is, "rmsnorm_post_had_quant_i8g"), 15);
                 CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), 8);
-                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 8);
+                CHECK_EQ(count_issued(is, "gate_had_quant_i8g"), 8);
+                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 0);
             }
         }
+}
+
+/* Trellis runs start and end inside each rank's share: a computed-trellis gate_up weight with
+ * tcq_rows 512 has five 512-row runs over four ranks, split 1024, 512, 512, 512 rows, and the
+ * down projection takes the matching column span. The replicated KV heads take their head's
+ * whole 128-row span at four ranks. */
+TEST(museglimmer_ct_iqr_v4_splits_its_feed_forward_on_trellis_runs_at_tp4) {
+    MetaKV base = muse_meta_iqr_v4();
+    RadModelMeta mm = *base.meta();
+    mm.n_head = 4;
+    mm.n_ff = 2560;   /* five 512-row runs */
+    MetaKV mk(mm);
+    const int64_t lo[4] = { 0, 1024, 1536, 2048 };
+    const int64_t n[4]  = { 1024, 512, 512, 512 };
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        b.encs = muse_iqr_v4_encs();
+        RadBuildCtx ctx = muse_ctx(rank, 4);
+        REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+        CHECK_EQ(m.g.n_ff, n[rank]);
+        const RecBuf* gu = find_b(b, "gate_up");
+        const RecBuf* ff = find_b(b, "ffn");
+        REQUIRE(gu && ff);
+        CHECK_EQ(gu->d.shape[1], 2 * n[rank]);
+        CHECK_EQ(ff->d.shape[1], n[rank]);
+        for (int l = 0; l < 8; ++l) {
+            const std::string gname = "blk." + std::to_string(l) + ".ffn_gate_up.weight";
+            const RecWeight* w = find_w(b, gname);
+            REQUIRE(w != nullptr);
+            REQUIRE_EQ(w->n_part_spans, 2);
+            for (int p = 0; p < 2; ++p) {
+                CHECK_EQ(w->part_lo[p], lo[rank]);
+                CHECK_EQ(w->part_hi[p], lo[rank] + n[rank]);
+                CHECK_EQ(w->part_total[p], 2560);
+                CHECK_EQ(w->d.row_parts[p], n[rank]);
+            }
+            const std::string dname = "blk." + std::to_string(l) + ".ffn_down.weight";
+            const RecWeight* dw = find_w(b, dname);
+            REQUIRE(dw != nullptr);
+            CHECK(dw->span_set);
+            CHECK_EQ(dw->span_lo, lo[rank]);
+            CHECK_EQ(dw->span_hi, lo[rank] + n[rank]);
+            CHECK_EQ(dw->d.shape[1], n[rank]);
+        }
+        for (const char* base : { "blk.0.attn_k", "blk.0.attn_v" }) {
+            const std::string wn = std::string(base) + ".weight";
+            const RecWeight* w = find_w(b, wn);
+            REQUIRE(w != nullptr);
+            CHECK(w->span_set);
+            CHECK_EQ(w->span_lo, (rank / 2) * 128);
+            CHECK_EQ(w->span_hi, (rank / 2) * 128 + 128);
+            CHECK_EQ(w->d.shape[0], 128);
+        }
+        auto dec = kit(b, { 1, 1, 1, 1 }, {});
+        auto v = run_passes(b, museglimmer_ct::step, { dec.get() }, rank, 4);
+        CHECK_PASSES(b, v);
+    }
+}
+
+/* At TP8 a rank's attention width (512 rows) is half of IQR-V4's 1024-row trellis run. The
+ * q and gate weights load the whole containing run, the GEMM outputs only the rank's slice at
+ * w_row, and the computation stays exact because the continuation stays inside the stored run. */
+TEST(museglimmer_ct_iqr_v4_loads_a_whole_run_for_q_and_gate_at_tp8) {
+    MetaKV base = muse_meta_iqr_v4();
+    RadModelMeta mm = *base.meta();
+    mm.n_embd = 1024;
+    mm.n_head = 32;
+    mm.n_head_kv = 2;
+    mm.head_dim = 128;
+    mm.n_ff = 5120;   /* ten 512-row runs, split on whole runs over eight ranks */
+    MetaKV mk(mm);
+    set_layer_sched(mk);
+    for (int rank = 0; rank < 8; ++rank) {
+        RadBuilder b;
+        b.encs = muse_iqr_v4_encs();
+        RadBuildCtx ctx = muse_ctx(rank, 8);
+        REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+        CHECK_EQ(m.g.n_ff, rank < 2 ? 1024 : 512);
+        const int64_t run = (rank / 2) * 1024;
+        const int64_t off = (rank % 2) * 512;
+        for (int l = 0; l < 8; ++l) {
+            for (const char* kind : { "attn_q", "attn_gate" }) {
+                const std::string base_name = "blk." + std::to_string(l) + "." + kind;
+                const RecWeight* w = find_w(b, (base_name + ".weight").c_str());
+                REQUIRE(w != nullptr);
+                CHECK_EQ(w->d.shape[0], 1024);
+                CHECK(w->span_set);
+                CHECK_EQ(w->span_lo, run);
+                CHECK_EQ(w->span_hi, run + 1024);
+                const RecWeight* ws = find_w(b, (base_name + ".scale").c_str());
+                REQUIRE(ws != nullptr);
+                CHECK(ws->span_set);
+                CHECK_EQ(ws->span_lo, run);
+                CHECK_EQ(ws->span_hi, run + 1024);
+                const RecOp* gemm = q_gemm_of(b, base_name.c_str());
+                REQUIRE(gemm != nullptr);
+                CHECK_EQ(pint(gemm, "N"), 512);
+                CHECK_EQ(pint(gemm, "w_rows"), 1024);
+                CHECK_EQ(pint(gemm, "w_row"), off);
+            }
+        }
+        CHECK_EQ(count_op(b, "gemm_nt_q_multi"), 0);
+        auto dec = kit(b, { 1, 1, 1, 1 }, {});
+        auto v = run_passes(b, museglimmer_ct::step, { dec.get() }, rank, 8);
+        CHECK_PASSES(b, v);
+    }
+}
+
+/* IQ8R's 256-column activation group does not divide the even TP4 feed-forward share (4992);
+ * the aligned split hands whole 256-column groups to each rank instead. */
+TEST(museglimmer_ct_iq8r_splits_its_feed_forward_on_scale_groups_at_tp4) {
+    MetaKV base = muse_meta_iq8r();
+    RadModelMeta mm = *base.meta();
+    mm.n_embd = 512;
+    mm.n_head = 16;
+    mm.n_head_kv = 4;
+    mm.head_dim = 128;
+    mm.n_ff = 2560;   /* ten 256-column groups */
+    MetaKV mk(mm);
+    set_layer_sched(mk);
+    const int64_t lo[4] = { 0, 768, 1536, 2048 };
+    const int64_t n[4] = { 768, 768, 512, 512 };
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        b.encs = muse_iq8r_encs();
+        RadBuildCtx ctx = muse_ctx(rank, 4);
+        REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+        CHECK_EQ(m.g.n_ff, n[rank]);
+        const RecBuf* gu = find_b(b, "gate_up");
+        const RecBuf* ff = find_b(b, "ffn");
+        REQUIRE(gu && ff);
+        CHECK_EQ(gu->d.shape[1], 2 * n[rank]);
+        CHECK_EQ(ff->d.shape[1], n[rank]);
+        for (int l = 0; l < 8; ++l) {
+            const std::string gname = "blk." + std::to_string(l) + ".ffn_gate_up.weight";
+            const RecWeight* w = find_w(b, gname.c_str());
+            REQUIRE(w != nullptr);
+            REQUIRE_EQ(w->n_part_spans, 2);
+            for (int p = 0; p < 2; ++p) {
+                CHECK_EQ(w->part_lo[p], lo[rank]);
+                CHECK_EQ(w->part_hi[p], lo[rank] + n[rank]);
+                CHECK_EQ(w->part_total[p], 2560);
+                CHECK_EQ(w->d.row_parts[p], n[rank]);
+            }
+            const std::string dname = "blk." + std::to_string(l) + ".ffn_down.weight";
+            const RecWeight* dw = find_w(b, dname.c_str());
+            REQUIRE(dw != nullptr);
+            CHECK(dw->span_set);
+            CHECK_EQ(dw->span_lo, lo[rank]);
+            CHECK_EQ(dw->span_hi, lo[rank] + n[rank]);
+            CHECK_EQ(dw->d.shape[1], n[rank]);
+        }
+        auto dec = kit(b, { 1, 1, 1, 1 }, {});
+        auto v = run_passes(b, museglimmer_ct::step, { dec.get() }, rank, 4);
+        CHECK_PASSES(b, v);
+    }
+}
+
+/* The DFlash2 drafter's five 512-row trellis runs split over four ranks the same way (1024,
+ * 512, 512, 512 rows), and its down projection takes the matching K span; the target trunk
+ * keeps its own aligned share. */
+TEST(muse_dflash2_iqr_drafter_splits_on_trellis_runs_at_tp4) {
+    MetaKV base = muse_dflash2_meta();
+    RadModelMeta mm = *base.meta();
+    mm.n_head = 4;
+    mm.n_ff = 2560;
+    MetaKV mk(mm);
+    mk.set("draft.num_attention_heads", "4")
+      .set("draft.num_key_value_heads", "4")
+      .set("draft.intermediate_size", "2560");
+    const int64_t lo[4] = { 0, 1024, 1536, 2048 };
+    const int64_t n[4]  = { 1024, 512, 512, 512 };
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        b.encs = muse_dflash2_iqr_encs(true);
+        RadBuildCtx ctx = spec_ctx(rank, 4, 3);
+        REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const RecWeight* gu = find_w(b, "dflash.blk.0.ffn_gate_up.weight");
+        const RecWeight* dn = find_w(b, "dflash.blk.0.ffn_down.weight");
+        REQUIRE(gu && dn);
+        REQUIRE_EQ(gu->n_part_spans, 2);
+        for (int p = 0; p < 2; ++p) {
+            CHECK_EQ(gu->part_lo[p], lo[rank]);
+            CHECK_EQ(gu->part_hi[p], lo[rank] + n[rank]);
+            CHECK_EQ(gu->part_total[p], 2560);
+        }
+        CHECK(dn->span_set);
+        CHECK_EQ(dn->span_lo, lo[rank]);
+        CHECK_EQ(dn->span_hi, lo[rank] + n[rank]);
+        CHECK_EQ(dn->d.shape[1], n[rank]);
+        auto v = run_draft_step(b, 1, rank, 4);
+        for (const auto& pass : v) CHECK(pass->step_fail.empty());
+    }
 }
 
 /* The IQ8R container at one rank and at two: every trunk linear gemm_nt_q at i8a8h, group 256, over
@@ -1494,7 +1702,7 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
             CHECK(m.iq8r);
             CHECK(m.a_h.q8_fed);
             CHECK(m.a_ffn.q8_fed);
-            CHECK(!m.a_attn.q8_fed);
+            CHECK(m.a_attn.q8_fed);
 
             const int64_t E = 256, Q = 512 / world, KV = 32 / world, F = 512 / world;
             const rad_buf hq = (rad_buf)b_h(b, "h.q8"), hs = (rad_buf)b_h(b, "h.s8");
@@ -1522,7 +1730,8 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
             CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g"), 16);
             CHECK_EQ(count_op(b, "ar_rmsnorm_had_quant_i8g"), 0);
             CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 8);
-            CHECK_EQ(count_op(b, "had_quant_act_i8g"), 8);
+            CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 8);
+            CHECK_EQ(count_op(b, "had_quant_act_i8g"), 0);
             for (const char* op : { "quant_act_i8g", "quant_act_i8", "quant_act_fp8",
                                     "rmsnorm_quant_fp8", "gated_quant_fp8", "silu_mul", "cast",
                                     "gemm_nt_q_gated" })
@@ -1555,13 +1764,16 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
                     CHECK_EQ(o.writes[0], fq);
                     CHECK_EQ(o.writes[1], fs);
                 }
-                if (o.op == "had_quant_act_i8g") {
+                if (o.op == "gate_had_quant_i8g") {
                     CHECK_EQ(pint(&o, "n"), Q);
                     CHECK_EQ(pint(&o, "group"), 256);
+                    CHECK_EQ(pstr(&o, "act"), std::string("sigmoid"));
+                    CHECK(in(o.reads, (rad_buf)b_h(b, "attn_gate")));
                     CHECK(in(o.reads, (rad_buf)b_h(b, "attn_out")));
                     CHECK(in(o.writes, aq));
                     CHECK(in(o.writes, as));
                 }
+                CHECK(o.op != "had_quant_act_i8g");
             }
             CHECK_EQ(norms, 16);
             /* The post norms and the final norm stay plain rmsnorm (with the q/k norms). */
@@ -1597,7 +1809,7 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
             REQUIRE(lg != nullptr);
             REQUIRE_EQ(lg->w.size(), (size_t)1);
             CHECK_EQ((int64_t)lg->w[0], w_h(b, "output.weight"));
-            CHECK_EQ(find_w(b, "blk.0.attn_norm.weight")->d.dtype, (uint32_t)RAD_F32);
+            CHECK_EQ(find_w(b, "blk.0.attn_norm.weight")->d.dtype, (uint32_t)RAD_BF16);
 
             /* Decode and a 200-row prefill issue every producer and GEMM once a layer. */
             for (int pass = 0; pass < 2; ++pass) {
@@ -1606,7 +1818,8 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
                 const std::vector<std::string> is = issued_ops(b, *v[0]);
                 CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 16);
                 CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), 8);
-                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 8);
+                CHECK_EQ(count_issued(is, "gate_had_quant_i8g"), 8);
+                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 0);
                 CHECK_EQ(count_issued(is, "gemm_nt_q"), 56);
                 CHECK_EQ(count_issued(is, "all_reduce"), world > 1 ? 1 + 16 : 0);
             }
@@ -1631,7 +1844,7 @@ TEST(museglimmer_ct_iq8r_quantises_its_inputs_without_the_rotating_producers) {
         CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g"), 0);
         CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 0);
         CHECK_EQ(count_op(b, "silu_mul"), 8);
-        CHECK_EQ(count_op(b, "had_quant_act_i8g"), 32);
+        CHECK_EQ(count_op(b, "had_quant_act_i8g"), 24);
         for (const RecOp& o : b.ops)
             if (o.op == "had_quant_act_i8g") CHECK_EQ(pint(&o, "group"), 256);
         CHECK_EQ(count_op(b, "gemm_nt_q"), 56);
@@ -1655,7 +1868,7 @@ TEST(museglimmer_ct_iq8r_quantises_its_inputs_without_the_rotating_producers) {
         auto v = run_passes(b, museglimmer_ct::step, { k.get() }, world - 1, world);
         CHECK_PASSES(b, v);
         CHECK_LINT(b, v[0].get());
-        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "had_quant_act_i8g"), 32);
+        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "had_quant_act_i8g"), 24);
         CHECK_EQ(count_issued(issued_ops(b, *v[0]), "gemm_nt_q"), 56);
     }
 }

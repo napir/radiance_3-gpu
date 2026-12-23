@@ -1116,6 +1116,10 @@ struct LinearQ {
     uint32_t   w_dtype = 0, ws_dtype = 0;
     int64_t    ws_cols = 0, w_group = RAD_SCALE_GROUP, w_rb_val = 0;
     char       qdt_name[32]{};
+    /* Stored weight rows and this rank's first output row within them. A trellis weight whose
+     * run is wider than this rank's output rows is loaded as the whole run, so its tail-biting
+     * continuation stays inside the stored layout; N stays the logical output width. */
+    int64_t    w_rows = 0, w_row = 0;
 
     /* Declares the name map and reads the weight's format (reads_x, probed_i8). `base` and `src`
      * are the same as for declare(). */
@@ -1148,7 +1152,7 @@ struct LinearQ {
     /* gemm_nt_q over this weight, M in [lo, hi]. */
     rad_op decl_gemm_q(RadBuilder* b, int64_t lo, int64_t hi, int64_t group, const char* dtype,
                        std::initializer_list<rad_weight> wts, std::initializer_list<rad_buf> reads,
-                       rad_buf y) const;
+                       rad_buf y, int64_t w_rows = 0, int64_t w_row = 0) const;
     /* Rows [r0, r0 + rows) of the input into the same rows of `y`, or from row `y0` of `y` when
      * that is set: a rank's run of a step's rows written to a buffer sized for the run. */
     void step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_t r0 = 0,
@@ -1174,6 +1178,16 @@ struct LinearQ {
             stot[g] = total[g] / ws_row_div;
         }
         return rad_weight_shard_span_parts(b, ws, slo, shi, stot, n);
+    }
+    /* This rank's [lo, hi) rows of a RAD_SHARD_ROW weight where the even share is not the cut:
+     * a replicated KV head (Geom::kv_off), or an uneven aligned share. The scale view takes the
+     * same rows in its own row units. */
+    int  span(RadBuilder* b, int64_t lo, int64_t hi) const {
+        RAD_ARCH_TRY(rad_weight_shard_span(b, w, lo, hi));
+        if (!ws) return RAD_OK;
+        if (ws_row_div == 1) return rad_weight_shard_span(b, ws, lo, hi);
+        if (lo % ws_row_div || hi % ws_row_div) return RAD_E_INVAL;
+        return rad_weight_shard_span(b, ws, lo / ws_row_div, hi / ws_row_div);
     }
 };
 
@@ -1520,7 +1534,16 @@ inline int LinearQ::probe(RadBuilder* b, Names& nm, const Geom& g, const char* b
 
 inline rad_op LinearQ::decl_gemm_q(RadBuilder* b, int64_t lo, int64_t hi, int64_t group,
                                    const char* dtype, std::initializer_list<rad_weight> wts,
-                                   std::initializer_list<rad_buf> reads, rad_buf y) const {
+                                   std::initializer_list<rad_buf> reads, rad_buf y,
+                                   int64_t w_rows_p, int64_t w_row_p) const {
+    if (w_rows_p != 0 || w_row_p != 0) {
+        const RadParam ps[] = { RAD_RANGE("M", lo, hi), RAD_INT("N", N), RAD_INT("K", K),
+                                RAD_INT("group", group), RAD_STR("dtype", dtype),
+                                RAD_INT("w_rows", w_rows_p), RAD_INT("w_row", w_row_p) };
+        return rw(b, rad_decl_op(b, "gemm_nt_q", ps, (int)(sizeof ps / sizeof ps[0]),
+                                 wts.begin(), (int)wts.size()),
+                  reads, { y });
+    }
     const RadParam ps[] = { RAD_RANGE("M", lo, hi), RAD_INT("N", N), RAD_INT("K", K),
                             RAD_INT("group", group), RAD_STR("dtype", dtype) };
     return rw(b, rad_decl_op(b, "gemm_nt_q", ps, (int)(sizeof ps / sizeof ps[0]), wts.begin(),
@@ -1743,6 +1766,20 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
     i8 = known && (linear_is_w8(enc) || rot8);
     i8_rot = i8 && rot8;
     if (i8) {
+        const int64_t stored_N = w_rows > 0 ? w_rows : N;
+        const int64_t stored_row = w_row;
+        if (stored_N < N || stored_row < 0 || stored_row + N > stored_N) {
+            fprintf(stderr, "radiance: '%s': stored rows %lld at offset %lld do not cover the "
+                            "%lld output rows\n", wn, (long long)stored_N,
+                    (long long)stored_row, (long long)N);
+            return RAD_E_INVAL;
+        }
+        if (stored_N != N && !(rot8 && linear_w8h_form(enc) == W8hForm::Trellis &&
+                               linear_w8h_rowf(enc) && linear_w8h_mad(enc))) {
+            fprintf(stderr, "radiance: '%s': a stored row run wider than the output is supported "
+                            "only for a computed-trellis row-scale weight\n", wn);
+            return RAD_E_INVAL;
+        }
         if (stored) {
             fprintf(stderr, "radiance: '%s' views '%s', which only a block-fp8 linear "
                             "may\n", wn, stored);
@@ -1787,7 +1824,7 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
         w_group = wg;
         bool two = false;
         int64_t w_rb = 0;
-        RAD_ARCH_TRY(decl_w8h_views(b, wn, sn, enc, N, K, wg, asym, access, shard, grp, rp,
+        RAD_ARCH_TRY(decl_w8h_views(b, wn, sn, enc, stored_N, K, wg, asym, access, shard, grp, rp,
                                     &w, &ws, &two, &w_rb));
         ws_dtype = asym ? (uint32_t)RAD_F16
                  : linear_w8h_rowf(enc) ? (uint32_t)RAD_F32
@@ -1827,13 +1864,27 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
         w_rb_val = trb ? tpl->block[1] : 0;
         /* A trellis on an int8 grid of several rows a scale (libquant's tcq_rb) says how many
          * (`w_rb`), which a GEMM's fold may read as one scale a block of rows. */
-        op = trb ? rw(b, RAD_OP(b, "gemm_nt_q",
-                          RAD_PARAMS(RAD_RANGE("M", lo, hi), RAD_INT("N", N), RAD_INT("K", K),
-                                     RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", qdt),
-                                     RAD_INT("w_rb", tpl->block[1])),
-                          RAD_WEIGHTS(w, ws)),
-                      { a.q8, a.s8 }, { y })
-                 : decl_gemm_q(b, lo, hi, wg, qdt, { w, ws }, { a.q8, a.s8 }, y);
+        const bool ext = stored_N != N || stored_row != 0;
+        if (trb && ext)
+            op = rw(b, RAD_OP(b, "gemm_nt_q",
+                              RAD_PARAMS(RAD_RANGE("M", lo, hi), RAD_INT("N", N), RAD_INT("K", K),
+                                         RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", qdt),
+                                         RAD_INT("w_rb", tpl->block[1]),
+                                         RAD_INT("w_rows", stored_N), RAD_INT("w_row", stored_row)),
+                              RAD_WEIGHTS(w, ws)),
+                      { a.q8, a.s8 }, { y });
+        else if (trb)
+            op = rw(b, RAD_OP(b, "gemm_nt_q",
+                              RAD_PARAMS(RAD_RANGE("M", lo, hi), RAD_INT("N", N), RAD_INT("K", K),
+                                         RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", qdt),
+                                         RAD_INT("w_rb", tpl->block[1])),
+                              RAD_WEIGHTS(w, ws)),
+                      { a.q8, a.s8 }, { y });
+        else
+            op = decl_gemm_q(b, lo, hi, wg, qdt, { w, ws }, { a.q8, a.s8 }, y,
+                             ext ? stored_N : 0, ext ? stored_row : 0);
+        w_rows = stored_N;
+        w_row = stored_row;
         return (op_q || a.q8_fed) && op ? RAD_OK : RAD_E_INVAL;
     }
 
@@ -2109,6 +2160,9 @@ struct DenseQ {
     bool       w8h = false;
     int64_t    g8 = RAD_SCALE_GROUP;
     int64_t    w_rb = 0;
+    /* Scale-view columns per weight column when the w8h scale is a single plane [N][K/g8];
+     * 1 for a composite scale view (scale,scale.col; scale,scale.1) at [N][K]. */
+    int64_t    ws_col_div = 1;
     /* Set before declare by a block that declares the int8 activation pair such a weight reads;
      * any other block's activations are E4M3, so declare refuses the weight there. */
     bool       w8h_ok = false;
@@ -2168,6 +2222,46 @@ struct DenseQ {
             return RAD_E_INVAL;
         }
         return rad_weight_shard_span(b, s, lo / RAD_SCALE_GROUP, hi / RAD_SCALE_GROUP);
+    }
+    /* This rank's [lo, hi) columns of a RAD_SHARD_COL weight where the even share is not the cut
+     * (an uneven aligned FFN width); the w8h scale view takes the same columns in its units. */
+    int span_col(RadBuilder* b, int64_t lo, int64_t hi) const {
+        RAD_ARCH_TRY(rad_weight_shard_span(b, w, lo, hi));
+        if (!s) return RAD_OK;
+        if (w8h) {
+            if (ws_col_div <= 1) return rad_weight_shard_span(b, s, lo, hi);
+            if (lo % ws_col_div || hi % ws_col_div) return RAD_E_INVAL;
+            return rad_weight_shard_span(b, s, lo / ws_col_div, hi / ws_col_div);
+        }
+        if (mx) {
+            RAD_ARCH_TRY(rad_weight_shard_span(b, s, lo / RAD_MX_GROUP, hi / RAD_MX_GROUP));
+            return rad_weight_shard_span(b, ref, lo / RAD_MX_GROUP, hi / RAD_MX_GROUP);
+        }
+        if (lo % RAD_SCALE_GROUP || hi % RAD_SCALE_GROUP) return RAD_E_INVAL;
+        return rad_weight_shard_span(b, s, lo / RAD_SCALE_GROUP, hi / RAD_SCALE_GROUP);
+    }
+    /* A span per stacked row part (rad_weight_shard_span_parts): the w8h and MXFP4 scale views
+     * take the same rows, a block-fp8 scale plane its 128-row blocks. */
+    int span_parts(RadBuilder* b, const int64_t* lo, const int64_t* hi, const int64_t* total,
+                   int n) const {
+        auto parts = [&](rad_weight x, int64_t div) -> int {
+            if (!x) return RAD_OK;
+            int64_t plo[RAD_MAX_ROW_PARTS], phi[RAD_MAX_ROW_PARTS], ptot[RAD_MAX_ROW_PARTS];
+            for (int g = 0; g < n && g < RAD_MAX_ROW_PARTS; ++g) {
+                if (div > 1 && (lo[g] % div || hi[g] % div || total[g] % div)) return RAD_E_INVAL;
+                plo[g] = lo[g] / div;
+                phi[g] = hi[g] / div;
+                ptot[g] = total[g] / div;
+            }
+            return rad_weight_shard_span_parts(b, x, plo, phi, ptot, n);
+        };
+        RAD_ARCH_TRY(parts(w, 1));
+        if (!s) return RAD_OK;
+        if (w8h || mx) {
+            RAD_ARCH_TRY(parts(s, 1));
+            return mx ? parts(ref, 1) : RAD_OK;
+        }
+        return parts(s, RAD_SCALE_GROUP);
     }
     /* `gemm_nt_q` over this weight, `fp8a8`, `i8a8h` or `mxfp4a8` as it was declared, ranged
      * M 1..hi. `split_n`, when set, is the stored width a row slice takes its K split from
@@ -2251,6 +2345,8 @@ inline int DenseQ::declare_w8h(RadBuilder* b, const char* wn, const char* sn,
     ref = 0;
     w8h = true;
     g8 = linear_w8h_group(enc);
+    ws_col_div = (linear_w8h_scale2(enc) || linear_w8h_rowf(enc) || linear_is_iq8r(enc))
+                     ? 1 : g8;
     if (N % 16 || K % g8) {
         fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; a rotated int8 weight takes "
                         "rows in 16s and K in whole %lld-column scale groups\n",

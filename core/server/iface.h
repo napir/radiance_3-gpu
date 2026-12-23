@@ -184,10 +184,12 @@ public:
      * answer comes from SchedulerBridge. */
     virtual int admit(const SamplingParams& /*sp*/, std::string* /*why*/) const { return RAD_OK; }
 
-    /* Drops every prefix-cache entry and returns how many, or a negative status (501) when there
-     * is no prefix cache. Lets a benchmark start cold, as vLLM's endpoint does. Releasing the
-     * cache's references is safe against a running step (blocks a live sequence holds stay
-     * allocated), but it takes the scheduler's lock because a step may be inserting into the map. */
+    /* Drops every prefix-cache entry and any cached image embeddings, returning the dropped prefix
+     * count (or the dropped vision-cache count when only the vision cache is enabled), or a
+     * negative status (501) when neither cache is enabled. Lets a benchmark start cold, as vLLM's
+     * endpoint does. Releasing the cache's references is safe against a running step (blocks a live
+     * sequence holds stay allocated), but it takes the scheduler's lock because a step may be
+     * inserting into the map. */
     virtual int64_t reset_prefix_cache() { return RAD_E_UNSUPPORTED; }
 
     /* Live concurrency cap (`POST /admin/max-in-flight`, #667): 0 when not supported. */

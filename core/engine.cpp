@@ -514,6 +514,10 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
             while ((!pump_->copy.empty() || ranks_[0]->tiers.writeback_waiting()) && flush_copies()) {}
         }
         (void)sched_.drop_vram_prefix_cache();
+    } else if (cfg_.vision_cache_mib > 0) {
+        /* Models without a KV prefix cache (e.g. multimodal embeddings/rerankers) still return
+         * their optional vision cache's host memory when parked. */
+        (void)sched_.drop_vram_prefix_cache();
     }
     {
         std::string merge_err;
@@ -3783,10 +3787,10 @@ void Engine::expire_tick(uint64_t now_ns) {
     if (cfg_.prefix_cache_ttl <= 0 || now_ns - expire_last_ns_ < 1000000000ull) return;
     expire_last_ns_ = now_ns;
     PrefixCache& pc = ranks_[0]->prefix;
-    if (!pc.enabled()) return;
+    if (!pc.enabled() && cfg_.vision_cache_mib <= 0) return;
     const auto lk = sched_.hold();
     sched_.expire_vision_locked();
-    (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull);
+    if (pc.enabled()) (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull);
 }
 
 bool Engine::flush_copies() {

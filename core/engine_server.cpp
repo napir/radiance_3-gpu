@@ -1002,10 +1002,10 @@ int Engine::run_server() {
                      ac.hop * 1000 / ac.rate, ac.merge, (long long)aend.max_patches);
     }
     if (mm_proc) {
-        /* Adapter selection happens after preprocessing, and embedding/pass-driven/aux-tap
-         * models bypass the scheduler vision cache. Enable early pre-decode lookup only on
-         * engines where requests can safely hit the cache before tokenisation. */
-        const bool early = cfg_.vision_cache_mib > 0 && cfg_.prefix_cache && !embedding_ &&
+        /* Adapter selection happens after preprocessing, and pass-driven/aux-tap models bypass
+         * the scheduler vision cache. Enable early pre-decode lookup on every generative and
+         * embedding/reranking engine where requests can safely hit the cache before tokenisation. */
+        const bool early = cfg_.vision_cache_mib > 0 && !cfg_.kld() && !cfg_.calib() &&
                            !ranks_[0]->program.is_pass_driven() && encd.n_aux == 0 &&
                            !cfg_.lora.enabled() && !cvec_.loaded();
         mm_bridge = std::make_unique<server::MultimodalBridge>(

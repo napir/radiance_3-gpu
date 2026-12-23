@@ -99,8 +99,45 @@ int multi_launch(const RadArgs* a, RadStream stream) {
         kw[i] = kernel_word(op[i].word);
         n_slices = i + 1;
     }
-    if (n_slices == 0 || M < 1 || M > 8) return R2D_NO(RAD_E_SHAPE);
+    if (n_slices == 0 || M < 1) return R2D_NO(RAD_E_SHAPE);
     const bool chain = r2d_geti_or(a, "chain", 0) != 0;
+    if (M > 8) {
+        bool ok = true;
+        uint32_t nt = 0u;
+        IqrMultiSlices S{};
+        const uint32_t kw0 = kw[0];
+        for (uint32_t i = 0; i < n_slices; ++i) {
+            if (kw[i] != kw0 || (op[i].N % 128) != 0 || (op[i].K % kFK) != 0 ||
+                !op[i].instance) { ok = false; break; }
+            const Ctx c = ctx_of(op[i]);
+            const IqrWSlot slot = iqr_wcache_get(op[i].instance, c, (uint32_t)op[i].N, op[i].K,
+                                                 op[i].word);
+            if (!slot.ptr) { ok = false; break; }
+            const uint32_t s = S.n++;
+            S.c[s] = c;
+            S.x[s] = (const int8_t*)op[i].a->data;
+            S.xs[s] = (const float*)op[i].as->data;
+            S.y[s] = (uint16_t*)op[i].y->data;
+            S.N[s] = (uint32_t)op[i].N;
+            S.x_ld[s] = (uint32_t)op[i].a_ld;
+            S.xs_ld[s] = (uint32_t)op[i].sa_ld;
+            S.w[s] = slot.ptr;
+            S.wflag[s] = slot.flag;
+            nt += S.N[s] / 128u;
+            S.end_tiles[s] = nt;
+        }
+        if (ok && S.n >= 2u) {
+            const int rc = iqr_multi_form(kw0, S, nt, (uint32_t)M, false, stream);
+            if (rc == RAD_OK) return RAD_OK;
+        }
+        for (uint32_t i = 0; i < n_slices; ++i) {
+            sub_a[i].scratch = a->scratch;
+            sub_a[i].scratch_bytes = a->scratch_bytes;
+            const int rc = iqr_launch(&sub_a[i], stream);
+            if (rc != RAD_OK) return rc;
+        }
+        return RAD_OK;
+    }
     bool done[kIqrMultiMax]{};
     uint32_t n_groups = 0;
     for (uint32_t i = 0; i < n_slices; ++i) {
@@ -202,6 +239,32 @@ int gated_launch(const RadArgs* a, RadStream stream) {
 
 }  // namespace
 
+extern "C" int r2d_init_iqr_wcache(const RadParam*, int, int rank, int, void** out) {
+    if (!out) return RAD_E_INVAL;
+    auto* inst = new (std::nothrow) IqrWCacheInst();
+    if (!inst) return RAD_E_NOMEM;
+    inst->rank = rank;
+    *out = inst;
+    return RAD_OK;
+}
+
+extern "C" void r2d_fini_iqr_wcache(void* inst_v) {
+    auto* inst = static_cast<IqrWCacheInst*>(inst_v);
+    if (!inst) return;
+    int prev_dev = 0;
+    (void)hipGetDevice(&prev_dev);
+    {
+        std::lock_guard<std::mutex> lk(inst->mu);
+        for (const auto& kv : inst->map) {
+            (void)hipSetDevice(kv.second.dev);
+            (void)hipFree(kv.second.ptr);
+        }
+        inst->map.clear();
+    }
+    (void)hipSetDevice(prev_dev);
+    delete inst;
+}
+
 extern "C" int r2d_rad_gemm_iqr_gated(const RadArgs* a, RadStream s) { return gated_launch(a, s); }
 extern "C" int64_t r2d_rad_gemm_iqr_scratch(const RadArgs* a);
 extern "C" int64_t r2d_rad_gemm_iqr_gated_scratch(const RadArgs* a) {
@@ -212,6 +275,26 @@ extern "C" int64_t r2d_rad_gemm_iqr_gated_scratch(const RadArgs* a) {
 extern "C" int r2d_rad_gemm_iqr_m64(const RadArgs* a, RadStream s) { return iqr_launch(a, s); }
 extern "C" int r2d_rad_gemm_iqr_multi(const RadArgs* a, RadStream s) { return multi_launch(a, s); }
 extern "C" int r2d_rad_gemm_iqr_tiled(const RadArgs* a, RadStream s) { return iqr_launch(a, s); }
+extern "C" int64_t r2d_rad_gemm_iqr_multi_scratch(const RadArgs* a) {
+    static const char* const kN[kIqrMultiMax] = { "N0", "N1", "N2", "N3", "N4" };
+    const long long M = r2d_geti_or(a, "M", 0);
+    if (M < 33) return 0;
+    const long long K = r2d_geti_or(a, "K", 0);
+    if (K < kFK || (K % kFK) != 0) return 0;
+    long long need = 0;
+    for (uint32_t i = 0; i < kIqrMultiMax; ++i) {
+        const long long N = r2d_geti_or(a, kN[i], 0);
+        if (N <= 0) break;
+        if (N < 128 || (N % 128) != 0) continue;
+        const size_t w_need = std::min((size_t)N * (size_t)K, (size_t)(64ull << 20));
+        const uint32_t ns_max = (uint32_t)std::min<size_t>((size_t)N, (w_need / (size_t)K) & ~127ull);
+        const uint32_t sk = iqr_pf_sk((uint32_t)M, ns_max, (uint32_t)(K / kBlock));
+        const size_t p_need = sk > 1u ? (size_t)sk * (size_t)M * (size_t)ns_max * sizeof(float) : 0u;
+        const long long cur = (long long)align256((long long)w_need) + (long long)align256((long long)p_need);
+        if (cur > need) need = cur;
+    }
+    return need;
+}
 extern "C" int64_t r2d_rad_gemm_iqr_scratch(const RadArgs* a) {
     const long long M = r2d_geti_or(a, "M", 0);
     const long long N = r2d_geti_or(a, "N", 0);

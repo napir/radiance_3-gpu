@@ -172,11 +172,14 @@ inline int mad_value(uint32_t st, uint32_t a, uint32_t b) {
 }
 
 int geom(const RadParam* p, int n_p, Geom* g) {
-    g->N = r2d_pgeti_or(p, n_p, "N", 0);
+    const long long out_N = r2d_pgeti_or(p, n_p, "N", 0);
+    g->N = r2d_pgeti_or(p, n_p, "w_rows", out_N);
     g->K = r2d_pgeti_or(p, n_p, "K", 0);
     if (g->N <= 0 || g->K <= 0) return RAD_E_SHAPE;
     if (r2d_pgeti_or(p, n_p, "group", 128) != 128) return RAD_E_SHAPE;
     if (g->N % 16 || g->K % 128) return RAD_E_SHAPE;
+    const long long row = r2d_pgeti_or(p, n_p, "w_row", 0);
+    if (row < 0 || out_N <= 0 || row + out_N > g->N) return RAD_E_SHAPE;
     g->nkb = g->K / 128;
     return RAD_OK;
 }

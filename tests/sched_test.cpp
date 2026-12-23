@@ -13046,14 +13046,15 @@ TEST(vision_cache_handles_typed_spans_lru_eviction_and_park_clear) {
     turn(2, false, 400, 19);
 }
 
-TEST(vision_cache_bypasses_disabled_oversize_adapter_embed_aux_and_multiseg) {
-    /* mode 0: vision_cache_mib=0; mode 1: prefix_cache=false; mode 2: oversize (>1 MiB);
-     * mode 3: LoRA on second turn; mode 4: cvec_salt on second turn; mode 5: r.embed=true;
+TEST(vision_cache_bypasses_disabled_oversize_adapter_aux_and_multiseg) {
+    /* mode 0: vision_cache_mib=0; mode 1: kld mode; mode 2: oversize (>1 MiB);
+     * mode 3: LoRA on second turn; mode 4: cvec_salt on second turn; mode 5: calib mode;
      * mode 6: encoder n_aux > 0; mode 7: multi-segment tiled image; mode 8: video item. */
     for (int mode = 0; mode < 9; ++mode) {
         Fixture f;
         f.cfg.vision_cache_mib = mode == 0 ? 0 : 1;
-        f.cfg.prefix_cache = mode != 1;
+        if (mode == 1) f.cfg.kld_record = "kld.bin";
+        if (mode == 5) f.cfg.calib_corpus = "calib.bin";
         f.prog.encoder.modalities = RAD_MM_IMAGE | RAD_MM_VIDEO;
         f.prog.encoder.n_embd = mode == 2 ? 2048 : 4;
         f.prog.encoder.n_aux = mode == 6 ? 1 : 0;
@@ -13066,7 +13067,6 @@ TEST(vision_cache_bypasses_disabled_oversize_adapter_embed_aux_and_multiseg) {
             auto req = f.request(320, 1);
             if (mode == 3 && i == 1) req->lora_uid = 42;
             if (mode == 4 && i == 1) req->cvec_salt = 99;
-            if (mode == 5) req->embed = true;
             auto it = std::make_shared<mm::Item>();
             it->kind = mode == 8 ? mm::Kind::Video : mm::Kind::Image;
             it->key_hi = 1;
@@ -13402,7 +13402,6 @@ TEST(vision_file_lookup_restores_deepseek_typed_span) {
     f.commit_plain();
 }
 
-
 TEST(vision_file_cache_family_allowlist_is_explicit) {
     using mm::Family;
     for (Family f : {Family::QwenVL, Family::DeepSeek41, Family::Gemma4, Family::Pixtral,
@@ -13454,4 +13453,160 @@ TEST(item_clone_span_preserves_single_grid_metadata_and_isolates_request_state) 
     src->cancelled = false;
     dst->cancelled = true;
     CHECK(!src->cancelled);
+}
+
+TEST(vision_cache_reuses_pixtral_embed_and_early_lookup_without_prefix_cache) {
+    if (!mm::decoder_available()) return;
+    mm::VisionConfig c;
+    c.family = mm::Family::Pixtral;
+    c.patch = 14; c.temporal = 1; c.merge = 2;
+    c.pixtral_longest_edge = 1540;
+    c.max_patches = 6400;
+    c.image_min_pixels = c.video_min_pixels = 28 * 28;
+    c.image_max_pixels = c.video_max_pixels = 1540 * 1540;
+    c.min_frames = c.max_frames = 1; c.fps = 1.0;
+    c.mean[0] = 0.48145466f; c.mean[1] = 0.4578275f; c.mean[2] = 0.40821073f;
+    c.stdv[0] = 0.26862954f; c.stdv[1] = 0.26130258f; c.stdv[2] = 0.27577711f;
+    c.image_token = "[IMG]";
+    c.tok_image = 10;
+    c.image_break_token = "[IMG_BREAK]";
+    c.image_end_token = "[IMG_END]";
+    mm::Processor processor;
+    CHECK_OK(processor.init(
+        c, [](const std::string&) { return std::vector<int32_t>{1}; },
+        [](const std::string& tok) -> int32_t {
+            if (tok == "[IMG]") return 10;
+            if (tok == "[IMG_BREAK]") return 12;
+            if (tok == "[IMG_END]") return 13;
+            return -1;
+        }));
+
+    /* Mirror Nemotron-3.5-Embed/Rerank: prefix_cache=false, r.embed=true, Pixtral row_tokens. */
+    Fixture f;
+    f.cfg.prefix_cache = false;
+    f.cfg.vision_cache_mib = 4;
+    auto& enc = f.prog.encoder;
+    enc.modalities = RAD_MM_IMAGE;
+    enc.n_embd = 4;
+    enc.patch_dim = 3 * 14 * 14;
+    enc.merge = c.merge;
+    enc.max_patches = c.max_patches;
+    CHECK_OK(f.start());
+    server::MultimodalBridge bridge(&processor, RAD_MM_IMAGE, &f.sch);
+
+    /* 84x56 -> 3x2 merged rows (6 rows), expand has 2 rows of [IMG]*3 + [IMG_BREAK]/[IMG_END] (8 tokens). */
+    std::vector<uint8_t> rgb(84 * 56 * 3);
+    for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = (uint8_t)((i * 37 + 11) & 0xff);
+    std::vector<uint8_t> file;
+    std::string why;
+    CHECK_OK(mm::encode_image(rgb.data(), 84, 56, 3, "png", 0, &file, &why));
+
+    std::shared_ptr<mm::Item> cold, warm;
+    CHECK_OK(bridge.prepare(server::MediaKind::Image, file, {}, &cold, &why));
+    REQUIRE(cold && !cold->encoded && !cold->row_tokens.empty());
+    CHECK_EQ(cold->rows_h, 2);
+    CHECK_EQ(cold->rows_w, 3);
+    CHECK_EQ(cold->n_rows(), 6ll);
+    CHECK_EQ(cold->expand.size(), 8u);
+    CHECK_EQ(cold->expand[3], 12);
+    CHECK_EQ(cold->expand[7], 13);
+    CHECK_EQ(cold->row_tokens.size(), 6u);
+
+    auto make_embed_req = [&](std::shared_ptr<mm::Item> item, int32_t tok_off) {
+        auto req = f.request(tok_off + (int)item->expand.size() + 4, 1);
+        req->embed = true;
+        req->media = std::make_shared<mm::PromptMedia>();
+        req->media->items.push_back(mm::Placed{std::move(item), tok_off});
+        req->media->layout();
+        return req;
+    };
+
+    /* 1. Cold embed request misses early lookup + patch cache, runs encoder, populates cache. */
+    auto req1 = make_embed_req(cold, 4);
+    const uint64_t cid = req1->id;
+    REQUIRE_EQ(f.add(std::move(req1)), cid);
+    CHECK(f.sch.step() == nullptr);
+    std::vector<std::shared_ptr<mm::Item>> q;
+    f.sch.take_encodes(&q);
+    REQUIRE(q.size() == 1 && q.front() == cold);
+    std::vector<uint16_t> reference((size_t)cold->n_rows() * (size_t)enc.n_embd);
+    for (size_t i = 0; i < reference.size(); ++i) reference[i] = (uint16_t)(0x3c00 + i);
+    cold->embd = reference;
+    cold->seg_done = 1;
+    cold->encoded = true;
+    f.sch.encodes_done(1, cold->n_patch);
+    const RadBatch* b1 = f.sch.step();
+    REQUIRE(b1 && b1->n_mm_rows == 6);
+    CHECK(std::memcmp(b1->mm_embd, reference.data(), reference.size() * sizeof(uint16_t)) == 0);
+    /* Separators at tok_off+3 (7) and tok_off+7 (11) must not receive encoder rows. */
+    const int32_t want_rows1[6] = { 4, 5, 6, 8, 9, 10 };
+    for (int i = 0; i < 6; ++i) CHECK_EQ(b1->mm_rows[i], want_rows1[i]);
+    f.commit_plain();
+    while (f.sch.find(cid)->state != ReqState::Finished) f.step_commit();
+    CHECK_EQ(f.sch.metrics().vision_file_misses, 1ll);
+    CHECK_EQ(f.sch.metrics().vision_cache_misses, 1ll);
+    CHECK(f.sch.metrics().vision_cache_bytes > 0);
+
+    /* 2. Exact repeat with different query length hits pre-decode lookup: zero decode, zero encode. */
+    CHECK_OK(bridge.prepare(server::MediaKind::Image, file, {}, &warm, &why));
+    REQUIRE(warm && warm->encoded && warm->pixels.empty());
+    CHECK(warm->row_tokens == cold->row_tokens && warm->expand == cold->expand);
+    CHECK(warm->seg_at == cold->seg_at && warm->rope_1d == cold->rope_1d);
+    CHECK(warm->shared_rows == cold->shared_rows);
+    auto req2 = make_embed_req(warm, 7);
+    const uint64_t id2 = req2->id;
+    REQUIRE_EQ(f.add(std::move(req2)), id2);
+    const RadBatch* b2 = f.sch.step();
+    REQUIRE(b2 && b2->n_mm_rows == 6);
+    CHECK(!f.sch.encodes_pending());
+    CHECK(std::memcmp(b2->mm_embd, reference.data(), reference.size() * sizeof(uint16_t)) == 0);
+    const int32_t want_rows2[6] = { 7, 8, 9, 11, 12, 13 };
+    for (int i = 0; i < 6; ++i) CHECK_EQ(b2->mm_rows[i], want_rows2[i]);
+    f.commit_plain();
+    while (f.sch.find(id2)->state != ReqState::Finished) f.step_commit();
+    CHECK_EQ(f.sch.metrics().vision_file_hits, 1ll);
+    CHECK_EQ(f.sch.metrics().vision_cache_hits, 1ll);
+
+    /* 3. Recompressed file spelling misses early lookup, hits patch cache, promotes alias. */
+    file.push_back(0);
+    CHECK_OK(bridge.prepare(server::MediaKind::Image, file, {}, &warm, &why));
+    REQUIRE(warm && !warm->encoded && warm->key_lo == cold->key_lo);
+    auto req3 = make_embed_req(warm, 5);
+    const uint64_t id3 = req3->id;
+    REQUIRE_EQ(f.add(std::move(req3)), id3);
+    const RadBatch* b3 = f.sch.step();
+    REQUIRE(b3 && b3->n_mm_rows == 6);
+    CHECK(!f.sch.encodes_pending());
+    CHECK(warm->encoded && warm->shared_rows == cold->shared_rows);
+    CHECK(std::memcmp(b3->mm_embd, reference.data(), reference.size() * sizeof(uint16_t)) == 0);
+    f.commit_plain();
+    while (f.sch.find(id3)->state != ReqState::Finished) f.step_commit();
+    CHECK_EQ(f.sch.metrics().vision_cache_hits, 2ll);
+    CHECK_OK(bridge.prepare(server::MediaKind::Image, file, {}, &warm, &why));
+    REQUIRE(warm && warm->encoded);
+    CHECK_EQ(f.sch.metrics().vision_file_hits, 2ll);
+
+    /* 4. reset_prefix_cache and drop_vram_prefix_cache clear vision cache even with prefix_cache=false. */
+    CHECK_EQ(f.sch.reset_prefix_cache(), 1ll);
+    CHECK_EQ(f.sch.metrics().vision_cache_bytes, 0ll);
+    CHECK_OK(bridge.prepare(server::MediaKind::Image, file, {}, &warm, &why));
+    REQUIRE(warm && !warm->encoded);
+    /* Repopulate and verify park (drop_vram_prefix_cache) clears it too. */
+    auto req4 = make_embed_req(warm, 4);
+    const uint64_t id4 = req4->id;
+    REQUIRE_EQ(f.add(std::move(req4)), id4);
+    CHECK(f.sch.step() == nullptr);
+    q.clear();
+    f.sch.take_encodes(&q);
+    REQUIRE_EQ(q.size(), 1u);
+    warm->embd = reference;
+    warm->seg_done = 1;
+    warm->encoded = true;
+    f.sch.encodes_done(1, warm->n_patch);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    while (f.sch.find(id4)->state != ReqState::Finished) f.step_commit();
+    CHECK(f.sch.metrics().vision_cache_bytes > 0);
+    CHECK_EQ(f.sch.drop_vram_prefix_cache(), 1ll);
+    CHECK_EQ(f.sch.metrics().vision_cache_bytes, 0ll);
 }

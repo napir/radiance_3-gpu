@@ -7666,9 +7666,12 @@ static void i8a8_numeric(const Plugin& pl, const char* row, int64_t M, int64_t N
  * back through the hooks' inverse. The forms are r2d_iqr.h's: kind 2 a u6 code under a u6 zero, 3 a
  * uB table, 4 a uB code a V-vector, 5 a trellis of 2^L states over runs of 256 rows (`rb` rows a
  * scale on libquant's tcq_rb grid), `two` E4M3 scales under one f32, `rot` the fwht128 forms. */
-struct IqrCase { int kind, B, V, L, rb; bool two, rot; bool rowf = false; };
+struct IqrCase { int kind, B, V, L, rb; bool two, rot; bool rowf = false; int64_t run = 256; };
 
-static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t N, int64_t K) {
+static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t N, int64_t K,
+                          int64_t w_rows = 0, int64_t w_row = 0) {
+    const int64_t wN = w_rows > 0 ? w_rows : N;
+    const bool shifted = wN != N || w_row != 0;
     const char* row = M <= 64 ? "gemm_iqr_nt_m64" : "gemm_iqr_tiled";
     const char* ref = M <= 64 ? "gemm_i8a8_nt_m16"
                     : f.rb >= 32 ? "gemm_i8a8_rb32_tiled"
@@ -7677,13 +7680,14 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     static const char* kKind[] = { "", "signed", "zero", "table", "grid", "trellis", "trellis-mad" };
     const bool tr = f.kind == 5 || f.kind == 6;   /* 6: the computed trellis (tcq_code=mad) */
     char nm[200];
-    std::snprintf(nm, sizeof nm, "%s %s B=%d%s%s%s M=%lld N=%lld K=%lld", row,
+    std::snprintf(nm, sizeof nm, "%s %s B=%d%s%s%s M=%lld N=%lld K=%lld%s", row,
                   kKind[f.kind], f.B,
                   f.kind == 4 ? (" V=" + std::to_string(f.V)).c_str()
                   : tr ? (" L=" + std::to_string(f.L)).c_str() : "",
                   f.rb > 1 ? (" rb=" + std::to_string(f.rb)).c_str() : "",
                   f.rowf ? " row-f32" : f.two ? " e4m3" : "",
-                  (long long)M, (long long)N, (long long)K);
+                  (long long)M, (long long)N, (long long)K,
+                  shifted ? (" rows=" + std::to_string(wN) + " off=" + std::to_string(w_row)).c_str() : "");
     const RadKernelInfo* r = find(pl, row);
     const RadKernelInfo* ri = find(pl, ref);
     if (!r || !ri || !r->layout || !r->relayout || !ri->layout || !ri->relayout) {
@@ -7710,7 +7714,7 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
         else rad_enc_add_plane(&p.enc, "scale", f.two ? RAD_F8E4M3 : RAD_BF16, 1, 128);
         if (f.two && !f.rowf) rad_enc_add_plane(&p.enc, "scale.1", RAD_F32, 0, 0);
         const int t = rad_enc_add_table(&p.enc, "trellis", RAD_I8, (int64_t)1 << f.L, 1);
-        p.enc.plane[t].block[0] = 256;
+        p.enc.plane[t].block[0] = f.run;
         p.enc.plane[t].block[1] = f.rb > 1 ? f.rb : 0;
         if (f.kind == 6) rad_enc_add_table(&p.enc, "trellis.mad", RAD_U32, 2, 1);
         if (f.rowf) rad_enc_add_plane(&p.enc, "scale.col", RAD_F32, 0, 128);
@@ -7726,17 +7730,17 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
         }
     }
     if (f.rot) rad_enc_copy_str(p.enc.transform, "fwht128");
-    p.size(N, K);
+    p.size(wN, K);
     const int ic = p.find("codes"), is = p.find("scale"), is2 = p.find("scale.1");
     const int ia = tr ? p.find("trellis") : f.kind == 4 ? p.find("grid")
                  : f.kind == 3 ? p.find("table") : f.kind == 2 ? p.find("zero") : -1;
     const int64_t cols = f.kind == 4 ? K / f.V : K;
-    for (int64_t n = 0; n < N; ++n)
+    for (int64_t n = 0; n < wN; ++n)
         for (int64_t c = 0; c < cols; ++c)
             rad_store_bits(p.data[(size_t)ic].data() + n * p.row_bytes(ic), f.B, c,
                            (uint32_t)(rnd() & ((1ull << f.B) - 1)));
     if (f.kind == 2)
-        for (int64_t n = 0; n < N; ++n)
+        for (int64_t n = 0; n < wN; ++n)
             for (int64_t g = 0; g < nkb; ++g)
                 rad_store_bits(p.data[(size_t)ia].data() + n * p.row_bytes(ia), 6, g,
                                (uint32_t)(24 + rnd() % 17));
@@ -7756,16 +7760,16 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     }
     /* kRowF32: a row's scale of 7 significant bits times a block's power of two, whose product a
      * bf16 holds exactly, so the int8 row reads the same scales */
-    std::vector<float> rsv((size_t)N), cfv((size_t)nkb);
+    std::vector<float> rsv((size_t)wN), cfv((size_t)nkb);
     if (f.rowf) {
-        for (int64_t n = 0; n < N; ++n)
+        for (int64_t n = 0; n < wN; ++n)
             rsv[(size_t)n] = std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -9 - (int)(rnd() % 4));
         for (int64_t g = 0; g < nkb; ++g) cfv[(size_t)g] = std::ldexp(1.0f, (int)(rnd() % 4) - 1);
-        for (int64_t n = 0; n < N; ++n) ((float*)p.data[(size_t)is].data())[n] = rsv[(size_t)n];
+        for (int64_t n = 0; n < wN; ++n) ((float*)p.data[(size_t)is].data())[n] = rsv[(size_t)n];
         float* cfp = (float*)p.data[(size_t)p.find("scale.col")].data();
         for (int64_t g = 0; g < nkb; ++g) cfp[g] = cfv[(size_t)g];
     }
-    for (int64_t n = 0; n < N && !f.rowf; ++n)
+    for (int64_t n = 0; n < wN && !f.rowf; ++n)
         for (int64_t g = 0; g < nkb; ++g) {
             if (f.two) p.data[(size_t)is][(size_t)(n * nkb + g)] = (uint8_t)(0x30 + rnd() % 0x28);
             else rad_store_f32(p.data[(size_t)is].data(), RAD_BF16, n * nkb + g,
@@ -7790,10 +7794,10 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
         return (uint16_t)(u >> 16);
     };
     /* Both per (row, 128-group), tabulated once: the decode below reads them for every value. */
-    std::vector<uint16_t> own_v((size_t)(N * nkb)), blk_v((size_t)(N * nkb));
-    for (int64_t n = 0; n < N; ++n)
+    std::vector<uint16_t> own_v((size_t)(wN * nkb)), blk_v((size_t)(wN * nkb));
+    for (int64_t n = 0; n < wN; ++n)
         for (int64_t g = 0; g < nkb; ++g) own_v[(size_t)(n * nkb + g)] = own(n, g);
-    for (int64_t n = 0; n < N; ++n)
+    for (int64_t n = 0; n < wN; ++n)
         for (int64_t g = 0; g < nkb; ++g) {
             uint16_t m = own_v[(size_t)(n * nkb + g)];
             if (f.rb > 1) {
@@ -7818,24 +7822,25 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     auto decode_rows = [&](int64_t n0, int64_t n1) {
         std::vector<const uint8_t*> win((size_t)C);
         for (int64_t n = n0; n < n1; ++n) {
+            const int64_t sn = w_row + n;
             for (int q = 0; q < C && tr; ++q) {
-                const int64_t rr = n / 256 * 256 + (n % 256 - q + 256) % 256;
+                const int64_t rr = sn / f.run * f.run + (sn % f.run - q + f.run) % f.run;
                 win[(size_t)q] = p.data[(size_t)ic].data() + rr * p.row_bytes(ic);
             }
             for (int64_t k = 0; k < K; ++k) {
                 int v = 0;
-                if (f.kind == 3) v = aux[code(n, k)];
-                else if (f.kind == 4) v = aux[code(n, k / f.V) * f.V + k % f.V];
+                if (f.kind == 3) v = aux[code(sn, k)];
+                else if (f.kind == 4) v = aux[code(sn, k / f.V) * f.V + k % f.V];
                 else if (f.kind == 2)
-                    v = (int)code(n, k) - (int)rad_load_bits(p.data[(size_t)ia].data() + n * p.row_bytes(ia), 6, k / 128);
+                    v = (int)code(sn, k) - (int)rad_load_bits(p.data[(size_t)ia].data() + sn * p.row_bytes(ia), 6, k / 128);
                 else {
                     uint32_t st = 0;
                     for (int q = C - 1; q >= 0; --q)
                         st = ((st << f.B) | rad_load_bits(win[(size_t)q], f.B, k)) & ((1u << f.L) - 1u);
                     v = aux[st];
                     if (f.rb > 1) {
-                        const uint32_t bo = (uint32_t)own_v[(size_t)(n * nkb + k / 128)] << 16,
-                                       bb = (uint32_t)blk_v[(size_t)(n * nkb + k / 128)] << 16;
+                        const uint32_t bo = (uint32_t)own_v[(size_t)(sn * nkb + k / 128)] << 16,
+                                       bb = (uint32_t)blk_v[(size_t)(sn * nkb + k / 128)] << 16;
                         float so, sb;
                         std::memcpy(&so, &bo, 4);
                         std::memcpy(&sb, &bb, 4);
@@ -7857,10 +7862,11 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     }
     for (int64_t n = 0; n < N; ++n)
         for (int64_t g = 0; g < nkb; ++g)
-            ((uint16_t*)pi.data[1].data())[n * nkb + g] = blk(n, g);
+            ((uint16_t*)pi.data[1].data())[n * nkb + g] = blk(w_row + n, g);
 
     const char* dt = f.rot ? "i8a8h" : "i8a8";
     std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128), PS("dtype", dt) };
+    if (shifted) { lp.push_back(PI("w_rows", wN)); lp.push_back(PI("w_row", w_row)); }
     std::vector<uint8_t> wq, wsc, iq, isc;
     RadLayout lw, ls;
     const bool aux_view = f.kind != 1;
@@ -7884,7 +7890,7 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
                            : f.two ? restores(r, lp, 3, p, { "scale", "scale.1" }, wsc, &why)
                                  : restores(r, lp, 3, p, { "scale" }, wsc, &why));
         ok((std::string(nm) + ": the stored planes invert").c_str(), back, why);
-        const int64_t want = (f.kind == 4 ? N * K / f.V : N * K) * f.B / 8;
+        const int64_t want = (f.kind == 4 ? wN * K / f.V : wN * K) * f.B / 8;
         ok((std::string(nm) + ": VRAM holds the codes' bits").c_str(),
            lw.bytes >= want && lw.bytes <= want + 1024 + (f.kind == 2 ? N * nkb : 0) + ((int64_t)1 << f.L) + 32768,
            "weight " + std::to_string(lw.bytes) + " B for " + std::to_string(want) + " B of codes");
@@ -7928,9 +7934,11 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     };
     std::vector<RadParam> gp = { PI("M", M), PI("N", N), PI("K", K), PI("group", 128), PS("dtype", dt) };
     if (f.rb > 1) gp.push_back(PI("w_rb", f.rb));
+    std::vector<RadParam> gq = gp;
+    if (shifted) { gq.push_back(PI("w_rows", wN)); gq.push_back(PI("w_row", w_row)); }
     std::vector<RadTensor> tq = {
-        T(d_a, RAD_I8, { M, K }), T(d_as, RAD_F32, { M, nkb }), T(d_w, lw.dtype, { N, K }),
-        T(d_s, ls.dtype, { N, nkb }), T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }),
+        T(d_a, RAD_I8, { M, K }), T(d_as, RAD_F32, { M, nkb }), T(d_w, lw.dtype, { wN, K }),
+        T(d_s, ls.dtype, { wN, nkb }), T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }),
         T(nullptr, RAD_U8, { 1 }),
     };
     absent(tq[5]); absent(tq[6]);
@@ -7940,7 +7948,7 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     ti[4] = T(d_yr, RAD_BF16, { M, N });
     /* The narrow IQR row splits K for 512 waves, the int8 tile for 128; the reference is pinned to
      * the IQR row's target so the two sum their partials in one order. */
-    const int rq = launch(r, tq, gp);
+    const int rq = launch(r, tq, gq);
     const int rr = launch(ri, ti, gp);
     if (rq != RAD_OK || rr != RAD_OK) {
         ok(nm, false, "rc " + std::to_string(rq) + " (int8 " + std::to_string(rr) + ")");
@@ -41743,6 +41751,13 @@ static void device_phase(const Plugin& pl) {
                 iqr_gemm_case(pl, f, 64, 512, 2560);
                 iqr_gemm_case(pl, f, 300, 512, 1024);
             }
+            /* A computed trellis loaded as its whole 1024-row run, with the GEMM reading a
+             * 512-row slice at row 512 (TP8's q/gate shard) and at a mid-run offset. */
+            const IqrCase half = { 6, 4, 0, 16, 1, false, true, true, 1024 };
+            iqr_gemm_case(pl, half, 1, 512, 1024, 1024, 512);
+            iqr_gemm_case(pl, half, 64, 512, 1024, 1024, 512);
+            iqr_gemm_case(pl, half, 300, 512, 1024, 1024, 512);
+            iqr_gemm_case(pl, half, 300, 512, 1024, 1024, 384);
         }
         bias_gemm_numeric(pl, 1100, 1001, 200, 1, true, false);
         bias_gemm_numeric(pl, 520, 1040, 1104, 0, true, true);

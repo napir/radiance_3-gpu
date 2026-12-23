@@ -136,6 +136,32 @@ __device__ __forceinline__ void k6x8_to_f16x4w(uint32_t lo, uint32_t hb, int hal
     }
 }
 
+/* WMMA on the replicated-pair A fragments the attention kernel stages: adjacent lane pairs hold
+ * the same A row, so the row_shl:1 shuffle of r2d_wmma_f16 is redundant in the source lanes the
+ * score layout reads; skip it and keep the DPP dot2's operand in place. */
+__device__ __forceinline__ v8f r2d_wmma_f16_da(v16hf a, v16hf b, v8f c) {
+    uint32_t au[8], bu[8];
+    float acc[8];
+    __builtin_memcpy(au, &a, 32);
+    __builtin_memcpy(bu, &b, 32);
+    __builtin_memcpy(acc, &c, 32);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const uint32_t ak = au[k], bk = bu[k];
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:0  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[0]) : "v"(ak), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:2  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[1]) : "v"(ak), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:4  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[2]) : "v"(ak), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:6  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[3]) : "v"(ak), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:8  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[4]) : "v"(ak), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[5]) : "v"(ak), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[6]) : "v"(ak), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[7]) : "v"(ak), "v"(bk));
+    }
+    v8f out;
+    __builtin_memcpy(&out, acc, 32);
+    return out;
+}
+
 /* Eight int8 codes (two dwords, element order) as four f16 dwords, dims (2i, 2i+1) in dword i,
  * each the code times the scale `s2` (the f16 in both halves): the int8 cache's K and V (a RAD_I8
  * group) -- r4d_dt16.h's i8x8_to_f16x4w, unchanged (exact integer/scale arithmetic, no WMMA

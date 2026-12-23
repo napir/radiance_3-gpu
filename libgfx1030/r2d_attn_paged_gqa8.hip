@@ -93,7 +93,7 @@ using std::max;
  * unit: 21 warps, 48 query positions). */
 #ifndef G8_P_NWARPS
 #if (256 % R2D_ATTN_GQA) == 0
-#define G8_P_NWARPS 16
+#define G8_P_NWARPS 8
 #define G8_P_TILE   32
 #else
 #define G8_P_NWARPS 12

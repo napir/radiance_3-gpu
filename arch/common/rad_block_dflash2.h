@@ -180,6 +180,9 @@ struct Dflash2 {
         bool    act_i8    = false;
         int64_t act_g8    = RAD_SCALE_GROUP;
         bool    fc_mapped = false;
+        /* A trellis drafter's FFN width splits on whole `ff_align` runs between ranks
+         * (aligned_shard_span), so a run never crosses a rank's row slice. 0: even share. */
+        int64_t ff_align  = 0;
         /* LiLiCorr's backbone (the LILICORR section above): sinks, and the head left to the
          * plugin. sel_rank and sel_topk are then unused. */
         int     lili = 0;
@@ -414,6 +417,16 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                             const char* ck, const char* ck_lm, const Wire& wire) {
     g = geom; cfg = c; w = wire; first_layer = base_layer; kv = group; w_tok = tok_embd;
     if (!ck || (!ck_lm && !w_thead) || !w_tok) return RAD_E_INVAL;
+    int64_t ff_lo = 0, ff_hi = g.n_ff_all;
+    if (!cfg.repl_layers && g.world > 1 && cfg.ff_align > 0) {
+        if (!aligned_shard_span(g.n_ff_all, g.world, g.rank, cfg.ff_align, &ff_lo, &ff_hi) ||
+            ff_hi - ff_lo != g.n_ff) {
+            fprintf(stderr, "radiance: dflash2: intermediates %lld over %d ranks do not match "
+                            "this rank's %lld-row share on %lld-row trellis runs\n",
+                    (long long)g.n_ff_all, g.world, (long long)g.n_ff, (long long)cfg.ff_align);
+            return RAD_E_INVAL;
+        }
+    }
     if (g.n_layer <= 0 || g.n_layer > MAX_LAYERS) {
         fprintf(stderr, "radiance: dflash2 has %lld layers; this block carries at most %d\n",
                 (long long)g.n_layer, MAX_LAYERS);
@@ -588,6 +601,13 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         RAD_ARCH_TRY(w_dn[i].declare(b, nm, nm.f("dflash.blk.%d.ffn_down", i), g.n_embd, g.n_ff,
                                      RAD_ACCESS_PER_TOKEN, scol, grp_layer(first_layer + i),
                                      { nm.ckpt("%s.layers.%d.mlp.down_proj.weight", ck, i) }));
+        if (!cfg.repl_layers && g.world > 1 && cfg.ff_align > 0) {
+            const int64_t lo[2] = { ff_lo, ff_lo };
+            const int64_t hi[2] = { ff_hi, ff_hi };
+            const int64_t tot[2] = { g.n_ff_all, g.n_ff_all };
+            RAD_ARCH_TRY(w_gu[i].span_parts(b, lo, hi, tot, 2));
+            RAD_ARCH_TRY(w_dn[i].span_col(b, ff_lo, ff_hi));
+        }
         w_acp[i]   = decl_w(b, nm.f("dflash.blk.%d.attn_conv_proj.weight", i), RAD_BF16,
                             {CD, g.n_embd}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                             grp_layer(first_layer + i));
@@ -1549,6 +1569,7 @@ struct Dflash2MetaOpts {
     bool        allow_escale = false;    /* accept non-1.0 input_embedding_scale */
     bool        allow_logits = false;    /* accept non-default output_multiplier / final_logit_softcapping */
     bool        allow_couple = false;    /* wire --draft-coupling buffers when ctx->draft_coupling */
+    int64_t     ff_align     = 0;        /* trellis FFN run width: split on whole runs */
     bool*       tree         = nullptr;  /* in/out: requested tree mode, updated to df->cfg.tree */
     int (*on_wire)(RadBuilder*, const Geom&, int64_t qr, int64_t sr,
                    Dflash2&, Dflash2::Wire&, void*) = nullptr;
@@ -1567,6 +1588,16 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     if (!b || !meta || !ctx || !df || !dw_out || !kv_out) return RAD_E_INVAL;
     Geom dg{};
     RAD_ARCH_TRY(drafter_geom(dg, target, meta, o.tag, o.kv_repl_ok, o.repl_layers));
+    if (!o.repl_layers && o.ff_align > 0 && dg.world > 1) {
+        int64_t lo = 0, hi = 0;
+        if (!aligned_shard_span(dg.n_ff_all, dg.world, dg.rank, o.ff_align, &lo, &hi)) {
+            fprintf(stderr, "%s: the drafter's intermediate_size %lld does not split over %d "
+                            "ranks on whole %lld-row trellis runs\n", o.log_prefix,
+                    (long long)dg.n_ff_all, dg.world, (long long)o.ff_align);
+            return RAD_E_UNSUPPORTED;
+        }
+        dg.n_ff = hi - lo;
+    }
 
     const char* lp = o.speculators ? drafter_layer_prefix(meta) : "draft.";
     char key[160];
@@ -1599,6 +1630,7 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     dc.repl_layers = o.repl_layers;
     dc.short_block = o.short_block ? 1 : 0;
     dc.prefetch    = ctx->weight_prefetch_off ? 0 : o.prefetch;
+    dc.ff_align    = o.repl_layers ? 0 : o.ff_align;
     dc.n_taps      = o.n_taps;
     dc.block       = ctx->max_spec + 1;
     const long long trained = o.trained_blk > 0

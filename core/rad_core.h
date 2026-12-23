@@ -1376,9 +1376,12 @@ struct Config {
      * --num-speculative-tokens N. */
     int     spec_ngram = 0;
     /* The pattern lengths prompt lookup tries, longest first (--spec-ngram-min/--spec-ngram-max),
-     * wherever it runs. */
+     * wherever it runs. The default range reaches 12 tokens: long repeated spans (tests, code,
+     * repeated context) then verify a whole speculative window in one step, while shorter prompts
+     * still fall back to the first recurring n-gram. Prompt lookup is verified by the sampler, so
+     * this changes speed only, never output. */
     int     spec_ngram_min = 2;
-    int     spec_ngram_max = 4;
+    int     spec_ngram_max = 12;
     DraftWindow draft_window = kDraftWindowDefault;   /* --draft-window */
     /* A block drafter's short block (rad_drafter_short_block) from this many decoding sequences in
      * the step just run; 0 never. -1, auto: never for a chain, and from two for a tree

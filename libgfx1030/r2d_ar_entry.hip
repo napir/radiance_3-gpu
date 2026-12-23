@@ -982,6 +982,73 @@ extern "C" int r2d_rad_ar_gather_4rank(const RadArgs* a, RadStream s) {
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
+extern "C" int r2d_rad_ar_gather_pack_4rank(const RadArgs* a, RadStream s) {
+    const int nseg = (int)r2d_pgeti_or(a->p, a->n_p, "n_seg", 0);
+    if (nseg < 1 || nseg > 6) return R2D_NO(RAD_E_INVAL);
+    const ArInst* in = static_cast<const ArInst*>(a ? a->instance : nullptr);
+    if (!in || in->world != 4 || in->host || in->my_scratch_coarse == 0)
+        return R2D_NO(RAD_E_STATE);
+    long inp_ptrs[6]{}, out_ptrs[6]{}, nbytes_arr[6]{};
+    long tot_bytes = 0;
+    for (int k = 0; k < nseg; ++k) {
+        const RadTensor* xi = r2d_opt(a, 2 * k);
+        const RadTensor* yi = r2d_opt(a, 2 * k + 1);
+        if (!xi || !yi) return R2D_NO(RAD_E_INVAL);
+        if (!r2d_contig(xi) || !r2d_contig(yi)) return R2D_NO(RAD_E_STRIDE);
+        const long nb_in  = (long)rad_dtype_bytes(xi->dtype, r2d_numel(xi));
+        const long nb_out = (long)rad_dtype_bytes(yi->dtype, r2d_numel(yi));
+        if (nb_in <= 0 || (nb_in % 16) != 0 || nb_out != 4L * nb_in) return R2D_NO(RAD_E_SHAPE);
+        if (!r2d_aligned(xi->data, 16) || !r2d_aligned(yi->data, 16)) return R2D_NO(RAD_E_ALIGN);
+        inp_ptrs[k]   = r2d_addr(xi);
+        out_ptrs[k]   = r2d_addr(yi);
+        nbytes_arr[k] = nb_in;
+        tot_bytes    += nb_in;
+    }
+    if (tot_bytes / 16 > in->slot16) return R2D_NO(RAD_E_SCRATCH);
+    const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
+    R2dArCfg cfgv;
+    r2d_cfg_ar(a, &cfgv);
+    const int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? 8 : 16);
+    const long gate = link_gate(a);
+    R2D_TRY("ar_gather_pack_4rank_coarse",
+        r2d_ar_gather_pack_4rank_coarse(
+            in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],
+            in->peer_scratch_coarse[2], in->peer_flags[0], in->peer_flags[1],
+            in->peer_flags[2], in->my_scratch_coarse, in->my_flags, in->my_seq,
+            in->slot16, nseg, inp_ptrs, out_ptrs, nbytes_arr, in->rank,
+            (long)(uintptr_t)s, nb, gate));
+    return gate ? RAD_LINK_ENDED : RAD_OK;
+}
+
+extern "C" int r2d_rad_ar_rs_4rank_exact(const RadArgs* a, RadStream s) {
+    const ArInst* in = static_cast<const ArInst*>(a ? a->instance : nullptr);
+    if (!in || in->world != 4 || in->host || in->my_scratch_coarse == 0)
+        return R2D_NO(RAD_E_STATE);
+    if (in->dtype != 0) return R2D_NO(RAD_E_DTYPE);
+    const RadTensor* x = r2d_opt(a, 0);
+    const RadTensor* y = r2d_opt(a, 1);
+    if (!x || !y) return R2D_NO(RAD_E_INVAL);
+    if (x->dtype != RAD_BF16 || y->dtype != RAD_BF16)
+        return R2D_NO(RAD_E_DTYPE);
+    if (!r2d_contig(x) || !r2d_contig(y)) return R2D_NO(RAD_E_STRIDE);
+    const long n = (long)r2d_numel(x);
+    if (n <= 0 || (n % 256) != 0 || (long)r2d_numel(y) != n / 4) return R2D_NO(RAD_E_SHAPE);
+    if (!r2d_aligned(x->data, 16) || !r2d_aligned(y->data, 16)) return R2D_NO(RAD_E_ALIGN);
+    const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
+    R2dArCfg cfgv;
+    r2d_cfg_ar(a, &cfgv);
+    const int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? 8 : 16);
+    const long gate = link_gate(a);
+    R2D_TRY("ar_rs_4rank_exact_coded_coarse",
+        r2d_ar_rs_4rank_exact_coded_coarse(
+            in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],
+            in->peer_scratch_coarse[2], in->peer_flags[0], in->peer_flags[1],
+            in->peer_flags[2], in->my_scratch_coarse, in->my_flags, in->my_seq,
+            in->slot16, r2d_addr(x), r2d_addr(y), n, in->rank,
+            (long)(uintptr_t)s, nb, gate, gate ? in->gate_ctr : 0L));
+    return gate ? RAD_LINK_ENDED : RAD_OK;
+}
+
 extern "C" int r2d_rad_ar_gather_8rank(const RadArgs* a, RadStream s) {
     const ArInst* in = nullptr;
     ArCall c;
@@ -1132,7 +1199,7 @@ static int launch_4rank_exact_twoshot(const RadArgs* a, const ArCall& c, RadStre
         r2d_cfg_ar(a, &cfgv);
         if (r2d_geti_or(a, "coded", 1) != 0 &&
             r2d_ar_twoshot_coded_ok(c.numel, in->dtype, 4, in->slot16, weights)) {
-            int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? 16 : 48);
+            int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? 8 : 16);
             R2D_TRY("ar_twoshot_4rank_exact_coded_coarse",
                 r2d_ar_twoshot_4rank_exact_coded_coarse(
                     in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],

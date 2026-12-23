@@ -727,6 +727,68 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     }
 }
 
+// Post-norm + residual add + next centered norm + rotated int8 quantiser in one kernel:
+// a is the branch output, w_a its post-norm gain (centered by wadd_post), x the residual stream
+// (updated), w the next norm's gain (centered by wadd), q/s the rotated int8 codes and scales.
+// The intermediate post-norm, the residual sum and the norm output are each rounded to bf16
+// exactly where the unfused rmsnorm + add + rmsnorm_had_quant_i8g chain rounds them.
+template <uint32_t THR, int PER, bool WF32, class CH = R2dUnchained>
+__global__ __launch_bounds__(THR) void rmsnorm_post_had_quant_i8g_kernel(
+    const uint16_t* __restrict__ a, const void* __restrict__ wa, uint16_t* __restrict__ x,
+    const void* __restrict__ w, uint8_t* __restrict__ q, float* __restrict__ s,
+    uint32_t n, uint32_t nkb, float eps_post, float eps, float wadd_post, float wadd,
+    uint32_t a_ld, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld) {
+    if constexpr (CH::on) r2d_chain_wait();
+    __shared__ float lds[2][THR / kWave];
+    const uint32_t row = blockIdx.x, tid = threadIdx.x;
+    const uint16_t* __restrict__ ar = a + (size_t)row * a_ld;
+    uint16_t* __restrict__ xr = x + (size_t)row * x_ld;
+    float ss = 0.0f;
+    if constexpr (PER > 0) {
+        float av[PER];
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const uint32_t i = tid + (uint32_t)k * THR;
+            av[k] = bf2f(ar[i]);
+            ss += av[k] * av[k];
+        }
+        const float rs_post = rsqrtf(block_sum<THR / kWave>(ss, lds[0]) / (float)n + eps_post);
+        float sx = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const uint32_t i = tid + (uint32_t)k * THR;
+            const float wav = WF32 ? ((const float*)wa)[i] : bf2f(((const uint16_t*)wa)[i]);
+            const uint16_t t = f2bf(av[k] * rs_post * (wav + wadd_post));
+            const uint16_t h = f2bf(bf2f(xr[i]) + bf2f(t));
+            xr[i] = h;
+            const float v = bf2f(h);
+            sx += v * v;
+        }
+        const float rs = rsqrtf(block_sum<THR / kWave>(sx, lds[1]) / (float)n + eps);
+        norm_quant_row<WF32, THR, true, 1u>(xr, w, nullptr, q + (size_t)row * q_ld,
+                                            s, (size_t)row * s_ld, n, nkb, rs, wadd);
+    } else {
+        for (uint32_t i = tid; i < n; i += THR) {
+            const float v = bf2f(ar[i]);
+            ss += v * v;
+        }
+        const float rs_post = rsqrtf(block_sum<THR / kWave>(ss, lds[0]) / (float)n + eps_post);
+        float sx = 0.0f;
+        for (uint32_t i = tid; i < n; i += THR) {
+            const float wav = WF32 ? ((const float*)wa)[i] : bf2f(((const uint16_t*)wa)[i]);
+            const uint16_t t = f2bf(bf2f(ar[i]) * rs_post * (wav + wadd_post));
+            const uint16_t h = f2bf(bf2f(xr[i]) + bf2f(t));
+            xr[i] = h;
+            const float v = bf2f(h);
+            sx += v * v;
+        }
+        const float rs = rsqrtf(block_sum<THR / kWave>(sx, lds[1]) / (float)n + eps);
+        norm_quant_row<WF32, THR, true, 1u>(xr, w, nullptr, q + (size_t)row * q_ld,
+                                            s, (size_t)row * s_ld, n, nkb, rs, wadd);
+    }
+    if constexpr (CH::on) r2d_chain_done();
+}
+
 }  // namespace
 
 // `w` is the norm gain, f32 when `w_f32` and bf16 otherwise (see r2d_model_bf16's rmsnorm). `y`
@@ -1137,6 +1199,57 @@ extern "C" int r2d_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream s) {
 
 extern "C" int r2d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
     return rad_rmsnorm_quant(a, s, true);
+}
+/* `a` [M][n], `w_a` [n] f32, `x` [M][n] in/out, `w` [n] f32, `q` [M][n] i8, `s` [M][n/128].
+ * Post-norm + add + centered rmsnorm + rotated int8 quant, the fused sandwich junction for a
+ * rotated int8 trunk. */
+extern "C" int r2d_rad_rmsnorm_post_had_quant_i8g(const RadArgs* A, RadStream s) {
+    enum { PS_A = 0, PS_WA = 1, PS_X = 2, PS_W = 3, PS_Q = 4, PS_S = 5 };
+    const RadTensor* a  = r2d_opt(A, PS_A);
+    const RadTensor* wa = r2d_opt(A, PS_WA);
+    const RadTensor* x  = r2d_opt(A, PS_X);
+    const RadTensor* w  = r2d_opt(A, PS_W);
+    const RadTensor* q  = r2d_opt(A, PS_Q);
+    const RadTensor* sc = r2d_opt(A, PS_S);
+    if (!a || !wa || !x || !w || !q || !sc) return R2D_NO(RAD_E_INVAL);
+    if (a->rank != 2 || x->rank != 2 || q->rank != 2 || sc->rank != 2) return R2D_NO(RAD_E_SHAPE);
+    if (a->dtype != RAD_BF16 || x->dtype != RAD_BF16 || q->dtype != RAD_I8) return R2D_NO(RAD_E_DTYPE);
+    if ((wa->dtype != RAD_F32 && wa->dtype != RAD_BF16) || wa->dtype != w->dtype)
+        return R2D_NO(RAD_E_DTYPE);
+    const long long M = x->shape[0], n = x->shape[1];
+    const long long grp = r2d_geti_or(A, "group", R2D_I8_GROUP_WIDE);
+    if (M <= 0 || n <= 0 || grp != 128 || (n % 128)) return R2D_NO(RAD_E_SHAPE);
+    const long long nkb = n / 128;
+    if (a->shape[0] != M || a->shape[1] != n) return R2D_NO(RAD_E_SHAPE);
+    if (q->shape[0] != M || q->shape[1] != n || sc->shape[0] != M || sc->shape[1] != nkb)
+        return R2D_NO(RAD_E_SHAPE);
+    if (r2d_numel(wa) != n || r2d_numel(w) != n) return R2D_NO(RAD_E_SHAPE);
+    const long long ald = r2d_row_pitch(a), xld = r2d_row_pitch(x), qld = r2d_row_pitch(q),
+                    sld = r2d_row_pitch(sc);
+    if (ald < 0 || xld < 0 || qld < 0 || sld < 0) return R2D_NO(RAD_E_STRIDE);
+    const int thr = r2d_act_threads((int)M, (int)n);
+    if (n > (long long)thr * 32) return R2D_NO(RAD_E_SHAPE);
+    const float eps = (float)r2d_getf(A, "eps", 1e-6);
+    const float eps_post = (float)r2d_getf(A, "eps_post", eps);
+    const float wadd = (float)r2d_getf(A, "wadd", 0.0);
+    const float wadd_post = (float)r2d_getf(A, "wadd_post", 0.0);
+    const uint32_t ua=(uint32_t)ald, ux=(uint32_t)xld, uq=(uint32_t)qld, us=(uint32_t)sld;
+#define R2D_RPS_LAUNCH(T, P, WF)                                                                \
+    hipLaunchKernelGGL((rmsnorm_post_had_quant_i8g_kernel<T, P, WF>), dim3((uint32_t)M), dim3(T), 0, \
+                       (hipStream_t)s, (const uint16_t*)r2d_addr(a), (const void*)r2d_addr(wa), \
+                       (uint16_t*)r2d_addr(x), (const void*)r2d_addr(w),                        \
+                       (uint8_t*)r2d_addr(q), (float*)r2d_addr(sc),                             \
+                       (uint32_t)n, (uint32_t)nkb, eps_post, eps, wadd_post, wadd,              \
+                       ua, ux, uq, us)
+    const bool wf32 = wa->dtype == RAD_F32;
+#define R2D_RPS(T, P) do { if (wf32) R2D_RPS_LAUNCH(T, P, true); else R2D_RPS_LAUNCH(T, P, false); } while (0)
+    if (thr == 1024) R2D_RPS(1024, 0);
+    else if (thr == 512) R2D_RPS(512, 0);
+    else if (n == 256 * 26) R2D_RPS(256, 26);
+    else R2D_RPS(256, 0);
+#undef R2D_RPS
+#undef R2D_RPS_LAUNCH
+    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 /* The gate's activation: `act` by name overrides `mode` (libr2d's integer: 0 silu, 1 sigmoid) when

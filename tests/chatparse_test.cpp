@@ -3427,7 +3427,8 @@ TEST(a_muse_reply_that_only_starts_like_the_content_header_is_unchanged) {
         for (const char* r : { "to=users are asked to wait", "to=user", "to=user<|message", "to=",
                                "to=user<|message|", "to=user <|message|>x", "to=use", "t",
                                "to=user<|messages|>x", "to=self", "to=sel", "x to=user<|message|>y",
-                               "to=user to=user<|message|>y" })
+                               "to=user to=user<|message|>y", "to=<|message|>",
+                               "to=<|message|>x" })
             muse_reads(rp, r, r);
         muse_reads(rp, "to=users are asked to wait<|eot|>", "to=users are asked to wait");
         muse_reads(rp, "to=user\n<|message|>x", "to=user\n<|message|>x");
@@ -3465,6 +3466,106 @@ TEST(a_muse_tool_call_after_reasoning_is_unchanged) {
     const std::string e = stream_all(*rp, reply);
     CHECK(e.empty());
     if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+}
+
+/* A reply that calls a tool without reasoning opens on that tool's channel instead of `to=self`
+ * or `to=user`. That header is framing like the other two, not content. */
+TEST(a_muse_tool_call_without_reasoning_drops_its_channel_header) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    for (const char* head : { " to=read<|message|>", "to=read<|message|>", "\n to=read<|message|>\n" }) {
+        const std::string reply =
+            std::string(head) + "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+            "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+            "</atem:function_calls>";
+        const ReplyMessage m = reply_parse(*rp, reply);
+        if (m.content != "" || m.reasoning != "" || m.calls.size() != 1 ||
+            m.calls[0].name != "read" || m.calls[0].arguments != "{\"path\":\"a.txt\"}")
+            ::radtest::fail(__FILE__, __LINE__, "reply " + quote(reply) + " read as content " +
+                            quote(m.content) + ", reasoning " + quote(m.reasoning) + ", " +
+                            std::to_string(m.calls.size()) + " calls");
+        const std::string e = stream_all(*rp, reply);
+        if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, "reply " + quote(reply) + ": " + e);
+        ++::radtest::checks();
+    }
+}
+
+/* Chained assistant messages in one turn: the separator and each channel header are framing,
+ * whether the channels are tools, commentary, or reasoning then a tool. */
+TEST(a_muse_turn_with_several_messages_keeps_only_their_bodies_and_calls) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string read_call =
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const std::string bash_call =
+        "<atem:function_calls>\n<atem:invoke name=\"bash\">\n"
+        "<atem:parameter name=\"command\">ls</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    struct Case { std::string reply, content, reasoning; std::vector<std::string> calls; };
+    const std::vector<Case> cases = {
+        { " to=read<|message|>" + read_call + "<|eom|><|start|>assistant to=bash<|message|>" +
+              bash_call + "<|eot|>",
+          "", "", { "read", "bash" } },
+        { " to=self<|message|>think<|eom|><|start|>assistant to=read<|message|>" + read_call +
+              "<|eom|><|start|>assistant to=bash<|message|>" + bash_call + "<|eot|>",
+          "", "think", { "read", "bash" } },
+        { " to=commentary<|message|>Working.<|eom|><|start|>assistant to=read<|message|>" +
+              read_call + "<|eot|>",
+          "Working.", "", { "read" } },
+        { " to=self<|message|>think<|eom|><|start|>assistant to=commentary<|message|>Working."
+              "<|eom|><|start|>assistant to=read<|message|>" + read_call + "<|eot|>",
+          "Working.", "think", { "read" } },
+        { " to=read<|message|>to=read<|message|>" + read_call + "<|eot|>",
+          "", "", { "read" } },
+    };
+    for (const Case& c : cases) {
+        const ReplyMessage m = reply_parse(*rp, c.reply);
+        bool ok = m.content == c.content && m.reasoning == c.reasoning &&
+                  m.calls.size() == c.calls.size();
+        for (size_t i = 0; ok && i < c.calls.size(); ++i) ok = m.calls[i].name == c.calls[i];
+        if (!ok)
+            ::radtest::fail(__FILE__, __LINE__, "reply " + quote(c.reply) + " read as content " +
+                            quote(m.content) + ", reasoning " + quote(m.reasoning) + ", " +
+                            std::to_string(m.calls.size()) + " calls");
+        const std::string e = stream_all(*rp, c.reply);
+        if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, "reply " + quote(c.reply) + ": " + e);
+        ++::radtest::checks();
+    }
+}
+
+/* Junk in a tool channel is recovery, not framing: it is content before the call, and the
+ * reply is read leniently. */
+TEST(a_muse_junk_in_a_tool_channel_is_lenient_content_before_the_call) {
+    const auto rp = muse_parser(true);
+    const std::string reply =
+        " to=bash<|message|>oops <atem:function_calls>\n<atem:invoke name=\"bash\">\n"
+        "<atem:parameter name=\"command\">ls</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    bool strict = true;
+    const ReplyMessage m = reply_parse(*rp, reply, &strict);
+    CHECK_EQ(m.content, std::string("oops"));
+    CHECK(!strict);
+    REQUIRE_EQ(m.calls.size(), (size_t)1);
+    if (!m.calls.empty()) CHECK_EQ(m.calls[0].name, std::string("bash"));
+    const std::string e = stream_all(*rp, reply);
+    if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, "reply " + quote(reply) + ": " + e);
+}
+
+/* Chained channels are framing even when the request offers no tools. */
+TEST(a_muse_chained_channels_without_tools_drop_every_header) {
+    const auto rp = muse_parser(false);
+    muse_reads(rp, " to=commentary<|message|>Working.<|eom|><|start|>assistant "
+                   "to=user<|message|>Done.<|eot|>", "Working.Done.");
+}
+
+/* A long pseudo-header that never closes its suffix stays content, and the bytes held while it
+ * is decided stay within the parser's bound. */
+TEST(a_muse_long_pseudo_header_stays_content_within_the_hold_bound) {
+    const auto rp = muse_parser(true);
+    const std::string reply = "to=" + std::string(600, 'x') + " text";
+    muse_reads(rp, reply, reply);
 }
 
 /* The header is a declared literal like any other: it travels in the ABI struct, reads as absent

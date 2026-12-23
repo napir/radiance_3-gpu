@@ -443,9 +443,11 @@ public:
     }
     int      set_max_in_flight(int64_t n);
 
-    /* Drop every prefix-cache entry; returns how many, or RAD_E_UNSUPPORTED without a prefix
-     * cache. Takes the step lock because the step path inserts into the map (live sequences hold
-     * their own block references). See IScheduler::reset_prefix_cache. */
+    /* Drop every prefix-cache entry and any cached image embeddings; returns the dropped prefix
+     * count, or the dropped vision-cache count when only the vision cache is enabled, or
+     * RAD_E_UNSUPPORTED when neither cache is enabled. Takes the step lock because the step path
+     * inserts into the map (live sequences hold their own block references). See
+     * IScheduler::reset_prefix_cache. */
     int64_t  reset_prefix_cache();
     /* Expire cached image embeddings past --prefix-cache-ttl. Caller holds the step lock. */
     void     expire_vision_locked();
@@ -453,8 +455,10 @@ public:
      * comparison runs outside mu_; returns an isolated encoded clone or null on miss. */
     std::shared_ptr<mm::Item> find_image(const std::vector<uint8_t>& bytes, size_t hash,
                                          int64_t max_pixels, int32_t image_tokens = 0);
-    /* Drop only VRAM-resident prefix-cache entries (used by Engine::park before discarding
-     * elastic VRAM), keeping host-tiered entries and their reachable checkpoints intact. */
+    /* Drop VRAM-resident prefix-cache entries and any cached image embeddings (used by
+     * Engine::park before discarding elastic VRAM), keeping host-tiered prefix entries and their
+     * reachable checkpoints intact. Returns the dropped prefix count, or the dropped vision-cache
+     * count when only the vision cache is enabled, or RAD_E_UNSUPPORTED when neither is enabled. */
     int64_t  drop_vram_prefix_cache();
     /* Least recently used entries leave VRAM until `enough()` (called under the step lock) holds
      * or the whole cache has gone; an entry with a host copy stays restorable as long as that
@@ -962,6 +966,9 @@ private:
     };
     std::list<VisionEntry> vision_rows_;
     size_t vision_bytes_ = 0;
+    bool vision_cache_enabled() const {
+        return cfg_.vision_cache_mib > 0 && !cfg_.kld() && !cfg_.calib();
+    }
     void reuse_vision(mm::Item& it, bool alias_only = false);
     /* Are the items this request's prefill will read encoded -- every one at or past
      * SchedReq::media_from? The ones that are not are queued for the encoder. */

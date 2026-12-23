@@ -1600,6 +1600,24 @@ extern "C" int r2d_shape_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int o
     R2D_PICK(l);
 }
 
+extern "C" int r2d_shape_rmsnorm_post_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                     RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", R2D_FP8_BLOCK);
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    if (g != R2D_FP8_BLOCK) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, n),                         /* a */
+        opd((uint32_t)RAD_F32, n),            /* w_a */
+        opd(D, M, n),                         /* x (in/out) */
+        opd((uint32_t)RAD_F32, n),            /* w */
+        opd((uint32_t)RAD_I8, M, n),          /* q */
+        opd((uint32_t)RAD_F32, M, n / g),     /* scale */
+    };
+    R2D_PICK(l);
+}
+
 extern "C" int r2d_shape_gated_had_quant_i8g(const RadParam* p, int n_p, int operand,
                                              RadOpdDesc* out) {
 
