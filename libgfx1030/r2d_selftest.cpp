@@ -1947,6 +1947,135 @@ static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_d
        fmt("corrupted ref must fail: max_err=%.5g bad=%d", nmax, nbadc));
 }
 
+/* attn_numeric_case over a ragged batch: sequence i has qlens[i] query rows ending a context of
+ * ctxs[i], the rows packed through cu_seqlens and q_len the longest query (as the engine passes it).
+ * Each sequence owns its own blocks, the table walking them backwards, so a row that reads another
+ * sequence's keys or misplaces a tile fails the oracle. `hole`: one block inside the visible keys of
+ * each sequence with 48 or more keys before its query is absent (-1), so its keys are masked, not
+ * read as zeros. Physical block 0 is never in the table and holds NaN (what a recycled slot may
+ * hold): the kernel reads an absent block from block 0, so V staged without its zeroing turns a
+ * row NaN with an fp8 or bf16 cache (a NaN key only feeds its own score, which the mask replaces,
+ * and int8 codes are never NaN). Same tolerance and negative control. Kept apart from attn_numeric_case, whose one
+ * sequence and single block table every existing row relies on. */
+static void attn_varlen_numeric_case(const Plugin& pl, const char* name, int64_t head_dim,
+                                     int64_t gqa, const char* kv_dtype, int window,
+                                     const std::vector<int64_t>& qlens,
+                                     const std::vector<int64_t>& ctxs, bool hole = false) {
+    if (!sel(name) && !sel("attn_varlen")) return;
+    const RadKernelInfo* r = find(pl, name);
+    if (!r) { ok(name, false, "row absent"); return; }
+    const int64_t seqs = (int64_t)qlens.size(), kv_heads = 2, bs = 16;
+    const int64_t q_heads = kv_heads * gqa;
+    std::vector<int32_t> cu(1, 0), used;
+    int64_t qmax = 0, max_blocks = 0, nblk = 0;
+    for (int64_t i = 0; i < seqs; ++i) {
+        cu.push_back(cu.back() + (int32_t)qlens[(size_t)i]);
+        used.push_back((int32_t)ctxs[(size_t)i]);
+        qmax = std::max(qmax, qlens[(size_t)i]);
+        max_blocks = std::max(max_blocks, (ctxs[(size_t)i] + bs - 1) / bs);
+        nblk += (ctxs[(size_t)i] + bs - 1) / bs;
+    }
+    const int64_t total_q = cu.back();
+    std::vector<int32_t> bt((size_t)(seqs * max_blocks), -1);
+    for (int64_t i = 0, b0 = 0; i < seqs; ++i) {
+        const int64_t nb = (ctxs[(size_t)i] + bs - 1) / bs;
+        for (int64_t b = 0; b < nb; ++b) bt[(size_t)(i * max_blocks + b)] = (int32_t)(nblk - (b0 + b));
+        b0 += nb;
+        if (hole && ctxs[(size_t)i] - qlens[(size_t)i] >= 48)
+            bt[(size_t)(i * max_blocks + (ctxs[(size_t)i] - qlens[(size_t)i]) / bs - 2)] = -1;
+    }
+    const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
+    const int kvq = kvq_of(kv_dtype);
+    const uint32_t kvdt = kvq == 3 ? RAD_I8 : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
+    const int ew = kv_is_fp8 ? 1 : 2;
+    const int64_t rowe = kvq_row_bytes(head_dim, kvq);
+    const float scale = 1.0f / std::sqrt((float)head_dim);
+
+    std::vector<uint16_t> qh((size_t)(total_q * q_heads * head_dim));
+    for (size_t i = 0; i < qh.size(); ++i) qh[i] = st_rand_bf16((uint32_t)i + 5u);
+    const int64_t blk_elems = kv_heads * bs * rowe, nelem = (nblk + 1) * blk_elems;
+    std::vector<uint8_t> kv((size_t)nelem * ew);
+    for (int64_t e = 0; e < nelem; ++e) {
+        const size_t bo = (size_t)e * ew;
+        if (kv_is_fp8) kv[bo] = st_rand_e4m3((uint32_t)e);
+        else { const uint16_t h = st_rand_bf16((uint32_t)e); kv[bo] = (uint8_t)h; kv[bo + 1] = (uint8_t)(h >> 8); }
+    }
+    if (kvq) kvq_fill_rows(kv, nelem, rowe, head_dim, kvq);
+    /* block 0: NaN -- E4M3 0x7f, bf16 0x7fc0, and for int8 NaN f16 scales (K low, V high) */
+    for (int64_t r0 = 0; r0 < blk_elems; r0 += rowe) {
+        if (kvq == 3) {
+            const uint8_t nan_sc[4] = { 0x00, 0x7e, 0x00, 0x7e };
+            std::memcpy(&kv[(size_t)(r0 + 2 * head_dim)], nan_sc, 4);
+        } else {
+            for (int64_t e = r0; e < r0 + rowe; ++e) {
+                if (kv_is_fp8) kv[(size_t)e] = 0x7f;
+                else { kv[(size_t)e * 2] = 0xc0; kv[(size_t)e * 2 + 1] = 0x7f; }
+            }
+        }
+    }
+
+    void* d_q = dalloc(qh.size() * 2);
+    void* d_kv = dalloc(kv.size());
+    void* d_out = dalloc(qh.size() * 2);
+    if (!d_q || !d_kv || !d_out) { ok(name, false, "hipMalloc failed"); return; }
+    st_memcpy(d_q, qh.data(), qh.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_kv, kv.data(), kv.size(), hipMemcpyHostToDevice);
+    std::vector<RadTensor> ts = {
+        T(d_q,   RAD_BF16, { total_q, q_heads, head_dim }),
+        T(d_kv,  kvdt,     { nblk + 1, kv_heads, bs, rowe }),
+        TI32({ seqs, max_blocks }, bt),
+        TI32({ seqs }, used),
+        TF32({ seqs, kv_heads }, 1.0f),
+        TF32({ seqs, kv_heads }, 1.0f),
+        TI32({ seqs + 1 }, cu),
+        T(d_out, RAD_BF16, { total_q, q_heads, head_dim }),
+    };
+    if (kvdt == RAD_BF16) { absent(ts[4]); absent(ts[5]); }
+    std::vector<RadParam> ps = {
+        PI("q_len", qmax), PI("head_dim", head_dim), PI("gqa", gqa), PI("block_size", bs),
+        PI("causal", 1), PI("window", window), PS("q_dtype", "bf16"), PS("kv_dtype", kv_dtype),
+    };
+    run_case(r, ts, ps);
+
+    std::vector<uint16_t> oh(qh.size());
+    st_memcpy(oh.data(), d_out, oh.size() * 2, hipMemcpyDeviceToHost);
+    const float abs_tol = 1e-3f, rel_tol = 2e-2f;
+    std::vector<float> oref(oh.size());
+    float max_err = 0.0f; int nbad = 0; int64_t first_bad = -1;
+    for (int64_t i = 0; i < seqs; ++i)
+      for (int64_t t = 0; t < qlens[(size_t)i]; ++t)
+        for (int64_t h = 0; h < q_heads; ++h) {
+            const int64_t tok = cu[(size_t)i] + t;
+            float o[512];
+            attn_oracle_one(&qh[(size_t)((tok * q_heads + h) * head_dim)], kv.data(), kv_is_fp8,
+                            head_dim, kv_heads, bs, h / gqa, &bt[(size_t)(i * max_blocks)], max_blocks,
+                            (int)ctxs[(size_t)i], 1.0f, 1.0f, 1, window, scale, qlens[(size_t)i], t,
+                            o, kvq);
+            for (int64_t d = 0; d < head_dim; ++d) {
+                const size_t idx = (size_t)((tok * q_heads + h) * head_dim + d);
+                oref[idx] = o[d];
+                const float diff = std::fabs(h_bf16(oh[idx]) - o[d]);
+                if (diff > abs_tol + rel_tol * std::fabs(o[d])) { if (first_bad < 0) first_bad = tok; ++nbad; }
+                if (diff > max_err) max_err = diff;
+            }
+        }
+    std::string shape;
+    for (int64_t i = 0; i < seqs; ++i)
+        shape += fmt("%s%lld/%lld", i ? " " : "", (long long)qlens[(size_t)i], (long long)ctxs[(size_t)i]);
+    const std::string nm = fmt("%s varlen numeric (q/ctx %s, window %d%s)", name, shape.c_str(), window,
+                               hole ? ", a block absent" : "");
+    ok(nm.c_str(), nbad == 0,
+       fmt("max_err=%.5g bad=%d/%d first bad row %lld", max_err, nbad, (int)oref.size(),
+           (long long)first_bad));
+
+    for (size_t idx = 0; idx < oref.size(); ++idx)
+        if ((idx & 7) == 0) oref[idx] += 0.5f;
+    int nbadc = 0;
+    for (size_t idx = 0; idx < oref.size(); ++idx)
+        if (std::fabs(h_bf16(oh[idx]) - oref[idx]) > abs_tol + rel_tol * std::fabs(oref[idx])) ++nbadc;
+    ok((nm + " negctl").c_str(), nbadc > 0, fmt("corrupted ref must fail: bad=%d", nbadc));
+}
+
 /* The upper bound of the `attn_paged` bucket a launch of `q_len` lands in. The engine resolves every
  * band at its upper bound (core/plugin/bands.cpp: "the only safe value to select and size on"), and
  * the bounds are the union of every candidate row's LE value on q_len. A decode launch is therefore
@@ -28461,6 +28590,89 @@ static void paged_perf(const Plugin& pl, int64_t Q, int64_t CTX, int iters) {
     dfree_all();
 }
 
+/* --perfgemmaattn Q CTX [iters]: Gemma 4 26B-A4B's two prefill attention rows at its geometry and its
+ * int8 cache: the global layers (attn_window_h512_gqa8_i8kv, 2 KV heads, no window) and the sliding ones
+ * (attn_window_h256_gqa2_i8kv, 8 KV heads, window 1024), one sequence whose last Q of CTX tokens are the
+ * queries, causal, scale 1 as the engine passes it. A prefill step is this at Q = the chunk (2048) and
+ * CTX = the tokens so far. Bounded random contents as attn_numeric_case draws them, warm. Besides the
+ * time and the rate (4 head_dim heads FLOPs per visible (query, key) pair), it prints an FNV-1a hash of
+ * one launch's output, so a reworked kernel can be checked byte for byte against this one.
+ * R2D_PERF_ONLY=<row> times that row alone (for a counter run on one kernel). */
+static void gemma_attn_perf(const Plugin& pl, int64_t Q, int64_t CTX, int iters) {
+    if (iters <= 0) iters = 10;
+    if (Q < 1 || CTX < Q) { std::printf("--perfgemmaattn: need 1 <= Q <= CTX\n"); return; }
+    struct Row { const char* name; int64_t hd, gqa, kvh; int window; };
+    const Row rows[] = {
+        { "attn_window_h512_gqa8_i8kv", 512, 8, 2, 0 },
+        { "attn_window_h256_gqa2_i8kv", 256, 2, 8, 1024 },
+    };
+    const int64_t bs = 16, max_blocks = (CTX + bs - 1) / bs;
+    std::printf("Gemma 4 prefill attention, %lld query rows at the end of %lld tokens, int8 cache, "
+                "%d launches each\n", (long long)Q, (long long)CTX, iters);
+    for (const Row& rw : rows) {
+        if (const char* only = std::getenv("R2D_PERF_ONLY"); only && *only && std::strcmp(only, rw.name))
+            continue;
+        dfree_all();
+        const RadKernelInfo* r = find(pl, rw.name);
+        if (!r) { std::printf("  %-28s absent\n", rw.name); continue; }
+        const int64_t hd = rw.hd, q_heads = rw.kvh * rw.gqa, rowe = kvq_row_bytes(hd, 3);
+        double pairs = 0.0;
+        for (int64_t p = CTX - Q; p < CTX; ++p)
+            pairs += (double)(rw.window > 0 ? std::min<int64_t>(p + 1, rw.window) : p + 1);
+        const double flop = 4.0 * (double)hd * (double)q_heads * pairs;
+        std::vector<uint16_t> qh((size_t)(Q * q_heads * hd));
+        for (size_t i = 0; i < qh.size(); ++i) qh[i] = st_rand_bf16(i);
+        const int64_t nelem = max_blocks * rw.kvh * bs * rowe;
+        std::vector<uint8_t> kv((size_t)nelem);
+        kvq_fill_rows(kv, nelem, rowe, hd, 3);
+        void* d_q = dalloc(qh.size() * 2);
+        void* d_kv = dalloc(kv.size());
+        void* d_out = dalloc(qh.size() * 2);
+        if (!d_q || !d_kv || !d_out) { std::printf("  %-28s hipMalloc failed\n", rw.name); continue; }
+        st_memcpy(d_q, qh.data(), qh.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_kv, kv.data(), kv.size(), hipMemcpyHostToDevice);
+        st_memset(d_out, 0, qh.size() * 2);
+        std::vector<RadTensor> ts = {
+            T(d_q,   RAD_BF16, { Q, q_heads, hd }),
+            T(d_kv,  RAD_I8,   { max_blocks, rw.kvh, bs, rowe }),
+            TI32({ 1, max_blocks }, iota_i32(max_blocks)),
+            TI32({ 1 }, rep_i32(1, (int32_t)CTX)),
+            TF32({ 1, rw.kvh }, 1.0f),
+            TF32({ 1, rw.kvh }, 1.0f),
+            T(nullptr, RAD_I32, { 2 }),
+            T(d_out, RAD_BF16, { Q, q_heads, hd }),
+        };
+        absent(ts[6]);
+        std::vector<RadParam> ps = {
+            PI("q_len", Q), PI("head_dim", hd), PI("gqa", rw.gqa), PI("block_size", bs),
+            PI("causal", 1), PI("window", rw.window), PS("q_dtype", "bf16"), PS("kv_dtype", "i8"),
+            PF("scale", 1.0),
+        };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        a.world_size = 1;
+        if (r->scratch) {
+            const int64_t need = r->scratch(&a);
+            if (need > 0) { a.scratch = dalloc((size_t)need); a.scratch_bytes = need; }
+        }
+        const int rc = r->launch(&a, nullptr);
+        if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+            std::printf("  %-28s rc %d\n", rw.name, rc);
+            continue;
+        }
+        std::vector<uint8_t> oh(qh.size() * 2);
+        st_memcpy(oh.data(), d_out, oh.size(), hipMemcpyDeviceToHost);
+        uint64_t hsh = 1469598103934665603ull;
+        for (uint8_t c : oh) { hsh ^= c; hsh *= 1099511628211ull; }
+        const double us = st_time_us([&](int) { r->launch(&a, nullptr); }, iters, nullptr);
+        std::printf("  %-28s %9.3f ms  %7.1f TFLOP/s  out %016llx\n", rw.name, us / 1000.0,
+                    flop / (us * 1e6), (unsigned long long)hsh);
+    }
+    dfree_all();
+}
+
 /* --perfattn M HEADS [iters]: one long non-causal sequence of M rows through the head-128 dense
  * attention at HEADS heads -- attn_dense, and attn_prefix_self without a prefix at bf16 and int8
  * scores -- with q, k and v as columns of one fused projection, as a DiT step issues them. */
@@ -39994,6 +40206,33 @@ static void device_phase(const Plugin& pl) {
     attn_numeric_case(pl, "attn_window_h512_gqa8_bf16kv", 512, 8, 32, "bf16",     0);
     attn_numeric_case(pl, "attn_window_h512_gqa8_fp8kv",  512, 8,  1, "fp8_e4m3", 0);
     attn_numeric_case(pl, "attn_window_h512_gqa8_bf16kv", 512, 8,  1, "bf16",     0);
+    /* The WMMA leg (a query of >= 64 rows) at Gemma 4's geometries, its two caches and int8.
+     * h512: an 8-bit cache stages V by half chunks (VH) and reads K and V rows pre-shifted for the
+     * dpp8 WMMA; bf16 takes neither. q_len 129 leaves a one-position last tile (8 positions a
+     * workgroup at gqa 8), ctx 300 a partial last block, and ctx == q_len is a fresh prompt (no
+     * keys before the query). The ragged batches go through cu_seqlens (find_tile;
+     * h512 takes its tiles last first), one sequence shorter than a tile, with and without a
+     * block absent inside the visible keys. h256 gqa 2: the sliding layers' window of 1024 with
+     * the context past it, and a short window. */
+    for (const char* kvd : { "fp8_e4m3", "bf16", "i8" }) {
+        const char* kn = !std::strcmp(kvd, "bf16") ? "bf16kv" : !std::strcmp(kvd, "i8") ? "i8kv" : "fp8kv";
+        const std::string w512 = fmt("attn_window_h512_gqa8_%s", kn);
+        const std::string w256 = fmt("attn_window_h256_gqa2_%s", kn);
+        for (const int win : { 0, 64 }) {
+            attn_numeric_case(pl, w512.c_str(), 512, 8, 129, kvd, win, 300);
+            attn_numeric_case(pl, w512.c_str(), 512, 8, 64, kvd, win, 64);
+            for (const bool hole : { false, true })
+                attn_varlen_numeric_case(pl, w512.c_str(), 512, 8, kvd, win, { 129, 5, 64, 40 },
+                                         { 300, 5, 64, 211 }, hole);
+        }
+        for (const int win : { 1024, 64 }) {
+            attn_numeric_case(pl, w256.c_str(), 256, 2, 129, kvd, win, 1300);
+            attn_numeric_case(pl, w256.c_str(), 256, 2, 64, kvd, win, 64);
+            for (const bool hole : { false, true })
+                attn_varlen_numeric_case(pl, w256.c_str(), 256, 2, kvd, win, { 129, 5, 70, 40 },
+                                         { 1300, 5, 70, 211 }, hole);
+        }
+    }
     /* LFM3: 16 query heads over 4 kv heads at head_dim 128, full and with its 256-token window; the
      * rows take what the decode leg's band (q_len <= 16) leaves. Launches, then numeric checks, the
      * last two with a context past the window. */
@@ -43818,6 +44057,9 @@ static void usage(void) {
                 "  --perfpaged Q CTX [iters]:  the paged prefill attention rows (head 256, gqa 6) at\n"
                 "                       Qwen3.8's TP2 rank, Q query rows ending a CTX-token context,\n"
                 "                       every KV layout.\n"
+                "  --perfgemmaattn Q CTX [iters]:  Gemma 4 26B-A4B's prefill attention rows (head 512\n"
+                "                       gqa 8 global, head 256 gqa 2 window 1024) at the int8 cache, Q\n"
+                "                       query rows ending a CTX-token context, with an output hash.\n"
                 "  --perfattn M HEADS [iters]:  the head-128 dense attention over one M-row\n"
                 "                       sequence: attn_dense and attn_prefix_self without a prefix at\n"
                 "                       bf16 and int8 scores, bf16 and fp8 P.V, and quant_cols_fp8\n"
@@ -43944,6 +44186,8 @@ int main(int argc, char** argv) {
     int attn_it = 5;
     long long pg_q = 0, pg_ctx = 0;
     int pg_it = 10;
+    long long ga_q = 0, ga_ctx = 0;
+    int ga_it = 10;
     int vsa_it = 0;
     bool vsa_local = false;
     const char* video_sec = nullptr;
@@ -44237,6 +44481,11 @@ int main(int argc, char** argv) {
             pg_q = std::strtoll(argv[++i], nullptr, 0);
             pg_ctx = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != '-') pg_it = (int)std::strtol(argv[++i], nullptr, 0);
+        } else if (!std::strcmp(argv[i], "--perfgemmaattn")) {
+            if (i + 2 >= argc) { usage(); return 2; }
+            ga_q = std::strtoll(argv[++i], nullptr, 0);
+            ga_ctx = std::strtoll(argv[++i], nullptr, 0);
+            if (i + 1 < argc && argv[i + 1][0] != '-') ga_it = (int)std::strtol(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--perfattn")) {
             if (i + 2 >= argc) { usage(); return 2; }
             attn_m = std::strtoll(argv[++i], nullptr, 0);
@@ -44284,6 +44533,15 @@ int main(int argc, char** argv) {
         paged_perf(pl, pg_q, pg_ctx, pg_it);
 #else
         skip("paged attention timing", "built without HIP");
+#endif
+        return 0;
+    }
+    if (ga_q > 0 && ga_ctx > 0) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        gemma_attn_perf(pl, ga_q, ga_ctx, ga_it);
+#else
+        skip("Gemma attention timing", "built without HIP");
 #endif
         return 0;
     }
