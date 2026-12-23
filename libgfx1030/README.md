@@ -8,7 +8,7 @@ It preserves full schema, row, constraint, tunable, and stored weight layout par
 
 1. **Wave32 16x16x16 Matrix Emulation (`r2d_wmma.h`, `r2d_common.h`)**
    - RDNA2 lacks WMMA (`v_wmma_*`), `v_dot4_i32_iu8` (`sudot4`), `v_dot2_f32_bf16`, and hardware FP8 convert instructions.
-   - `r2d_wmma_iu8<ASIGN, BSIGN>`, `r2d_wmma_f16`, and `r2d_wmma_bf16` implement `libhalo`'s wave32 replicated-half 16x16x16 fragment algebra in registers (0 LDS, 1–4 temp VGPRs) using DPP16 `v_mov_b32_dpp row_shl:1 row_mask:0x2` paired with `v_dot4c_i32_i8_dpp`, `v_dot2c_f32_f16_dpp`, and `v_fmac_f32_dpp` (`row_share:{0,2,4,6,8,10,12,14}`), plus `v_dot4_u32_u8` / XOR+128 correction for mixed-sign operands.
+   - `r2d_wmma_iu8<ASIGN, BSIGN>`, `r2d_wmma_f16`, and `r2d_wmma_bf16` implement `libhalo`'s wave32 replicated-half 16x16x16 fragment algebra in registers (0 LDS; the placed A holds 2 VGPRs, this k step's and the next, at most 3 for bf16's split halves) placing A once per k, one k step ahead, with `v_mov_b32_dpp quad_perm:[1,1,3,3] row_mask:0x2` + `v_permlane16_b32`, then `v_dot4c_i32_i8_dpp`, `v_dot2c_f32_f16_dpp`, and `v_fmac_f32_dpp` with `dpp8:[e,e,e,e,e,e,e,e]` (full rate; the earlier `row_shl:1` + `row_share:2e` form issued at half rate and is bit-identical with all 32 lanes active), plus `v_dot4_u32_u8` / XOR+128 correction for mixed-sign operands.
 2. **Software E4M3 & Dot Primitives (`r2d_fp8_wmma.h`, `r2d_common.h`)**
    - Unconditional software E4M3 encode/decode (`__has_builtin` guards removed for `gfx1030`), `r2d_fdot2_f32_bf16` via BF16 upper-half extraction + FMA, and 1-instruction `r2d_sdot4` for masked 7-bit IQR-V4 hashes (`& 0x3F3F3F3Fu`, `0x7E7E7E7E`).
 3. **Multi-GPU Collectives on `gfx1030` (`r2d_ar_oneshot_2rank_exact.hip`, `r2d_ar_wide.h`)**

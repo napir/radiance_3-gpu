@@ -1,8 +1,9 @@
 # libgfx1030 serves the gfx103x family (RDNA2: Navi 21/22/23/24, Radeon Pro V620 / RX 6000),
 # declared here and nowhere else. Its kernels rely on wave32, replicated-half 16x16x16 matrix
-# fragments emulated via DPP16 (`v_dot4c_i32_i8_dpp`, `v_dot2c_f32_f16_dpp`, `v_fmac_f32_dpp`),
-# software E4M3 conversions, `s_waitcnt_vscnt` store waits, and `hipDeviceMallocUncached` P2P
-# scratch/flags. RAD_GPU_TARGETS must name a gfx103x part (or gfx10-3-generic).
+# fragments emulated with DPP lane reads (`v_dot4c_i32_i8_dpp`, `v_dot2c_f32_f16_dpp`,
+# `v_fmac_f32_dpp`), software E4M3 conversions, `s_waitcnt_vscnt` store waits, and
+# `hipDeviceMallocUncached` P2P scratch/flags. RAD_GPU_TARGETS must name a gfx103x part (or
+# gfx10-3-generic).
 #
 # Built in radiance's tree, or standalone against an installed radiance
 # (`cmake -S libgfx1030 -B build -DCMAKE_PREFIX_PATH=<radiance prefix>`, naming the HIP compiler as for

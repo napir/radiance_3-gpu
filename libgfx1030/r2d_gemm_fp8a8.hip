@@ -394,7 +394,11 @@ __device__ __forceinline__ void fp8_tiled_block(
             for (int i = 0; i < TM; ++i) {
                 if (PART && i >= live) break;           // wave-uniform: padding fragments past M
 #pragma unroll
-                for (int j = 0; j < TN; ++j) tmp[i][j] = r2d::mma(af[i], bf[j], tmp[i][j]);
+                /* At 4 x 2, one placement of af[i] shared across j stays live and the tile spills
+                 * (2 VGPRs, 17 with the A plane); a fresh placement per call spills none, at
+                 * about 11% of the GEMM's time. The 2 x 1 tile is far from the limit: shared. */
+                for (int j = 0; j < TN; ++j)
+                    tmp[i][j] = r2d_wmma_bf16<(TM * TN >= 8)>(af[i], bf[j], tmp[i][j]);
             }
         }
         if (kt & 1) {

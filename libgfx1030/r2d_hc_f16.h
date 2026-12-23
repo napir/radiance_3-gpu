@@ -38,7 +38,7 @@ __device__ __forceinline__ uint32_t pk16(float a, float b) {
 }
 
 /* Native RDNA2 full-rate (1 inst/cycle/SIMD) f16x2->f32 dot product (43 TFLOP/s on V620,
- * vs 21.8 TFLOP/s for v_dot2c_f32_f16_dpp). */
+ * vs 21.8 TFLOP/s for v_dot2c_f32_f16_dpp with row_share, which issues at half rate). */
 __device__ __forceinline__ float fdot2(uint32_t a, uint32_t b, float c) {
     typedef _Float16 v2hf __attribute__((ext_vector_type(2)));
     return __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf, a), __builtin_bit_cast(v2hf, b), c, false);
