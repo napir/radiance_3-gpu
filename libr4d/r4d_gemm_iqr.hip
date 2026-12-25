@@ -1162,12 +1162,155 @@ extern "C" int64_t r4d_rad_gemm_iqr_m64_scratch(const RadArgs* a) {
 
 namespace {
 
+// Six verification rows share a decoded weight tile. Decode the first
+// immutable tile while the preceding activation producer finishes.
+namespace verify {
+using U6 = FormT<kTrellisMad, 6, 0, 16, 0, kRowF32>;
+using Tile = Dec<U6>;
+static_assert(Tile::ND == 12 && Tile::NP == 4 && Tile::kTab == 4 && kRbFlush == 8);
+__device__ __forceinline__ Tile::Raw weight(Ctx c, uint32_t rt, uint32_t kb, uint32_t lane) {
+    // c.run_tiles is a power of two. Carrying up is cyclic within this run.
+    const uint32_t rp = rt - 1 + ((rt & (c.run_tiles - 1)) == 0 ? c.run_tiles : 0);
+    Tile::Raw r;
+    constexpr uint32_t ub = 1536;
+    const uint8_t* lane0 = c.W + 48u * lane;
+    load_dw<12>(r.d, lane0 + (rt * c.nkb + kb) * ub, true);
+    const uint32_t* top = (const uint32_t*)(lane0 + (rp * c.nkb + kb) * ub);
+#pragma unroll
+    for (uint32_t e = 0; e < 4; ++e)
+        r.p[e] = top[3 * e];
+    return r;
+}
+struct Act {
+    i2v x[8];
+    float scale;
+};
+__device__ __forceinline__ Act input_unit(const int8_t* x, const float* scale, uint32_t kb) {
+    Act a;
+#pragma unroll
+    for (uint32_t i = 0; i < 8; ++i) {
+        auto r = *(const uint2*)(x + 128u * kb + 16u * i);
+        a.x[i][0] = int(r.x);
+        a.x[i][1] = int(r.y);
+    }
+    a.scale = scale[kb];
+    return a;
+}
+// Reduction is 6x16, distributed over 96 threads in each workgroup.
+// Logical index = row group x 6 tokens x 8 rows.
+// kTrBytes=2176 gives 544 dwords, enough space for every partial.
+template <uint32_t KW>
+__device__ __forceinline__ void finish2(const Ctx& c, uint8_t* tr0, uint32_t rt, uint32_t tid, f8v acc,
+                                        float corr, uint16_t* Y, uint32_t ld) {
+    const uint32_t lane = tid % 32u, wave = tid / 32u;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+    __builtin_amdgcn_wave_barrier();
+    float* red = (float*)(tr0 + wave * kTrBytes);
+#pragma unroll
+    for (uint32_t j = 0; j < 8; ++j)
+        red[j * 32u + lane] = __builtin_fmaf(-kRbBiasF, corr, acc[j]);
+    __syncthreads();
+    if (tid < 128u) {
+        uint32_t j = (tid / 32u) * 2u;
+        float x = 0.0f, y = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0; w < KW; ++w) {
+            const float* p = (const float*)(tr0 + w * kTrBytes) + j * 32u + lane;
+            x += p[0];
+            y += p[32];
+        }
+        const uint32_t r = rt * 16u + (lane >> 4) * 8u + j;
+        x *= row_scale<U6>(c, r);
+        y *= row_scale<U6>(c, r + 1);
+        if ((lane & 15u) < 6u) *(uint32_t*)(Y + (lane & 15u) * ld + r) = bf16x2_rne(x, y);
+    }
+}
+template <uint32_t KW, class CH>
+__global__ __launch_bounds__(KW* kWave)
+    R4D_WAVES(6) void u6_project(Ctx c, const int8_t* __restrict__ X, const float* __restrict__ XS,
+                                 uint16_t* __restrict__ Y, uint32_t ld, uint32_t x_ld, uint32_t xs_ld) {
+    __shared__ __attribute__((aligned(16))) uint8_t tr0[KW * kTrBytes];
+    const uint32_t tid = threadIdx.x, lane = tid & 31;
+    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / 32u);
+    const uint32_t rt = blockIdx.x;
+    const uint32_t tok = min(5u, frag_c(lane));
+    uint8_t* const tr = tr0 + wave * kTrBytes;
+    const int8_t* x = X + tok * x_ld + frag_k0(lane);
+    const float* xs = XS + tok * xs_ld;
+    // These immutable weights never alias the predecessor's X or XS.
+    Tile::Raw cur = weight(c, rt, wave, lane), next;
+
+    f8v out = acc_zero();
+    float corr = 0.0f;
+    Act a, b;
+
+#pragma unroll 1
+    for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
+        bool more = kb + KW < c.nkb;
+        if (more) next = weight(c, rt, kb + KW, lane);
+        uint32_t w[16];
+
+        Tile::rows(cur, c, 1.0f, w);
+        {
+            if (kb == wave) {
+                if (CH::on) r4d_chain_wait_vec();
+                a = input_unit(x, xs, wave);
+            }
+            if (more) b = input_unit(x, xs, kb + KW);
+        }
+        Stage8 fr[2];
+        frag(w, tr, lane, fr);
+        f8v raw = rb_first<32>();
+#pragma unroll
+        for (uint32_t j = 0; j < 8; ++j)
+            raw = mma_i8(frag_of(fr[j / 4u], j % 4u), a.x[j], raw);
+        const float sb = fold_f32<U6>(c, rt * 16u, kb) * a.scale;
+        corr += sb;
+#pragma unroll
+        for (uint32_t j = 0; j < 8; ++j)
+            out[j] = __builtin_fmaf(raw[j], sb, out[j]);
+        if (more) {
+            cur = next;
+
+            a = b;
+        }
+    }
+
+    finish2<KW>(c, tr0, rt, tid, out, corr, Y, ld);
+    if (CH::on) r4d_chain_done();
+}
+template <uint32_t KW, class CH> int send(const Operands& g, RadStream s) {
+    return R4D_EMIT(s, (u6_project<KW, CH>), dim3(g.N / 16), dim3(KW * kWave), 0, ctx_of(g),
+                    (const int8_t*)g.a->data, (const float*)g.as->data, (uint16_t*)g.y->data,
+                    (uint32_t)r4d_row_pitch(g.y), (uint32_t)g.a_ld, (uint32_t)g.sa_ld);
+}
+template <uint32_t KW> int launch(const Operands& g, RadStream s) {
+    if (g.chain) return send<KW, r4dchain>(g, s);
+    return send<KW, R4dUnchained>(g, s);
+}
+inline int launch(const Operands& g, RadStream s) {
+    if (g.N >= 4096) return launch<4>(g, s);
+    return launch<8>(g, s);
+}
+
+} // namespace verify
+
 /* A form's launch where this part builds it, else a refusal no call reaches: iqr_part sends each
  * word to the one part whose chain holds it. */
 template <class F>
 int m64_part(const Operands& g, void* scratch, long long scratch_bytes, int split_n, RadStream s) {
-    if constexpr (in_part<F>()) return m64_launch<F>(g, scratch, scratch_bytes, split_n, s);
-    else return R4D_NO(RAD_E_UNSUPPORTED);
+    if constexpr (in_part<F>()) {
+        if constexpr (F::word() == verify::U6::word()) {
+            // One to eight 128-column units per wave, without a mid-loop flush.
+            const auto waves = g.N >= 4096 ? 4 : 8;
+            if (g.M == 6 && g.N > 0 && g.N <= 65536 && form(g.word).lrun >= 4 && g.nkb >= waves &&
+                g.nkb <= waves * kRbFlush && r4d_aligned(g.y->data, 16) && r4d_aligned(g.a->data, 8) &&
+                g.a_ld % 8 == 0 && g.sa_ld <= 65536 && g.a_ld <= 65536)
+                return verify::launch(g, s);
+        }
+        return m64_launch<F>(g, scratch, scratch_bytes, split_n, s);
+    } else
+        return R4D_NO(RAD_E_UNSUPPORTED);
 }
 
 }  // namespace

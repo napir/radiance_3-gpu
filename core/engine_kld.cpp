@@ -4,12 +4,17 @@
 #include "kld.h"
 
 #include "device/device.h"
+#include "mm/media.h"
+#include "mm/processor.h"
 #include "server/sink.h"
+#include "text/tokenizer.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -165,7 +170,63 @@ int Engine::run_kld() {
         }
     }
 
+    /* Pictures in the corpus (core/kld.h): with the tower on the card (--mm-max-patches > 0),
+     * the container's processor as the server builds it, the pixel bands from the flags. */
+    std::unique_ptr<mm::Processor> mm_proc;
+    std::shared_ptr<Tokenizer> mm_tok;
     auto kld = std::make_unique<Kld>();
+    const RadEncoderDecl& encd = ranks_[0]->program.encoder;
+    if (cfg_.mm_max_patches > 0 && (encd.modalities & RAD_MM_IMAGE)) {
+        mm::VisionConfig vc;
+        std::string why;
+        if (vc.from_meta(meta_, &why) < 0) {
+            RAD_ERR("kld: the '%s' encoder has no processor: %s",
+                    ranks_[0]->program.encoder_name.c_str(), why.c_str());
+            return RAD_E_INVAL;
+        }
+        vc.max_patches = encd.max_patches;
+        if (vc.family != mm::Family::QwenVL) {
+            RAD_ERR("kld: media in the KL mode is the Qwen-VL processor's only");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (cfg_.image_min_pixels) vc.image_min_pixels = *cfg_.image_min_pixels;
+        if (cfg_.image_max_pixels) vc.image_max_pixels = *cfg_.image_max_pixels;
+        if (cfg_.media_flags_set() && vc.check(&why) < 0) {
+            RAD_ERR("kld: the media flags and what the container states disagree: %s", why.c_str());
+            return RAD_E_INVAL;
+        }
+        if (vc.patch_dim() != encd.patch_dim || (int64_t)vc.merge * vc.merge != encd.merge) {
+            RAD_ERR("kld: the container's processor and the '%s' encoder disagree on the patch",
+                    ranks_[0]->program.encoder_name.c_str());
+            return RAD_E_INVAL;
+        }
+        if (!mm::decoder_available()) {
+            RAD_ERR("kld: this build has no media decoder (RAD_WITH_FFMPEG)");
+            return RAD_E_UNSUPPORTED;
+        }
+        mm_tok = std::make_shared<Tokenizer>();
+        RAD_TRY(mm_tok->init(vocab_));
+        mm_proc = std::make_unique<mm::Processor>();
+        RAD_TRY(mm_proc->init(
+            vc,
+            [tok = mm_tok](const std::string& t) {
+                std::vector<int32_t> ids;
+                (void)tok->encode(t, ids, false, false);
+                return ids;
+            },
+            [this](const std::string& t) { return vocab_->find(t); }));
+        const mm::Processor* proc = mm_proc.get();
+        kld->set_media([proc](const std::string& path, std::shared_ptr<mm::Item>* out, std::string* why) {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) { *why = "cannot read the file"; return (int)RAD_E_IO; }
+            const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                             std::istreambuf_iterator<char>());
+            return proc->image(bytes.data(), bytes.size(), 0, out, why);
+        });
+        RAD_INFO("kld: pictures through '%s', resized to %lld..%lld pixels",
+                 ranks_[0]->program.encoder_name.c_str(), (long long)vc.image_min_pixels,
+                 (long long)vc.image_max_pixels);
+    }
     RAD_TRY(kld->open(cfg_, vocab_, nv, cfg_.model));
     /* Published before add_all takes the scheduler's lock; the step loop reads it only on steps
      * planned under that lock afterwards. */
@@ -226,6 +287,7 @@ int Engine::run_kld() {
         auto r = std::make_unique<Request>();
         r->id         = d + 1;
         r->prompt     = kld_->tokens(d);
+        r->media      = kld_->media(d);
         r->max_tokens = 1;
         r->ignore_eos = true;
         r->sp.temp    = 0.0f;

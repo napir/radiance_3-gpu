@@ -1,0 +1,25 @@
+# MiniCPM5-15B-A2.5B: rotated int8 (group=128) trunk, shared/routed experts, and DSpark drafter (u2 head, group=128 i8); unrotated i8 lm_head.
+
+blk.*.attn_qg.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_k.weight                  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight                  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+blk.0.ffn_gate_up.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.0.ffn_down.weight                rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+blk.*.ffn_gate_up_exps.*.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_exps.*.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight       rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight          rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+dspark.draft_head.weight             rtn  codes=u2 zero=u8 group=128 scale=f16
+dspark.fc.weight                     rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dspark.blk.*.attn_q.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dspark.blk.*.attn_k.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dspark.blk.*.attn_v.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dspark.blk.*.attn_output.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dspark.blk.*.ffn_gate_up.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dspark.blk.*.ffn_down.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search

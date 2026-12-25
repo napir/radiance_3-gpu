@@ -382,6 +382,15 @@ int main(int argc, char** argv) {
 
     Tally T;
     std::mt19937 rng(23);
+    if (const char* b = std::getenv("MOE_IQR_BENCH"); b && !std::strcmp(b, "inkling")) {
+        /* Inkling 2 Mini: 128 experts, top 8; gate_up 2304 x 2304 (run 128), down 2304 x 1152 (run 256) */
+        for (int M : { 1, 2, 4, 8, 16, 64, 512 }) {
+            run_case(T, cd, rng, { M, 2304, 2304, 128, 8, 4, 128, 128, 2, 0, false }, true);
+            run_case(T, cd, rng, { M, 2304, 1152, 128, 8, 4, 256, 128, 2, 0, true }, true);
+        }
+        std::printf("  %d failure(s)\n", T.fails);
+        return T.fails ? 1 : 0;
+    }
     if (std::getenv("MOE_IQR_BENCH")) {
         /* Qwen4-35B-A3B: 256 experts, top 8; gate_up 1024 x 2048 (run 128), down 2048 x 512 (run 256) */
         for (int M : { 1, 2, 4, 8, 16, 64, 512, 2048 }) {

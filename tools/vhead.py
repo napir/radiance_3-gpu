@@ -39,9 +39,17 @@ import tempfile
 import numpy as np
 
 
+MAX_ST_HEADER = 100 << 20
+
+
 def st_header(path):
     with open(path, "rb") as f:
-        n = struct.unpack("<Q", f.read(8))[0]
+        raw = f.read(8)
+        if len(raw) != 8:
+            raise SystemExit(f"vhead.py: {path} is not a safetensors file")
+        n = struct.unpack("<Q", raw)[0]
+        if n == 0 or n > MAX_ST_HEADER:
+            raise SystemExit(f"vhead.py: {path} has an invalid safetensors header length ({n} bytes)")
         return json.loads(f.read(n)), 8 + n
 
 
@@ -101,6 +109,9 @@ def main():
     cls, widths = read_classes(cpath)
     with open(os.path.join(src, "model.safetensors.index.json")) as f:
         idx = json.load(f)
+    for fn in set(idx["weight_map"].values()):
+        if not isinstance(fn, str) or not fn or fn != os.path.basename(fn) or fn in (".", "..") or "/" in fn or "\\" in fn:
+            raise SystemExit(f"vhead.py: index shard name {fn!r} is not a bare file name")
     W, dt = st_tensor(os.path.join(src, idx["weight_map"]["lm_head.weight"]), "lm_head.weight")
     V = W.shape[0]
     if cls.size != V or V % 2:

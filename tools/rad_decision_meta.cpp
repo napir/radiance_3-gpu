@@ -34,11 +34,13 @@ std::string checkpoint_dir(const std::string& in, const std::string& config_dir)
 int clef_metadata(const std::string& in, const std::string& config_dir, const Checkpoint& ck,
                   MetaOwn& meta) {
     /* The head lives in the clef plugins, selected by the architecture id. A container that
-     * says decision.type=clef but keeps its qwen35 id would load the trunk alone and answer
-     * /v1/systemone from a head that never ran. */
-    if (meta.arch != "clef") {
-        RAD_ERR("%s: decision.type=clef needs the clef plugins: convert with --arch clef (the "
-                "container's architecture is '%s')", in.c_str(), meta.arch.c_str());
+     * says decision.type=clef but keeps its trunk's id would load the trunk alone and answer
+     * /v1/systemone from a head that never ran. clef wraps the qwen35 trunks, clef4 the
+     * Qwen4-Exp one (clef-2, a Qwen4-35B-A3B fine-tune). */
+    if (meta.arch != "clef" && meta.arch != "clef4") {
+        RAD_ERR("%s: decision.type=clef needs a clef plugin: convert with --arch clef (qwen35) "
+                "or --arch clef4 (qwen4exp); the container's architecture is '%s'", in.c_str(),
+                meta.arch.c_str());
         return -1;
     }
     const std::string dir = checkpoint_dir(in, config_dir);

@@ -61,6 +61,8 @@ int ImatrixFile::open(const std::string& path) {
     struct stat st{};
     if (::fstat(fd_, &st) != 0) { RAD_ERR("%s: %s", path.c_str(), std::strerror(errno));
                                   close(); return RAD_E_IO; }
+    if (!S_ISREG(st.st_mode)) { RAD_ERR("%s: not a regular file", path.c_str());
+                                close(); return RAD_E_FORMAT; }
     map_bytes_ = (uint64_t)st.st_size;
     if (map_bytes_ < 8) {
         RAD_ERR("%s: %llu bytes -- too short to be an imatrix", path.c_str(),
@@ -92,7 +94,10 @@ int ImatrixFile::read_legacy(const uint8_t* p, uint64_t n) {
     Cursor c{ p, p + n };
 
     int32_t n_entries = 0;
-    if (!c.get(&n_entries) || n_entries <= 0 || n_entries > (1 << 20)) {
+    const uint64_t rem = (uint64_t)(c.end - c.p);
+    /* Each legacy entry carries at least 3 int32 headers (12 bytes): cap reserve() by file size. */
+    if (!c.get(&n_entries) || n_entries <= 0 || n_entries > (1 << 20) ||
+        (uint64_t)n_entries > rem / 12) {
         RAD_ERR("%s: not a legacy imatrix (entry count %d)", path_.c_str(), n_entries);
         return RAD_E_FORMAT;
     }

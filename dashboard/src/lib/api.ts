@@ -37,6 +37,8 @@ export interface FleetModel {
 }
 export interface FleetCard {
   card: number; name?: string; vram_bytes?: number; free_bytes?: number; busy?: number; power_w?: number; temp_c?: number; queues?: number; queues_idle?: number; queue_bytes?: number
+  /** Driver counters: card-wide use and this server's allocation, not placement budgets. */
+  used_bytes?: number; process_bytes?: number
   /** Each only where the driver reports it: memory busy as a ratio, clocks in MHz, the memory's
    * temperature beside the junction's, and the fan as a percentage of its full speed. */
   mem_busy?: number; sclk_mhz?: number; mclk_mhz?: number; temp_mem_c?: number; fan_pct?: number

@@ -305,6 +305,25 @@ void check_memory(const Facts& f, const RunFacts& r, std::vector<Finding>* out) 
             "pinned memory counts against the limit and cannot be reclaimed; what is left is all "
             "the page cache and the process's own allocations get before the OOM killer",
             "raise the container's memory limit or lower the pools");
+    if (r.pinned_mbind_errno == EPERM && h.numa_nodes > 1 && r.pinned_bytes >= 64 * kMiB)
+        add(out, Finding::Warn, "pinned-mbind-refused",
+            fmt("mbind was refused (Operation not permitted) while pinning %s across %d NUMA nodes",
+                humanb(r.pinned_bytes).c_str(), h.numa_nodes),
+            "without mbind, pinned DMA ranges follow the first-touching CPU's NUMA node and may "
+            "cross the inter-socket link on every transfer",
+            "allow mbind (Docker: --cap-add SYS_NICE or --security-opt seccomp=unconfined) and "
+            "pin worker CPUs to the cards' NUMA node");
+    if (r.pinned_numa_target >= 0 && r.pinned_numa_spilled_bytes >= 64 * kMiB)
+        add(out, Finding::Warn, "pinned-numa-spill",
+            fmt("%s of %s pinned host memory landed on NUMA node %d instead of target node %d%s",
+                humanb(r.pinned_numa_spilled_bytes).c_str(),
+                r.pinned_bytes > 0 ? humanb(r.pinned_bytes).c_str() : "unknown",
+                r.pinned_numa_spilled_node, r.pinned_numa_target,
+                h.zone_reclaim_mode == 0 ? " (vm.zone_reclaim_mode is 0)" : ""),
+            "MPOL_PREFERRED does not reclaim clean page cache on a full node, so pinned host "
+            "buffers and streamed tables silently cross the inter-socket link on every read",
+            "set memory.pinned-numa-policy: bind (or RADIANCE_PINNED_NUMA_POLICY=bind) when the "
+            "target NUMA node has enough RAM to hold the pinned buffers");
 }
 
 void check_memlock(const Facts& f, const RunFacts& r, std::vector<Finding>* out) {

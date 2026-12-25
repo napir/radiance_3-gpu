@@ -115,10 +115,12 @@ int ref_conv1d(const RadArgs* a, RadStream) {
     const bool tanh_out = act && !std::strcmp(act, "tanh");
     const bool clamp_out = act && !std::strcmp(act, "clamp");
     if (!tanh_out && !clamp_out && act && std::strcmp(act, "none")) return RAD_E_INVAL;
-    /* The causal strided form or the padded one, never both. */
-    const bool padded = pp >= 0 && st > 1;
+    /* The causal form or the padded one, never both. The padded one is PyTorch's zero padding and
+     * takes any stride, a stride of one included: a symmetric temporal kernel over the mel bins is
+     * exactly that, and its output count formula below already covers it. */
+    const bool padded = pp >= 0;
     if (cin <= 0 || cout <= 0 || k <= 0 || (!causal && st <= 1 && (k & 1) == 0) || dil <= 0 ||
-        causal < 0 || causal > 1 || st < 1 || (pp >= 0 && (st <= 1 || causal || cd != 1)) ||
+        causal < 0 || causal > 1 || st < 1 || (pp >= 0 && (causal || cd != 1)) ||
         (st > 1 && pp < 0 && (!causal || dil * (k - 1) + 1 < st)) || cd < 1)
         return RAD_E_SHAPE;
     const int64_t n_seq = numel(cu) - 1;
@@ -134,7 +136,14 @@ int ref_conv1d(const RadArgs* a, RadStream) {
     int64_t rmin = r0 / st, rmax = r1 / st;
     if (padded) {
         if (x->dtype != RAD_BF16) return RAD_E_DTYPE;
-        if (n_seq != 1 || r0 != 0 || r1 != rows_of(x, cin) || r1 + 2 * pp < dil * (k - 1) + 1)
+        /* Any number of segments, not one: the loop below finds each output row's segment with
+         * seq_of and clamps its taps to that segment's bounds, which is PyTorch's zero padding
+         * per clip. A clip the audio processor cut into two segments is therefore one pass.
+         * A STRIDE is the exception, and only a stride: with more than one segment its output
+         * rows do not tile the input's, because each segment's count rounds down on its own, so
+         * r below -- one global index -- would be wrong past the first segment. */
+        if (r0 != 0 || r1 != rows_of(x, cin) || r1 + 2 * pp < dil * (k - 1) + 1 ||
+            (st > 1 && n_seq != 1))
             return RAD_E_SHAPE;
         rmin = 0;
         rmax = (r1 + 2 * pp - dil * (k - 1) - 1) / st + 1;
@@ -1168,5 +1177,71 @@ int ref_cu_repeat(const RadArgs* a, RadStream) {
     if (n <= 0 || numel(len) < 1 || mult <= 0) return RAD_E_SHAPE;
     const int64_t l = ldi(len, 0);
     for (int64_t j = 0; j < n; ++j) st_int(y->dtype, y->data, offlin(y, j), j * l * mult);
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ fsq_tanh_round */
+/* Finite scalar quantisation nonlinearity (VoxCPM2 ScalarQuantizationLayer):
+ * y = rd(rint(rd(tanh(x)) * scale) / scale), using IEEE round-half-to-even to match torch.round. */
+int ref_fsq_tanh_round(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *y = &a->t[1];
+    const int64_t n = p_int(a, "n", 0);
+    const float scale = p_f32(a, "scale", 0.0f);
+    if (n <= 0 || !(scale > 0.0f)) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || rows_of(x, n) < rows) return RAD_E_SHAPE;
+    const int64_t xs = laststride(x), ys = laststride(y);
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t xb = rowoff(x, r, n), yb = rowoff(y, r, n);
+        for (int64_t c = 0; c < n; ++c) {
+            const float t = round_dt(y->dtype, std::tanh(ldt(x, xb + c * xs)));
+            const float q = std::nearbyintf(t * scale) / scale;
+            stt(y, yb + c * ys, q);
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ cfg_zero_euler */
+/* CFG-Zero* flow-matching Euler step per lane (VoxCPM2 UnifiedCFM):
+ *   st_star = dot(v_pos, v_neg) / (dot(v_neg, v_neg) + 1e-8)
+ *   dphi    = st_star * v_neg + cfg[r] * (v_pos - st_star * v_neg)
+ *   y[r, i] = rd(x[r, i] - dt[0] * dphi[r, i])
+ * `vel` holds [2 * rows, n] (positive rows 0..rows-1, negative rows rows..2*rows-1). */
+int ref_cfg_zero_euler(const RadArgs* a, RadStream) {
+    if (!have(a, 5)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *vel = &a->t[1], *cfg = &a->t[2], *dt = &a->t[3];
+    const RadTensor *y = &a->t[4];
+    const int64_t n = p_int(a, "n", 0);
+    if (n <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || rows_of(x, n) < rows || rows_of(vel, n) < 2 * rows ||
+        numel(cfg) < rows || numel(dt) < 1)
+        return RAD_E_SHAPE;
+    const float dtv = ldt(dt, offlin(dt, 0));
+    const int64_t xs = laststride(x), vs = laststride(vel), ys = laststride(y);
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t pb = rowoff(vel, r, n), nb = rowoff(vel, rows + r, n);
+        float dot_pn = 0.0f, dot_nn = 0.0f;
+        for (int64_t c = 0; c < n; ++c) {
+            const float vp = ldt(vel, pb + c * vs);
+            const float vn = ldt(vel, nb + c * vs);
+            dot_pn += vp * vn;
+            dot_nn += vn * vn;
+        }
+        const float st = dot_pn / (dot_nn + 1e-8f);
+        const float g = ldt(cfg, offlin(cfg, r));
+        const int64_t xb = rowoff(x, r, n), yb = rowoff(y, r, n);
+        for (int64_t c = 0; c < n; ++c) {
+            const float vp = ldt(vel, pb + c * vs);
+            const float vn = ldt(vel, nb + c * vs);
+            const float ns = vn * st;
+            const float dphi = ns + g * (vp - ns);
+            stt(y, yb + c * ys, ldt(x, xb + c * xs) - dtv * dphi);
+        }
+    }
     return RAD_OK;
 }

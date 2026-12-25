@@ -450,15 +450,28 @@ __global__ __launch_bounds__(kThreads) void clamp_kernel(
 struct ConvGeom {
     int W, cin, cout, kh, kw, st, pad, cdiv, vst, Wo, S;
     int sw;     /* the width's stride: `stride_w`, else `stride` */
+    int grp;    /* `groups`: 1 is a full convolution, cin a depthwise one */
     int tl;     /* the weight is [cout, cin, kw, kh]: time last */
     int gelu;   /* the epilogue's activation */
 };
 
-// Kernel tap (i over time, j over width) of channel pair (co, ci), in either weight layout; the
-// next input channel is kh * kw further on in both.
+// The input channels one group has: `cin` for a full convolution, 1 for a depthwise one. The
+// weight is [cout, this, kh, kw] either way.
+__device__ __forceinline__ int conv_cg(const ConvGeom& g) { return g.cin / g.grp; }
+
+// Kernel tap (i over time, j over width) of channel pair (co, ci), ci relative to the group this
+// output channel belongs to, in either weight layout; the next input channel is kh * kw further on
+// in both.
 __device__ __forceinline__ size_t conv_w(const ConvGeom& g, int co, int ci, int i, int j) {
-    return g.tl ? (((size_t)co * g.cin + ci) * g.kw + j) * g.kh + i
-                : (((size_t)co * g.cin + ci) * g.kh + i) * g.kw + j;
+    const size_t cg = (size_t)conv_cg(g);
+    return g.tl ? (((size_t)co * cg + ci) * g.kw + j) * g.kh + i
+                : (((size_t)co * cg + ci) * g.kh + i) * g.kw + j;
+}
+
+// The input channel an output channel's group starts at: output channels are contiguous within a
+// group, as they are in PyTorch's grouped convolution.
+__device__ __forceinline__ int conv_xo(const ConvGeom& g, int co) {
+    return (co / (g.cout / g.grp)) * conv_cg(g);
 }
 
 // ref_conv2d's epilogue: the sum plus the bias, one rounding; gelu of the rounded value, a second
@@ -483,11 +496,18 @@ __device__ __forceinline__ bool conv_find_seg(const int* __restrict__ cu, const 
     return false;
 }
 
-__device__ __forceinline__ int find_seg_start(const int* __restrict__ cu, int S, int cdiv, int t) {
+/* The segment's first time row, or -1 when t is in none. `end`, when given, receives the one past
+ * its last: a causal kernel never reads past t and needs only the start, while a symmetric one
+ * reads forward and clips its window to the segment, as ref_conv1d_dw does. */
+__device__ __forceinline__ int find_seg_start(const int* __restrict__ cu, int S, int cdiv, int t,
+                                              int* end = nullptr) {
     for (int s = 0; s < S; ++s) {
         const int c0 = cu[s], c1 = cu[s + 1];
         if (c0 % cdiv || c1 % cdiv || c1 < c0) continue;
-        if (t >= c0 / cdiv && t < c1 / cdiv) return c0 / cdiv;
+        if (t >= c0 / cdiv && t < c1 / cdiv) {
+            if (end) *end = c1 / cdiv;
+            return c0 / cdiv;
+        }
     }
     return -1;
 }
@@ -513,9 +533,9 @@ __global__ __launch_bounds__(kThreads) void conv2d_kernel(
             for (int j = 0; j < g.kw; ++j) {
                 const int wi = wo * g.sw - g.pad + j;
                 if (wi < 0 || wi >= g.W) continue;
-                const uint16_t* xv = xr + (size_t)wi * g.cin;
+                const uint16_t* xv = xr + (size_t)wi * g.cin + conv_xo(g, co);
                 const uint16_t* wv = w + conv_w(g, co, 0, i, j);
-                for (int ci = 0; ci < g.cin; ++ci)
+                for (int ci = 0; ci < conv_cg(g); ++ci)
                     acc += bf2f(xv[ci]) * bf2f(wv[(size_t)ci * g.kh * g.kw]);
             }
         }
@@ -602,23 +622,32 @@ __global__ __launch_bounds__(kThreads) void conv2d_lds_kernel(
 }
 
 // ref_conv1d_dw. One thread per (row, channel).
+template <bool F32>
 __global__ __launch_bounds__(kThreads) void conv1d_dw_kernel(
-    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, const int* __restrict__ cu,
-    uint16_t* __restrict__ y, int C, int K, int cdiv, int S, uint32_t x_ld, uint32_t y_ld,
-    int rows, const void* __restrict__ b, int b_f32) {
+    const void* __restrict__ xp, const void* __restrict__ wp, const int* __restrict__ cu,
+    void* __restrict__ yp, int C, int K, int cdiv, int dil, int S, uint32_t x_ld, uint32_t y_ld,
+    int rows, int pad, const void* __restrict__ b, int b_f32) {
     const int c = (int)(blockIdx.x * kThreads + threadIdx.x);
     if (c >= C) return;
     for (int t = (int)blockIdx.y; t < rows; t += (int)gridDim.y) {
-        const int t0 = find_seg_start(cu, S, cdiv, t);
+        int t1 = 0;
+        const int t0 = find_seg_start(cu, S, cdiv, t, &t1);
         if (t0 < 0) continue;
         float acc = 0.0f;
         for (int j = 0; j < K; ++j) {
-            const int tt = t - (K - 1) + j;
-            if (tt < t0) continue;
-            acc += bf2f(x[(size_t)tt * x_ld + c]) * bf2f(w[(size_t)c * K + j]);
+            const int tt = t - (pad - j) * dil;
+            if (tt < t0 || tt >= t1) continue;
+            if constexpr (F32) {
+                acc += ((const float*)xp)[(size_t)tt * x_ld + c] *
+                       ((const float*)wp)[(size_t)c * K + j];
+            } else {
+                acc += bf2f(((const uint16_t*)xp)[(size_t)tt * x_ld + c]) *
+                       bf2f(((const uint16_t*)wp)[(size_t)c * K + j]);
+            }
         }
         if (b) acc += b_f32 ? ((const float*)b)[c] : bf2f(((const uint16_t*)b)[c]);
-        y[(size_t)t * y_ld + c] = f32_to_bf16(acc);
+        if constexpr (F32) ((float*)yp)[(size_t)t * y_ld + c] = acc;
+        else ((uint16_t*)yp)[(size_t)t * y_ld + c] = f32_to_bf16(acc);
     }
 }
 
@@ -827,10 +856,24 @@ extern "C" int gen_qk_norm_rope_bf16(long qkv, long pos, long qw, long kw, int M
                           mode == 3 ? 1 : mode == 4 ? 2 : 3, pos_f32);
     }
     if (mode != 2 && head_dim % 32) return -2;
-    if (mode == 1 && head_dim % 64) return -2;
-    if (mode == 0 && (rot / 2) % 32) return -2;
     QkBlocks b{};
     bool any = false;
+    /* The register kernel gives lane l the head's elements 32 apart, so a rotary pair lands in one
+     * lane only when its two halves are 32 apart: neox's (i, i + rot/2) needs rot/2 a multiple of
+     * 32, and gptj's adjacent pair needs head_dim a multiple of 64. Where it does not, the section
+     * kernel serves it -- it holds the pair's indices in LDS and so has no such constraint. One
+     * section of rot/2 IS neox's and gptj's ladder, theta^(-j / (rot/2)) being theta^(-2j / rot)
+     * exactly, and pm 0 turns (i, i + sec[0]), which is the neox pair.
+     *
+     * gptj's misalignment is left refusing: no model asks for it, and a branch nothing takes is a
+     * branch nobody has read. Its own `(rot / 2) % 32` refusal went with this: the condition above
+     * covers exactly it, rot 0 included, since 0 % 32 is 0. */
+    if (mode == 0 && rot > 0 && (rot / 2) % 32) {
+        b.n = 1;
+        b.sec[0] = (int)(rot / 2);
+        any = true;
+    }
+    if (mode == 1 && head_dim % 64) return -2;
     if (mode == 2) {
         if (!blk || blk->n <= 0 || blk->n > 8) return -2;
         b = *blk;
@@ -977,13 +1020,28 @@ extern "C" int gen_conv2d_unfold_bf16(long x, long cu, long valid, long y, int r
 }
 
 extern "C" int gen_conv1d_dw_bf16(long x, long w, long cu, long y, int rows, int C, int K,
-                                  int cdiv, int S, int x_ld, int y_ld, long stream, long b = 0,
-                                  int b_f32 = 0) {
+                                  int cdiv, int S, int x_ld, int y_ld, long stream, int pad,
+                                  long b = 0, int b_f32 = 0, int dil = 1) {
     if (!x || !w || !cu || !y) return -1;
-    if (rows <= 0 || C <= 0 || K <= 0 || cdiv <= 0 || S <= 0) return -2;
-    hipLaunchKernelGGL(conv1d_dw_kernel, row_grid(C, rows), dim3(kThreads), 0, (hipStream_t)stream,
-                       (const uint16_t*)x, (const uint16_t*)w, (const int*)cu, (uint16_t*)y, C, K,
-                       cdiv, S, (uint32_t)x_ld, (uint32_t)y_ld, rows, (const void*)b, b_f32);
+    if (rows <= 0 || C <= 0 || K <= 0 || cdiv <= 0 || dil <= 0 || S <= 0 || pad < 0 || pad > K - 1)
+        return -2;
+    hipLaunchKernelGGL((conv1d_dw_kernel<false>), row_grid(C, rows), dim3(kThreads), 0,
+                       (hipStream_t)stream, (const void*)x, (const void*)w, (const int*)cu,
+                       (void*)y, C, K, cdiv, dil, S, (uint32_t)x_ld, (uint32_t)y_ld, rows, pad,
+                       (const void*)b, b_f32);
+    return hip_rc();
+}
+
+extern "C" int gen_conv1d_dw_f32(long x, long w, long cu, long y, int rows, int C, int K,
+                                 int cdiv, int S, int x_ld, int y_ld, long stream, int pad,
+                                 long b = 0, int b_f32 = 1, int dil = 1) {
+    if (!x || !w || !cu || !y) return -1;
+    if (rows <= 0 || C <= 0 || K <= 0 || cdiv <= 0 || dil <= 0 || S <= 0 || pad < 0 || pad > K - 1)
+        return -2;
+    hipLaunchKernelGGL((conv1d_dw_kernel<true>), row_grid(C, rows), dim3(kThreads), 0,
+                       (hipStream_t)stream, (const void*)x, (const void*)w, (const int*)cu,
+                       (void*)y, C, K, cdiv, dil, S, (uint32_t)x_ld, (uint32_t)y_ld, rows, pad,
+                       (const void*)b, b_f32);
     return hip_rc();
 }
 
@@ -1075,6 +1133,7 @@ static int parse_conv2d_geom(const RadArgs* a, const RadTensor* cu, ConvGeom* g,
     g->cdiv = (int)gen_geti_or(a, "cu_div", 1);
     g->vst  = (int)gen_geti_or(a, "valid_stride", 1);
     g->tl   = gen_geti_or(a, "t_last", 0) != 0 ? 1 : 0;
+    g->grp  = (int)gen_geti_or(a, "groups", 1);
     if (need_cout) {
         const char* act = gen_gets(a, "act");
         if (!act) act = "none";
@@ -1082,8 +1141,9 @@ static int parse_conv2d_geom(const RadArgs* a, const RadTensor* cu, ConvGeom* g,
         if (!g->gelu && std::strcmp(act, "none")) return RAD_E_UNSUPPORTED;
     }
     if (g->W <= 0 || g->cin <= 0 || g->cout <= 0 || g->kh <= 0 || g->kw <= 0 || g->st <= 0 ||
-        g->sw <= 0 || g->pad < 0 || g->cdiv <= 0 || g->vst <= 0)
+        g->sw <= 0 || g->pad < 0 || g->cdiv <= 0 || g->vst <= 0 || g->grp <= 0)
         return RAD_E_SHAPE;
+    if (g->cin % g->grp || g->cout % g->grp) return RAD_E_SHAPE;
     g->Wo = (g->W + 2 * g->pad - g->kw) / g->sw + 1;
     g->S  = (int)(gen_numel(cu) - 1);
     return g->Wo > 0 ? RAD_OK : RAD_E_SHAPE;
@@ -1447,7 +1507,7 @@ extern "C" int gen_rad_conv2d(const RadArgs* a, RadStream s) {
     if (!gen_contig(Wt)) return GEN_NO(RAD_E_STRIDE);
     ConvGeom g{};
     GEN_NEED(parse_conv2d_geom(a, cu, &g, true));
-    if (gen_numel(Wt) < (long long)g.cout * g.cin * g.kh * g.kw) return GEN_NO(RAD_E_SHAPE);
+    if (gen_numel(Wt) < (long long)g.cout * (g.cin / g.grp) * g.kh * g.kw) return GEN_NO(RAD_E_SHAPE);
     if (B && gen_numel(B) < g.cout) return GEN_NO(RAD_E_SHAPE);
     long long Mx = 0, My = 0;
     const long long x_ld = gen_rows_pitch(X, (long long)g.W * g.cin, &Mx);
@@ -1483,26 +1543,43 @@ extern "C" int gen_rad_conv1d_dw(const RadArgs* a, RadStream s) {
     const RadTensor* X = gen_opt(a, 0), *Wt = gen_opt(a, 1), *cu = gen_opt(a, 2);
     const RadTensor* Y = gen_opt(a, 3), *B  = gen_opt(a, 4);
     if (!X || !Wt || !cu || !Y) return GEN_NO(RAD_E_INVAL);
-    GEN_NEED(dt_bf16(X));
-    GEN_NEED(dt_bf16(Wt));
-    GEN_NEED(dt_bf16(Y));
+    const bool f32 = X->dtype == RAD_F32;
+    if (f32) {
+        if (Wt->dtype != RAD_F32 || Y->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
+    } else {
+        GEN_NEED(dt_bf16(X));
+        GEN_NEED(dt_bf16(Wt));
+        GEN_NEED(dt_bf16(Y));
+    }
     if (B && B->dtype != RAD_BF16 && B->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
     GEN_NEED(check_cu(cu));
     if (!gen_contig(Wt) || (B && !gen_contig(B))) return GEN_NO(RAD_E_STRIDE);
     const long long C = gen_geti_or(a, "n", 0), K = gen_geti_or(a, "k", 0);
-    const long long cdiv = gen_geti_or(a, "cu_div", 1);
-    if (C <= 0 || K <= 0 || cdiv <= 0 || gen_numel(Wt) < C * K || (B && gen_numel(B) < C))
+    const long long cdiv = gen_geti_or(a, "cu_div", 1), dil = gen_geti_or(a, "dil", 1);
+    const long long causal = gen_geti_or(a, "causal", 1);
+    const long long stated = gen_geti_or(a, "pad", (K - 1) / 2);
+    const long long pad = causal ? K - 1 : stated;
+    if (!causal && (!(K & 1) || stated != (K - 1) / 2)) return GEN_NO(RAD_E_SHAPE);
+    if (C <= 0 || K <= 0 || cdiv <= 0 || dil <= 0 || gen_numel(Wt) < C * K ||
+        (B && gen_numel(B) < C))
         return GEN_NO(RAD_E_SHAPE);
     long long Mx = 0, My = 0;
     const long long x_ld = gen_rows_pitch(X, C, &Mx);
     const long long y_ld = gen_rows_pitch(Y, C, &My);
     if (x_ld < 0 || y_ld < 0) return GEN_NO(RAD_E_STRIDE);
     if (My <= 0 || Mx < My) return GEN_NO(RAD_E_SHAPE);
+    if (f32) {
+        return enc_status(gen_conv1d_dw_f32(gen_addr(X), gen_addr(Wt), gen_addr(cu), gen_addr(Y),
+                                            (int)My, (int)C, (int)K, (int)cdiv,
+                                            (int)(gen_numel(cu) - 1), (int)x_ld, (int)y_ld,
+                                            (long)(uintptr_t)s, (int)pad, B ? gen_addr(B) : 0,
+                                            B && B->dtype == RAD_F32 ? 1 : 0, (int)dil));
+    }
     return enc_status(gen_conv1d_dw_bf16(gen_addr(X), gen_addr(Wt), gen_addr(cu), gen_addr(Y),
                                          (int)My, (int)C, (int)K, (int)cdiv,
                                          (int)(gen_numel(cu) - 1), (int)x_ld, (int)y_ld,
-                                         (long)(uintptr_t)s, B ? gen_addr(B) : 0,
-                                         B && B->dtype == RAD_F32 ? 1 : 0));
+                                         (long)(uintptr_t)s, (int)pad, B ? gen_addr(B) : 0,
+                                         B && B->dtype == RAD_F32 ? 1 : 0, (int)dil));
 }
 
 extern "C" int gen_rad_rel_sinusoid(const RadArgs* a, RadStream s) {
@@ -1577,4 +1654,241 @@ extern "C" int gen_rad_attn_local_rel(const RadArgs* a, RadStream s) {
     return enc_status(gen_attn_local_rel_bf16(gen_addr(q), gen_addr(k), gen_addr(v), gen_addr(rk),
                                               gen_addr(pds), gen_addr(cu), gen_addr(o), (int)Mo, &g,
                                               (long)(uintptr_t)s));
+}
+
+// ---------------------------------------------------------------------------- subframe_expand
+// ref_subframe_expand: y[i * mult + j, c] = x[i, c] + w[j, c], the f32 sum rounded once. One
+// encoder row covers `mult` frames and each of them carries the row's state plus that frame's own
+// learned embedding, which is what lets an alignment head read a clip's rows at spectrogram
+// resolution. The row axis is grid-strided as it is everywhere else in this file.
+//
+// ref stops at the last row x covers and leaves the rest of y to its caller; this writes them zero.
+// That is what the operation means, and the two agree wherever ref writes.
+__global__ __launch_bounds__(kThreads) void subframe_expand_kernel(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, uint16_t* __restrict__ y,
+    uint32_t n, uint32_t mult, uint32_t xr, uint32_t yr, uint32_t x_ld, uint32_t w_ld,
+    uint32_t y_ld) {
+    const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
+    if (c >= n) return;
+    for (uint32_t r = blockIdx.y; r < yr; r += gridDim.y) {
+        const uint32_t i = r / mult, j = r - i * mult;
+        y[(size_t)r * y_ld + c] =
+            i < xr ? f32_to_bf16(bf2f(x[(size_t)i * x_ld + c]) + bf2f(w[(size_t)j * w_ld + c]))
+                   : (uint16_t)0;
+    }
+}
+
+extern "C" int gen_subframe_expand_bf16(long x, long w, long y, int n, int mult, int xr, int yr,
+                                        int x_ld, int w_ld, int y_ld, long stream) {
+    if (!x || !w || !y) return -1;
+    if (n <= 0 || mult <= 0 || xr <= 0 || yr <= 0) return -2;
+    hipLaunchKernelGGL(subframe_expand_kernel, row_grid(n, yr), dim3(kThreads), 0,
+                       (hipStream_t)stream, (const uint16_t*)x, (const uint16_t*)w, (uint16_t*)y,
+                       (uint32_t)n, (uint32_t)mult, (uint32_t)xr, (uint32_t)yr, (uint32_t)x_ld,
+                       (uint32_t)w_ld, (uint32_t)y_ld);
+    return hip_rc();
+}
+
+extern "C" int gen_rad_subframe_expand(const RadArgs* a, RadStream s) {
+    const RadTensor* X = gen_opt(a, 0), *W = gen_opt(a, 1), *Y = gen_opt(a, 2);
+    if (!X || !W || !Y) return GEN_NO(RAD_E_INVAL);
+    GEN_NEED(dt_bf16(X));
+    GEN_NEED(dt_bf16(W));
+    GEN_NEED(dt_bf16(Y));
+    if (!gen_contig(W)) return GEN_NO(RAD_E_STRIDE);
+    const long long n = gen_geti_or(a, "n", 0), mult = gen_geti_or(a, "mult", 0);
+    if (n <= 0 || mult <= 0 || gen_numel(W) < mult * n) return GEN_NO(RAD_E_SHAPE);
+    long long Mx = 0, Mw = 0, My = 0;
+    const long long x_ld = gen_rows_pitch(X, n, &Mx), w_ld = gen_rows_pitch(W, n, &Mw);
+    const long long y_ld = gen_rows_pitch(Y, n, &My);
+    if (x_ld < 0 || w_ld < 0 || y_ld < 0) return GEN_NO(RAD_E_STRIDE);
+    /* y may run past what x covers: ref takes `ni = min(xr, ceil(yr / mult))` and stops there, and
+     * this writes the tail zero rather than leaving it. Requiring x to cover y would refuse a
+     * geometry both serve. */
+    if (My <= 0) return GEN_NO(RAD_E_SHAPE);
+    return enc_status(gen_subframe_expand_bf16(gen_addr(X), gen_addr(W), gen_addr(Y), (int)n,
+                                              (int)mult, (int)Mx, (int)My, (int)x_ld, (int)w_ld,
+                                              (int)y_ld, (long)(uintptr_t)s));
+}
+
+// ---------------------------------------------------------------------------- seg_groupnorm
+// ref_seg_groupnorm: one group over the whole segment. A clip-wide GroupNorm whose statistics leave
+// the masked rows out, which is what an alignment head's norm does over a clip padded to whole
+// rows: for every cu_seqlens segment, the mean and the biased variance of every channel of every
+// kept row, then v = (x - mean) rstd w[c] + b[c], with a masked row's output zero and a segment
+// with no kept row leaving its rows zero. y may be x.
+//
+// Two launches: a statistics kernel, one block a segment, and an apply kernel that needs no
+// reduction and is grid-strided over rows as everything else here is. The accumulation is f64
+// throughout and only the store narrows.
+//
+// One pass of the sum and the sum of squares stands in for ref's two. They agree to f64's precision
+// on bf16 inputs -- 9e5 elements cost about 1e-13 relative, against a bf16 store's 4e-3 -- and a
+// second pass would re-read what is already in registers.
+/* The per-segment statistics the apply kernel reads: the mean as f32 (ref narrows it there too),
+ * the reciprocal standard deviation, and the kept count, which decides whether the segment writes
+ * anything at all. A kept count past 2^24 would not survive as f32, and a segment holds far fewer
+ * rows than that. */
+constexpr int kSgnStats = 4;
+
+/* One block a segment. The statistics are a reduction over the segment's kept rows and every
+ * channel of them, which is the whole point of the op, and splitting it across row chunks would
+ * need a partial buffer, a merge launch, and a scratch hook -- and a scratch hook runs at declare,
+ * on parameters alone, so it could only size itself for the worst segment count M admits: 20 MiB
+ * here to save a few hundred microseconds of a pass whose GEMMs are 810 GFLOP. One block a segment
+ * is the honest trade, and the apply kernel below is fully parallel anyway. */
+__global__ __launch_bounds__(kThreads) void seg_groupnorm_stats_kernel(
+    const uint16_t* __restrict__ x, const int* __restrict__ cu, const int* __restrict__ mask,
+    float* __restrict__ stats, uint32_t n, float eps, uint32_t x_ld) {
+    __shared__ double sh[3][kThreads];
+    const uint32_t s = blockIdx.y, tid = threadIdx.x;
+    const uint32_t r0 = (uint32_t)cu[s], r1 = (uint32_t)cu[s + 1];
+    double sum = 0.0, sq = 0.0;
+    uint32_t kept = 0;
+    for (uint32_t r = r0; r < r1; ++r) {
+        if (mask && mask[r] == 0) continue;
+        ++kept;
+        const uint16_t* xr = x + (size_t)r * x_ld;
+        for (uint32_t c = tid; c < n; c += kThreads) {
+            const double v = (double)bf2f(xr[c]);
+            sum += v;
+            sq += v * v;
+        }
+    }
+    sh[0][tid] = sum;
+    sh[1][tid] = sq;
+    sh[2][tid] = (double)kept;
+    __syncthreads();
+    for (uint32_t h = kThreads / 2; h > 0; h >>= 1) {
+        if (tid < h) {
+            sh[0][tid] += sh[0][tid + h];
+            sh[1][tid] += sh[1][tid + h];
+            sh[2][tid] += sh[2][tid + h];
+        }
+        __syncthreads();
+    }
+    if (tid != 0) return;
+    /* The totals come out of the shared array, not out of sum and sq: those are THREAD 0's
+     * partials, which cover one channel in n. Read them back and the statistics are the segment's;
+     * read the locals and the variance is n times too small, so the standard deviation is the
+     * square root of n too large -- a 16-fold error at the model's 256 channels that still looks
+     * like a normalisation. `kept` is the exception: every thread walks the same rows, so its own
+     * copy is already the segment's count and needs no reduction to be right. */
+    const double total = sh[0][0], totsq = sh[1][0];
+    const uint32_t k = kept;
+    const double cnt = (double)k * (double)n;
+    const double mu = k > 0 ? total / cnt : 0.0;
+    float* o = stats + (size_t)s * kSgnStats;
+    o[0] = (float)mu;
+    o[1] = k > 0 ? 1.0f / sqrtf((float)(totsq / cnt - mu * mu) + eps) : 0.0f;
+    o[2] = (float)k;
+}
+
+__global__ __launch_bounds__(kThreads) void seg_groupnorm_apply_kernel(
+    const uint16_t* __restrict__ x, const int* __restrict__ cu, const int* __restrict__ mask,
+    const float* __restrict__ stats, const uint16_t* __restrict__ w, const uint16_t* __restrict__ b,
+    uint16_t* __restrict__ y, uint32_t n, uint32_t S, uint32_t rows, uint32_t x_ld, uint32_t y_ld) {
+    const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
+    if (c >= n) return;
+    const float wc = bf2f(w[c]), bc = bf2f(b[c]);
+    for (uint32_t r = blockIdx.y; r < rows; r += gridDim.y) {
+        /* The segments are few -- a sequence count -- so finding a row's is cheaper than a map. */
+        uint32_t s = 0;
+        while (s + 1 < S && (uint32_t)cu[s + 1] <= r) ++s;
+        const float* o = stats + (size_t)s * kSgnStats;
+        const bool on = !mask || mask[r] != 0;
+        y[(size_t)r * y_ld + c] =
+            (on && o[2] > 0.0f)
+                ? f32_to_bf16((bf2f(x[(size_t)r * x_ld + c]) - o[0]) * o[1] * wc + bc)
+                : (uint16_t)0;
+    }
+}
+
+struct SgnGeom {
+    const uint16_t *x = nullptr, *w = nullptr, *b = nullptr;
+    const int *cu = nullptr, *mask = nullptr;
+    uint16_t *y = nullptr;
+    uint32_t n = 0, S = 0, rows = 0, x_ld = 0, y_ld = 0;
+    float eps = 0.0f;
+    int64_t M = 0;
+};
+
+static inline int sgn_fill(const RadArgs* a, SgnGeom* g) {
+    const RadTensor *X = gen_opt(a, 0), *W = gen_opt(a, 1), *B = gen_opt(a, 2),
+                  *cu = gen_opt(a, 3), *mask = gen_opt(a, 4), *Y = gen_opt(a, 5);
+    if (!X || !W || !B || !cu || !Y) return RAD_E_INVAL;
+    int st = dt_bf16(X);
+    if (st != RAD_OK) return st;
+    st = dt_bf16(W);
+    if (st != RAD_OK) return st;
+    st = dt_bf16(B);
+    if (st != RAD_OK) return st;
+    st = dt_bf16(Y);
+    if (st != RAD_OK) return st;
+    if (mask && mask->dtype != RAD_I32) return RAD_E_DTYPE;
+    if (!gen_contig(W) || !gen_contig(B)) return RAD_E_STRIDE;
+    st = check_cu(cu);
+    if (st != RAD_OK) return st;
+    const long long n = gen_geti_or(a, "n", 0), M = gen_geti_or(a, "M", 0);
+    if (n <= 0 || M <= 0) return RAD_E_SHAPE;
+    g->M = M;
+    long long Mx = 0, Mw = 0, Mb = 0, My = 0;
+    g->x_ld = gen_rows_pitch(X, n, &Mx);
+    const long long w_ld = gen_rows_pitch(W, n, &Mw), b_ld = gen_rows_pitch(B, n, &Mb);
+    g->y_ld = gen_rows_pitch(Y, n, &My);
+    if (g->x_ld < 0 || w_ld < 0 || b_ld < 0 || g->y_ld < 0) return RAD_E_STRIDE;
+    if (gen_numel(W) < n || gen_numel(B) < n) return RAD_E_SHAPE;
+    if (My <= 0 || Mx < My) return RAD_E_SHAPE;
+    g->S = (uint32_t)(gen_numel(cu) - 1);
+    if (g->S == 0) return RAD_E_SHAPE;
+    g->n = (uint32_t)n;
+    g->rows = (uint32_t)My;
+    g->x = (const uint16_t*)gen_addr(X);
+    g->w = (const uint16_t*)gen_addr(W);
+    g->b = (const uint16_t*)gen_addr(B);
+    g->y = (uint16_t*)gen_addr(Y);
+    g->cu = (const int*)gen_addr(cu);
+    g->mask = mask ? (const int*)gen_addr(mask) : nullptr;
+    g->eps = (float)gen_getf(a, "eps", 1e-5);
+    /* No check of cu's VALUES here, and the reason is worth writing down: cu is a batch operand,
+     * so gen_addr is a device pointer, and reading it on the host at issue reads whatever the
+     * last transfer left there rather than this step's bounds. The kernel reads cu[s] and
+     * cu[s + 1] on the device, where they are this step's, and that is the only place the values
+     * are known. check_cu above is the structural half -- the dtype, the contiguity and the
+     * count -- and it needs no values. */
+    return RAD_OK;
+}
+
+/* The statistics, kSgnStats floats a segment. They cannot go in a row of y or x: the apply kernel
+ * reads them for every row and writes every row, so a block normalising row 0 would clobber the
+ * head of y that another block is still reading its statistics from.
+ *
+ * The hook runs at declare, on parameters alone, so it cannot see cu and so cannot know the
+ * segment count. It sizes for M segments instead: a segment of no rows contributes nothing to the
+ * statistics and no row to the output, so a segment count past the row count is a degenerate batch
+ * the launcher refuses rather than one the buffer silently overflows. */
+extern "C" int64_t gen_rad_seg_groupnorm_scratch(const RadArgs* a) {
+    const long long M = gen_geti_or(a, "M", 0);
+    return M > 0 ? (int64_t)M * kSgnStats * (int64_t)sizeof(float) : 0;
+}
+
+/* Both launches, in one place, returning what enc_status reads. GEN_TRY wraps its argument in
+ * parentheses and hipLaunchKernelGGL expands to a do-while, so a launch cannot go inside it. */
+static int sgn_launch(const SgnGeom& g, float* stats, hipStream_t stm) {
+    hipLaunchKernelGGL(seg_groupnorm_stats_kernel, dim3(1, g.S), dim3(kThreads), 0, stm, g.x, g.cu,
+                       g.mask, stats, g.n, g.eps, g.x_ld);
+    if (hipGetLastError() != hipSuccess) return -4;
+    hipLaunchKernelGGL(seg_groupnorm_apply_kernel, row_grid((int)g.n, (int)g.rows), dim3(kThreads),
+                       0, stm, g.x, g.cu, g.mask, stats, g.w, g.b, g.y, g.n, g.S, g.rows, g.x_ld,
+                       g.y_ld);
+    return hip_rc();
+}
+
+extern "C" int gen_rad_seg_groupnorm(const RadArgs* a, RadStream s) {
+    SgnGeom g;
+    const int st = sgn_fill(a, &g);
+    if (st != RAD_OK) return GEN_NO(st);
+    if (!a->scratch || a->scratch_bytes < (int64_t)g.S * kSgnStats * (int64_t)sizeof(float))
+        return GEN_NO(RAD_E_SCRATCH);
+    return enc_status(sgn_launch(g, (float*)a->scratch, (hipStream_t)s));
 }

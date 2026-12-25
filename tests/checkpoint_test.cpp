@@ -8,6 +8,7 @@
  */
 #include "rad_test.h"
 #include "gguf_writer.h"
+#include "build/rad_build.h"
 #include "format/checkpoint.h"
 #include "format/encoding.h"
 #include "format/recipe.h"
@@ -21,12 +22,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <set>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
@@ -44,9 +47,11 @@ struct T {
  * another case wrote. */
 std::string fresh_dir() { return radtest::make_tmp_dir("ckpt"); }
 
-/* One safetensors file holding `ts`, in order. */
-void write_shard(const std::string& path, const std::vector<T>& ts) {
+/* One safetensors file holding `ts`, in order, with `metadata` (a JSON object) if given. */
+void write_shard(const std::string& path, const std::vector<T>& ts,
+                 const std::string& metadata = "") {
     std::string hdr = "{";
+    if (!metadata.empty()) hdr += "\"__metadata__\":" + metadata + (ts.empty() ? "" : ",");
     uint64_t off = 0;
     for (size_t i = 0; i < ts.size(); ++i) {
         std::string shape;
@@ -651,6 +656,19 @@ TEST(alternatives_take_the_first_tensor_present) {
     expect_resolve_fail(ck, prog, "need", "missing", RAD_E_NOTFOUND);
     expect_resolve_fail(ck, prog, "need", nullptr, RAD_E_NOTFOUND, true);
     expect_resolve_fail(ck, prog, "unmapped", nullptr, RAD_E_NOTFOUND);
+}
+
+TEST(relicy2k_dispatch_requires_the_exact_qwen3_architecture) {
+    for (bool relic : {false, true}) {
+        const std::string dir = fresh_dir();
+        write_file(dir + "/config.json", relic
+            ? R"({"model_type":"qwen3","architectures":["Y2kSwaForCausalLM"]})"
+            : R"({"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]})");
+        write_shard(dir + "/model.safetensors", {bf16("a.weight", {2, 3}, 0.0f)});
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        CHECK_EQ(ck.meta().arch, std::string(relic ? "relicy2k" : "qwen3"));
+    }
 }
 
 TEST(qwen3_retrieval_modules_preserve_task_and_namespaced_metadata) {
@@ -2847,7 +2865,8 @@ TEST(a_qwen4exp_gguf_regroups_its_tiled_value_heads) {
     }
 
     /* A K-quant ssm_out (Hv = 8 heads of 32 columns under one 256-wide super-block a row) cannot
-     * move a head's columns as bytes: refused, not re-quantised. */
+     * move a head's columns as bytes: where no decoder reads the type (q2_K here) it is refused,
+     * not re-quantised. A type with a decoder is read as f32 (the next case). */
     const std::vector<GKv> kkvs = {
         { "general.architecture", 8, 0, { "qwen4exp" } },
         { "qwen4exp.block_count", 4, 1, {} },
@@ -2859,12 +2878,424 @@ TEST(a_qwen4exp_gguf_regroups_its_tiled_value_heads) {
         { "qwen4exp.ssm.state_size", 4, (double)dk, {} },
         { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4 } },
     };
-    GTensor kout{ "blk.0.ssm_out.weight", 12, { 256, (uint64_t)H }, {} };
-    kout.bytes.assign((size_t)(H * 144), 0);
-    const std::string kpath = fresh_dir() + "/qwen4exp-vheads-q4k.gguf";
-    write_gguf(kpath, kkvs, { kout });
+    if (!lq::ggml::dequant_of(10)) {
+        GTensor kout{ "blk.0.ssm_out.weight", 10, { 256, (uint64_t)H }, {} };
+        kout.bytes.assign((size_t)(H * 84), 0);
+        const std::string kpath = fresh_dir() + "/qwen4exp-vheads-q2k.gguf";
+        write_gguf(kpath, kkvs, { kout });
+        Checkpoint ck2;
+        CHECK_EQ(ck2.open(kpath), (int)RAD_E_FORMAT);
+    }
+}
+
+/* Most Q4_K_M .. Q6_K files of Qwen4-35B-A3B store ssm_out as q4_K, q5_K or q6_K, whose 256-value
+ * blocks span two 128-wide value heads that are not neighbours in the grouped order. Its columns
+ * cannot move as bytes, so the tensor is decoded exactly (llama.cpp's dequantize_row) and its heads
+ * are moved in f32: the weight reaches the recipe as f32, whose rule encodes it as for any f32
+ * weight. Hk = 2, Hv = 4 (R = 2), 128-wide heads: grouped head h holds GGUF head (h % R) * Hk +
+ * h / R's decoded values. */
+TEST(a_qwen4exp_gguf_decodes_an_ssm_out_whose_blocks_span_heads) {
+    const int64_t hk = 2, hv = 4, R = 2, dk = 128, dv = 128, H = 64;
+    const int64_t inner = hv * dv, conv = 2 * hk * dk + inner;
+    auto fill = [](GTensor* t, size_t n, uint32_t seed) {
+        t->bytes.resize(n);
+        for (size_t i = 0; i < n; ++i) t->bytes[i] = (uint8_t)(i * 131u + seed * 17u + (i >> 8));
+    };
+    auto q8 = [&](const std::string& name, int64_t rows, int64_t cols, uint32_t seed) {
+        GTensor t{ name, 8, { (uint64_t)cols, (uint64_t)rows }, {} };
+        fill(&t, (size_t)(rows * cols / 32 * 34), seed);
+        return t;
+    };
+    auto f32 = [&](const std::string& name, std::vector<uint64_t> ne, uint32_t seed) {
+        GTensor t{ name, 0, ne, {} };
+        size_t n = 1;
+        for (uint64_t d : ne) n *= (size_t)d;
+        fill(&t, n * 4, seed);
+        return t;
+    };
+    const std::vector<GKv> kvs = {
+        { "general.architecture", 8, 0, { "qwen4exp" } },
+        { "qwen4exp.block_count", 4, 1, {} },
+        { "qwen4exp.embedding_length", 4, (double)H, {} },
+        { "qwen4exp.vocab_size", 4, 4, {} },
+        { "qwen4exp.ssm.group_count", 4, (double)hk, {} },
+        { "qwen4exp.ssm.time_step_rank", 4, (double)hv, {} },
+        { "qwen4exp.ssm.inner_size", 4, (double)inner, {} },
+        { "qwen4exp.ssm.state_size", 4, (double)dk, {} },
+        { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4 } },
+    };
+    for (const uint32_t type : { 12u, 14u }) {
+        std::vector<GTensor> ts = {
+            q8("blk.0.attn_qkv.weight", conv, H, 1),
+            q8("blk.0.attn_gate.weight", inner, H, 2),
+            k_blocks("blk.0.ssm_out.weight", type, H, inner, 3),
+            f32("blk.0.ssm_alpha.weight", { (uint64_t)H, (uint64_t)hv }, 4),
+            f32("blk.0.ssm_beta.weight", { (uint64_t)H, (uint64_t)hv }, 5),
+            f32("blk.0.ssm_conv1d.weight", { 4, (uint64_t)conv }, 6),
+            f32("blk.0.ssm_dt.bias", { (uint64_t)hv }, 7),
+            f32("blk.0.ssm_a", { (uint64_t)hv }, 8),
+        };
+        for (int64_t i = 0; i < hv; ++i) {
+            const float v = -1.0f - (float)i;
+            std::memcpy(ts.back().bytes.data() + i * 4, &v, 4);
+        }
+        const std::string path = fresh_dir() + "/qwen4exp-kquant-out.gguf";
+        write_gguf(path, kvs, ts);
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(path), RAD_OK);
+        const SrcTensor* t = ck.find("blk.0.ssm_out.weight");
+        REQUIRE(t != nullptr);
+        CHECK_EQ(t->rad_dtype, (uint32_t)RAD_F32);
+        REQUIRE_EQ(t->bytes, H * inner * 4);
+        CHECK(t->shape == std::vector<int64_t>({ H, inner }));
+        const lq::ggml::DequantFn dq = lq::ggml::dequant_of(type);
+        REQUIRE(dq != nullptr);
+        const int64_t rb = inner / 256 * (type == 12 ? 144 : 210);
+        std::vector<float> row((size_t)inner);
+        int bad = 0;
+        for (int64_t r = 0; r < H; ++r) {
+            dq(ts[2].bytes.data() + r * rb, row.data(), inner);
+            for (int64_t h = 0; h < hv; ++h) {
+                const int64_t p = (h % R) * hk + h / R;
+                bad += std::memcmp((const float*)t->data + r * inner + h * dv, row.data() + p * dv,
+                                   (size_t)dv * sizeof(float)) != 0;
+            }
+        }
+        CHECK_EQ(bad, 0);
+    }
+}
+
+/* Newer llama.cpp files fuse what reads one input into one weight: attn_qkv_gate = [q|k|v|z],
+ * ssm_beta_alpha = [beta|alpha] and hc_{attn,ffn}_down_inject = [down|inject]. The plugin reads the
+ * separate names an older file spells, so the same layer written both ways must open as the same
+ * tensors, byte for byte (the fused one's value heads regrouped as the separate ones are). Hk = 2,
+ * Hv = 6, 32-wide heads; Q8_0 rows for the projections, F32 for the rest, a hyper-connection of
+ * 3 low-rank rows and 2 inject rows. */
+TEST(a_qwen4exp_gguf_fused_projections_open_as_the_separate_ones) {
+    const int64_t hk = 2, hv = 6, dk = 32, dv = 32, H = 64, lowrank = 3, hc = 2;
+    const int64_t inner = hv * dv, conv = 2 * hk * dk + inner;
+    auto fill = [](GTensor* t, size_t n, uint32_t seed) {
+        t->bytes.resize(n);
+        for (size_t i = 0; i < n; ++i) t->bytes[i] = (uint8_t)(i * 131u + seed * 17u + (i >> 8));
+    };
+    auto q8 = [&](const std::string& name, int64_t rows, int64_t cols, uint32_t seed) {
+        GTensor t{ name, 8, { (uint64_t)cols, (uint64_t)rows }, {} };
+        fill(&t, (size_t)(rows * cols / 32 * 34), seed);
+        return t;
+    };
+    auto f32 = [&](const std::string& name, std::vector<uint64_t> ne, uint32_t seed) {
+        GTensor t{ name, 0, ne, {} };
+        size_t n = 1;
+        for (uint64_t d : ne) n *= (size_t)d;
+        fill(&t, n * 4, seed);
+        return t;
+    };
+    /* rows of `a` then rows of `b` as one tensor named `name` (same row width and type). */
+    auto fuse = [&](const std::string& name, const GTensor& a, const GTensor& b) {
+        GTensor t = a;
+        t.name = name;
+        t.ne[1] += b.ne[1];
+        t.bytes.insert(t.bytes.end(), b.bytes.begin(), b.bytes.end());
+        return t;
+    };
+    const GTensor qkv = q8("blk.0.attn_qkv.weight", conv, H, 1), gate = q8("blk.0.attn_gate.weight", inner, H, 2),
+                  beta = f32("blk.0.ssm_beta.weight", { (uint64_t)H, (uint64_t)hv }, 5),
+                  alpha = f32("blk.0.ssm_alpha.weight", { (uint64_t)H, (uint64_t)hv }, 4);
+    const GTensor adn = f32("blk.0.hc_attn_down.weight", { 128, (uint64_t)lowrank }, 10),
+                  ain = f32("blk.0.hc_attn_inject.weight", { 128, (uint64_t)hc }, 11),
+                  fdn = f32("blk.0.hc_ffn_down.weight", { 128, (uint64_t)lowrank }, 12),
+                  fin = f32("blk.0.hc_ffn_inject.weight", { 128, (uint64_t)hc }, 13);
+    std::vector<GTensor> rest = {
+        q8("blk.0.ssm_out.weight", H, inner, 3),
+        f32("blk.0.ssm_conv1d.weight", { 4, (uint64_t)conv }, 6),
+        f32("blk.0.ssm_dt.bias", { (uint64_t)hv }, 7),
+        f32("blk.0.ssm_a", { (uint64_t)hv }, 8),
+    };
+    for (int64_t i = 0; i < hv; ++i) {                 /* -exp(A_log): every entry negative */
+        const float v = -1.0f - (float)i;
+        std::memcpy(rest.back().bytes.data() + i * 4, &v, 4);
+    }
+    auto kvs_of = [&](int64_t block_count, int64_t nextn) {
+        std::vector<GKv> kvs = {
+            { "general.architecture", 8, 0, { "qwen4exp" } },
+            { "qwen4exp.block_count", 4, (double)block_count, {} },
+            { "qwen4exp.embedding_length", 4, (double)H, {} },
+            { "qwen4exp.vocab_size", 4, 4, {} },
+            { "qwen4exp.ssm.group_count", 4, (double)hk, {} },
+            { "qwen4exp.ssm.time_step_rank", 4, (double)hv, {} },
+            { "qwen4exp.ssm.inner_size", 4, (double)inner, {} },
+            { "qwen4exp.ssm.state_size", 4, (double)dk, {} },
+            { "qwen4exp.hyper_connection.count", 4, (double)hc, {} },
+            { "qwen4exp.hyper_connection.low_rank", 4, (double)lowrank, {} },
+            { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4 } },
+        };
+        if (nextn) kvs.push_back({ "qwen4exp.nextn_predict_layers", 4, (double)nextn, {} });
+        return kvs;
+    };
+    std::vector<GTensor> sep = rest, fused = rest;
+    for (const GTensor* t : { &qkv, &gate, &beta, &alpha, &adn, &ain, &fdn, &fin }) sep.push_back(*t);
+    fused.push_back(fuse("blk.0.attn_qkv_gate.weight", qkv, gate));
+    fused.push_back(fuse("blk.0.ssm_beta_alpha.weight", beta, alpha));
+    fused.push_back(fuse("blk.0.hc_attn_down_inject.weight", adn, ain));
+    fused.push_back(fuse("blk.0.hc_ffn_down_inject.weight", fdn, fin));
+    const std::string dir = fresh_dir();
+    write_gguf(dir + "/sep.gguf", kvs_of(1, 0), sep);
+    write_gguf(dir + "/fused.gguf", kvs_of(1, 0), fused);
+    Checkpoint a, b;
+    REQUIRE_EQ(a.open(dir + "/sep.gguf"), RAD_OK);
+    REQUIRE_EQ(b.open(dir + "/fused.gguf"), RAD_OK);
+    for (const GTensor* g : { &qkv, &gate, &beta, &alpha, &adn, &ain, &fdn, &fin }) {
+        const SrcTensor* x = a.find(g->name);
+        const SrcTensor* y = b.find(g->name);
+        REQUIRE(x != nullptr);
+        REQUIRE(y != nullptr);
+        CHECK_EQ(y->ggml, x->ggml);
+        CHECK_EQ(y->rad_dtype, x->rad_dtype);
+        CHECK(y->shape == x->shape);
+        REQUIRE_EQ(y->bytes, x->bytes);
+        CHECK(std::memcmp(y->data, x->data, (size_t)x->bytes) == 0);
+    }
+    /* The regroup moved something (the check above is not two untouched copies), and the fused
+     * names are gone. */
+    CHECK(std::memcmp(b.find("blk.0.attn_gate.weight")->data, gate.bytes.data(), gate.bytes.size()) != 0);
+    for (const char* n : { "blk.0.attn_qkv_gate.weight", "blk.0.ssm_beta_alpha.weight",
+                           "blk.0.hc_attn_down_inject.weight", "blk.0.hc_ffn_down_inject.weight" })
+        CHECK(b.find(n) == nullptr);
+    CHECK(b.find("blk.0.ssm_a_log") != nullptr);
+
+    /* A layer that spells a fused weight and one of its parts is refused. */
+    {
+        std::vector<GTensor> both = fused;
+        both.push_back(gate);
+        write_gguf(dir + "/both.gguf", kvs_of(1, 0), both);
+        Checkpoint c;
+        CHECK_EQ(c.open(dir + "/both.gguf"), (int)RAD_E_FORMAT);
+    }
+    /* A down_inject whose rows are not low_rank + count is refused, not cut somewhere. */
+    {
+        std::vector<GTensor> bad = rest;
+        bad.push_back(f32("blk.0.hc_attn_down_inject.weight", { 128, (uint64_t)(lowrank + hc + 1) }, 14));
+        write_gguf(dir + "/badhc.gguf", kvs_of(1, 0), bad);
+        Checkpoint c;
+        CHECK_EQ(c.open(dir + "/badhc.gguf"), (int)RAD_E_FORMAT);
+    }
+    /* llama.cpp counts the MTP block in block_count: nextn_predict_layers blocks after the trunk. */
+    {
+        write_gguf(dir + "/mtp.gguf", kvs_of(2, 1), fused);
+        Checkpoint c;
+        REQUIRE_EQ(c.open(dir + "/mtp.gguf"), RAD_OK);
+        CHECK_EQ(c.meta().m.n_layers, (int64_t)1);
+        write_gguf(dir + "/notrunk.gguf", kvs_of(2, 2), fused);
+        Checkpoint d;
+        CHECK_EQ(d.open(dir + "/notrunk.gguf"), (int)RAD_E_FORMAT);
+    }
+}
+
+/* llama.cpp's Qwen4-35B-A3B file states no make_ngram_vocab_size_divisible_by (the reference pads
+ * the hashed vocabulary to 512), so the plugin's default of 128 declared a table of other rows than
+ * the file's. The divisor is the smallest power of two from 128 that pads the heads' total (the last
+ * offset plus its size) to exactly the table's rows; a table no divisor explains stays at 128, and
+ * a stated divisor wins. */
+TEST(a_qwen4exp_gguf_ngram_divisor_follows_its_table) {
+    const std::vector<GKv> base = {
+        { "general.architecture", 8, 0, { "qwen4exp" } },
+        { "qwen4exp.block_count", 4, 1, {} },
+        { "qwen4exp.embedding_length", 4, 64, {} },
+        { "qwen4exp.vocab_size", 4, 4, {} },
+        { "qwen4exp.ssm.group_count", 4, 2, {} },
+        { "qwen4exp.ssm.time_step_rank", 4, 2, {} },
+        { "qwen4exp.ssm.inner_size", 4, 64, {} },
+        { "qwen4exp.ssm.state_size", 4, 32, {} },
+        { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4 } },
+        { "qwen4exp.ple.head_vocab_sizes", 9, 0, {}, { 100, 1000 } },
+        { "qwen4exp.ple.head_offsets", 9, 0, {}, { 0, 100 } },
+    };
+    auto table = [](int64_t rows) {
+        GTensor t{ "per_layer_token_embd.weight", 0, { 8, (uint64_t)rows }, {} };
+        t.bytes.assign((size_t)(rows * 8 * 4), 0);
+        return t;
+    };
+    auto divisor = [&](int64_t rows, int64_t stated, int* rc) {
+        std::vector<GKv> kvs = base;
+        if (stated) kvs.push_back({ "qwen4exp.make_ngram_vocab_size_divisible_by", 4, (double)stated, {} });
+        const std::string path = fresh_dir() + "/qwen4exp-ngram.gguf";
+        write_gguf(path, kvs, { table(rows) });
+        Checkpoint ck;
+        *rc = ck.open(path);
+        const char* v = *rc == RAD_OK ? ck.meta().get("qwen4exp.make_ngram_vocab_size_divisible_by") : nullptr;
+        return std::string(v ? v : "");
+    };
+    int rc = 0;
+    /* heads total 1100: 128 pads it to 1152, 256 to 1280, 512 to 1536 */
+    CHECK_EQ(divisor(1536, 0, &rc), std::string("512"));
+    CHECK_EQ(rc, (int)RAD_OK);
+    CHECK_EQ(divisor(1280, 0, &rc), std::string("256"));
+    CHECK_EQ(divisor(1152, 0, &rc), std::string("128"));
+    CHECK_EQ(divisor(1536, 512, &rc), std::string("512"));
+    /* no divisor explains 1664 rows: 128 stands, and the table (a multiple of 128) is accepted */
+    CHECK_EQ(divisor(1664, 0, &rc), std::string("128"));
+    CHECK_EQ(rc, (int)RAD_OK);
+    /* a stated divisor the table does not follow is still refused */
+    divisor(1664, 512, &rc);
+    CHECK_EQ(rc, (int)RAD_E_FORMAT);
+}
+
+/* A GGUF split (gguf-split's <prefix>-0000N-of-0000M.gguf) given by its first part reads every
+ * part's tensors as one checkpoint. What would leave a tensor out or read one twice is refused
+ * with one error line: a missing part, a later part named, a part whose split keys disagree, a
+ * tensor in two parts, a total other than split.tensors.count. */
+namespace {
+
+/* The split keys as gguf-split writes them: split.no and split.count u16, split.tensors.count
+ * i32. */
+std::vector<GKv> split_kvs(std::vector<GKv> kvs, int no, int count, int total) {
+    kvs.push_back({ "split.no", 2, (double)no, {} });
+    kvs.push_back({ "split.count", 2, (double)count, {} });
+    kvs.push_back({ "split.tensors.count", 5, (double)total, {} });
+    return kvs;
+}
+
+std::string part_name(int no, int count) {
+    char b[64];
+    std::snprintf(b, sizeof b, "/m-%05d-of-%05d.gguf", no, count);
+    return b;
+}
+
+/* parts[i]'s tensors as part i + 1 in `dir`, the first part with llama_kvs; split.tensors.count
+ * states `total`, by default the tensors written. Returns the first part's path. */
+std::string write_split(const std::string& dir, const std::vector<std::vector<GTensor>>& parts,
+                        int total = -1) {
+    if (total < 0) {
+        total = 0;
+        for (const auto& p : parts) total += (int)p.size();
+    }
+    const int m = (int)parts.size();
+    for (int i = 0; i < m; ++i)
+        write_gguf(dir + part_name(i + 1, m),
+                   split_kvs(i ? std::vector<GKv>{} : llama_kvs(0), i, m, total), parts[i]);
+    return dir + part_name(1, m);
+}
+
+/* A [2, 4] F32 tensor whose element i is tag + i. */
+GTensor tagged(const char* name, float tag) {
+    GTensor t{ name, 0, { 4, 2 }, {} };
+    for (int i = 0; i < 8; ++i) {
+        const float v = tag + (float)i;
+        const uint8_t* b = (const uint8_t*)&v;
+        t.bytes.insert(t.bytes.end(), b, b + 4);
+    }
+    return t;
+}
+
+int error_lines(const std::string& log) {
+    int n = 0;
+    std::istringstream in(log);
+    for (std::string line; std::getline(in, line);) n += line.starts_with("E ");
+    return n;
+}
+
+}  /* namespace */
+
+TEST(a_gguf_split_reads_every_part_from_the_first) {
+    const std::string dir = fresh_dir();
+    /* The first part holds the metadata alone, as gguf-split --no-tensor-first-split writes. */
+    const std::string first = write_split(dir, { {}, { tagged("t.a", 0), tagged("t.b", 100) },
+                                                 { tagged("t.c", 200) } });
+    Checkpoint ck;
+    int rc = RAD_E_INVAL;
+    const std::string log = stderr_of([&] { rc = ck.open(first); });
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK(ck.is_gguf());
+    CHECK_EQ(ck.dir(), dir);
+    CHECK_EQ(ck.meta().arch, std::string("llama"));
+    CHECK_EQ(ck.meta().m.n_layers, (int64_t)3);
+    CHECK_EQ(ck.tensors().size(), (size_t)3);
+    const struct { const char* name; float tag; } want[] = {
+        { "t.a", 0 }, { "t.b", 100 }, { "t.c", 200 } };
+    for (const auto& w : want) {
+        const SrcTensor* t = ck.find(w.name);
+        REQUIRE(t != nullptr);
+        CHECK(t->shape == std::vector<int64_t>({ 2, 4 }));
+        CHECK_EQ(t->bytes, (int64_t)32);
+        CHECK_EQ(((const float*)t->data)[5], w.tag + 5);
+    }
+    CHECK(has(log, first + ": a 3-part GGUF split, read as one checkpoint of 3 tensors: "
+                   "m-00001-of-00003.gguf (0), m-00002-of-00003.gguf (2), "
+                   "m-00003-of-00003.gguf (1)"));
+    CHECK_EQ(error_lines(log), 0);
+
+    /* The first part may hold tensors too. */
+    const std::string dir2 = fresh_dir();
     Checkpoint ck2;
-    CHECK_EQ(ck2.open(kpath), (int)RAD_E_FORMAT);
+    REQUIRE_EQ(ck2.open(write_split(dir2, { { tagged("t.a", 0) }, { tagged("t.b", 100) } })),
+               RAD_OK);
+    CHECK_EQ(ck2.tensors().size(), (size_t)2);
+    CHECK(ck2.find("t.a") != nullptr && ck2.find("t.b") != nullptr);
+}
+
+TEST(a_gguf_split_that_would_lose_or_repeat_a_tensor_is_refused) {
+    auto refused = [](const std::string& path, int want, const std::string& says) {
+        Checkpoint ck;
+        int rc = RAD_OK;
+        const std::string log = stderr_of([&] { rc = ck.open(path); });
+        CHECK_EQ(rc, want);
+        CHECK(has(log, says));
+        CHECK_EQ(error_lines(log), 1);
+    };
+    const std::vector<std::vector<GTensor>> three = {
+        { tagged("t.a", 0) }, { tagged("t.b", 100) }, { tagged("t.c", 200) } };
+    {   /* A part missing. */
+        const std::string dir = fresh_dir();
+        const std::string first = write_split(dir, three);
+        std::remove((dir + part_name(2, 3)).c_str());
+        refused(first, RAD_E_NOTFOUND, "part 2 of this 3-part GGUF split, " + dir +
+                                           part_name(2, 3) + ", is missing");
+    }
+    {   /* A later part named: the first is named back. */
+        const std::string dir = fresh_dir();
+        const std::string first = write_split(dir, three);
+        refused(dir + part_name(2, 3), RAD_E_INVAL,
+                "is part 2 of a 3-part GGUF split; give its first part, " + first);
+    }
+    {   /* A part whose split.count disagrees with the first's. */
+        const std::string dir = fresh_dir();
+        const std::string first = write_split(dir, three);
+        write_gguf(dir + part_name(2, 3), split_kvs({}, 1, 4, 3), { tagged("t.b", 100) });
+        refused(first, RAD_E_FORMAT, "split.no 1, split.count 4 and split.tensors.count 3, but "
+                                     "as part 2 of " + first);
+    }
+    {   /* split.tensors.count other than the parts hold. */
+        const std::string dir = fresh_dir();
+        const std::string first = write_split(dir, three, 4);
+        refused(first, RAD_E_FORMAT,
+                "split.tensors.count is 4, but the 3 parts of its GGUF split hold 3 tensors");
+    }
+    {   /* A tensor in two parts. */
+        const std::string dir = fresh_dir();
+        const std::string first = write_split(
+            dir, { { tagged("t.a", 0) }, { tagged("t.b", 100) }, { tagged("t.b", 300) } });
+        refused(first, RAD_E_FORMAT, "'t.b' is also in " + dir + part_name(2, 3));
+    }
+}
+
+/* A GGUF that is no split, or a split of one part (split.count 1), is read alone as before. */
+TEST(a_gguf_that_is_no_split_is_read_alone) {
+    const std::string dir = fresh_dir();
+    write_gguf(dir + "/m.gguf", llama_kvs(0), { tagged("t.a", 0), tagged("t.b", 100) });
+    write_gguf(dir + part_name(1, 1), split_kvs(llama_kvs(0), 0, 1, 2),
+               { tagged("t.a", 0), tagged("t.b", 100) });
+    for (const std::string& path : { dir + "/m.gguf", dir + part_name(1, 1) }) {
+        Checkpoint ck;
+        int rc = RAD_E_INVAL;
+        const std::string log = stderr_of([&] { rc = ck.open(path); });
+        REQUIRE_EQ(rc, RAD_OK);
+        CHECK_EQ(ck.tensors().size(), (size_t)2);
+        const SrcTensor* b = ck.find("t.b");
+        REQUIRE(b != nullptr);
+        CHECK_EQ(((const float*)b->data)[3], 103.0f);
+        CHECK(!has(log, "GGUF split"));
+        CHECK_EQ(error_lines(log), 0);
+    }
 }
 
 TEST(hyv3_gguf_metadata_normalizes_architecture_and_config_fields) {
@@ -2918,6 +3349,137 @@ TEST(hyv3_gguf_metadata_normalizes_architecture_and_config_fields) {
     CHECK_EQ(std::string(ck.meta().get("num_experts")), std::string("4"));
     CHECK_EQ(std::string(ck.meta().get("num_experts_per_tok")), std::string("2"));
     CHECK_EQ(ck.meta().get("router_scaling_factor") != nullptr, true);
+
+    /* Split with every tensor in the second part: the keys read from tensors find them there. */
+    const std::string sdir = fresh_dir();
+    write_gguf(sdir + part_name(1, 2), split_kvs(kvs, 0, 2, 6), {});
+    write_gguf(sdir + part_name(2, 2), split_kvs({}, 1, 2, 6),
+               { f32("token_embd.weight", {4, 4}), f32("blk.0.attn_q_norm.weight", {2}),
+                 f32("blk.0.attn_k_norm.weight", {2}), f32("blk.0.ffn_gate.weight", {4, 4}),
+                 f32("blk.1.ffn_gate_inp.weight", {4, 4}), f32("blk.1.exp_probs_b", {4}) });
+    Checkpoint sk;
+    REQUIRE_EQ(sk.open(sdir + part_name(1, 2)), RAD_OK);
+    CHECK_EQ(sk.meta().m.n_vocab, (int64_t)4);
+    CHECK_EQ(std::string(sk.meta().get("qk_norm")), std::string("1"));
+    CHECK_EQ(std::string(sk.meta().get("moe_router_enable_expert_bias")), std::string("1"));
+    CHECK_EQ(std::string(sk.meta().get("first_k_dense_replace")), std::string("1"));
+}
+
+namespace rad {
+struct GenSampling;
+/* core/engine_priv.h: the order the engine takes a request's default sampling in. */
+SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool container,
+                                         const Config& cfg, GenSampling* stated,
+                                         std::string* source);
+}  /* namespace rad */
+
+/* A GGUF's general.sampling.* (llama.cpp's spelling of generation_config.json) becomes the
+ * generation.* metadata a converted checkpoint carries, so a request that sends no sampler fields
+ * is served the model's own sampling; a sidecar and the flags still override it. A key with no
+ * generation.* field is named as not applied. */
+TEST(a_gguf_states_its_sampling_as_a_checkpoint_does) {
+    const std::string dir = fresh_dir();
+    std::vector<GKv> kvs = llama_kvs(-1);
+    kvs.push_back({ "general.sampling.temp", 6, 1.0, {} });
+    kvs.push_back({ "general.sampling.top_k", 5, 20, {} });
+    kvs.push_back({ "general.sampling.top_p", 6, 0.95, {} });
+    kvs.push_back({ "general.sampling.penalty_repeat", 6, 1.05, {} });
+    kvs.push_back({ "general.sampling.mirostat", 5, 0, {} });
+    REQUIRE(write_gguf(dir + "/m.gguf", kvs, {}));
+    const Log was = log_level();
+    log_set_level(Log::Info);
+    Checkpoint ck;
+    int rc = -1;
+    const std::string log = stderr_of([&] { rc = ck.open(dir + "/m.gguf"); });
+    REQUIRE_EQ(rc, RAD_OK);
+    auto gen = [](const Checkpoint& c, const char* k) {
+        const char* v = c.meta().get(std::string("generation.") + k);
+        return v ? std::string(v) : std::string("(none)");
+    };
+    CHECK_EQ(gen(ck, "temperature"), std::string("1"));
+    CHECK_EQ(gen(ck, "top_k"), std::string("20"));
+    CHECK_EQ(gen(ck, "top_p"), std::string("0.95"));
+    CHECK_EQ(gen(ck, "min_p"), std::string("(none)"));
+    CHECK(log.find(dir + "/m.gguf: sampling defaults from its general.sampling.*: temperature 1, "
+                   "top_k 20, top_p 0.95") != std::string::npos);
+    CHECK(log.find("general.sampling.penalty_repeat = 1.05 is not applied") != std::string::npos);
+    CHECK(log.find("general.sampling.mirostat = 0 is not applied") != std::string::npos);
+
+    /* The engine's resolution, unchanged: the GGUF's values, then a sidecar used whole, then a
+     * flag field by field. */
+    Config cfg;
+    cfg.model = dir + "/m.gguf";
+    SamplingParams sp;
+    const std::string line = stderr_of([&] {
+        sp = resolve_sampling_defaults(ck.meta().m, false, cfg, nullptr, nullptr); });
+    CHECK_NEAR(sp.temp, 1.0, 1e-6);
+    CHECK_EQ(sp.top_k, 20);
+    CHECK_NEAR(sp.top_p, 0.95, 1e-6);
+    CHECK_NEAR(sp.min_p, 0.0, 1e-6);
+    CHECK(line.find("temperature 1.00, top_k 20, top_p 0.95, min_p 0.00 (from the checkpoint)") !=
+          std::string::npos);
+    write_file(dir + "/m.generation.json", R"({"top_k": 40})");
+    cfg.sample_temp = 0.6f;
+    stderr_of([&] { sp = resolve_sampling_defaults(ck.meta().m, false, cfg, nullptr, nullptr); });
+    CHECK_NEAR(sp.temp, 0.6, 1e-6);
+    CHECK_EQ(sp.top_k, 40);
+    CHECK_NEAR(sp.top_p, 1.0, 1e-6);
+
+    /* None stated, none carried. llama.cpp's temp <= 0 (greedy) and top_k <= 0 (off) are this
+     * sampler's 0; a value that is not a number is named, not taken. */
+    REQUIRE(write_gguf(dir + "/plain.gguf", llama_kvs(-1), {}));
+    Checkpoint plain;
+    REQUIRE_EQ(plain.open(dir + "/plain.gguf"), RAD_OK);
+    for (const char* k : { "temperature", "top_k", "top_p", "min_p" })
+        CHECK_EQ(gen(plain, k), std::string("(none)"));
+    std::vector<GKv> odd = llama_kvs(-1);
+    odd.push_back({ "general.sampling.temp", 6, -1.0, {} });
+    odd.push_back({ "general.sampling.top_k", 5, -1, {} });
+    odd.push_back({ "general.sampling.min_p", 8, 0, { "0.05" } });
+    REQUIRE(write_gguf(dir + "/odd.gguf", odd, {}));
+    Checkpoint oc;
+    const std::string olog = stderr_of([&] { rc = oc.open(dir + "/odd.gguf"); });
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(gen(oc, "temperature"), std::string("0"));
+    CHECK_EQ(gen(oc, "top_k"), std::string("0"));
+    CHECK_EQ(gen(oc, "min_p"), std::string("(none)"));
+    CHECK(olog.find("general.sampling.min_p = 0.05 is not applied: not a number") !=
+          std::string::npos);
+    log_set_level(was);
+}
+
+/* rad-convert names the GGUF keys nothing read: not looked up by the reader, and not found by a
+ * plugin's rad_meta_get* in the copy the reader passes on. Grouped by prefix, in file order. */
+TEST(a_gguf_names_the_keys_nothing_read) {
+    const std::string dir = fresh_dir();
+    std::vector<GKv> kvs = llama_kvs(-1);
+    kvs.push_back({ "general.license", 8, 0, { "apache-2.0" } });
+    kvs.push_back({ "general.tags", 9, 0, { "text-generation", "moe" } });
+    kvs.push_back({ "quantize.imatrix.file", 8, 0, { "imatrix.gguf" } });
+    kvs.push_back({ "general.sampling.mirostat", 5, 2, {} });
+    kvs.push_back({ "loose", 8, 0, { "x" } });
+    REQUIRE(write_gguf(dir + "/m.gguf", kvs, {}));
+    Checkpoint ck;
+    int rc = -1;
+    stderr_of([&] { rc = ck.open(dir + "/m.gguf"); });
+    REQUIRE_EQ(rc, RAD_OK);
+    std::set<std::string> reads;
+    meta_record_reads(&reads);
+    CHECK_EQ(std::string(rad_meta_gets(&ck.meta().m, "general.license", "")),
+             std::string("apache-2.0"));
+    CHECK(rad_meta_gets(&ck.meta().m, "no.such.key", nullptr) == nullptr);
+    meta_record_reads(nullptr);
+    rad_meta_gets(&ck.meta().m, "general.tags", nullptr);   /* not recorded */
+    CHECK(reads == std::set<std::string>{ "general.license" });
+    size_t n = 0;
+    CHECK_EQ(ck.gguf().unread_summary(reads, &n),
+             std::string("general: tags; quantize.imatrix: file; general.sampling: mirostat; "
+                         "loose"));
+    CHECK_EQ(n, (size_t)4);
+    CHECK_EQ(ck.gguf().unread_summary({}, &n),
+             std::string("general: license, tags; quantize.imatrix: file; "
+                         "general.sampling: mirostat; loose"));
+    CHECK_EQ(n, (size_t)5);
 }
 
 /* ================================================================== a diffusers pipeline
@@ -4124,6 +4686,12 @@ TEST(ggml_native_dequant_equals_the_plane_decode) {
         { 16, { offsetof(lq::ggml::block_iq2_xxs, d) } },
         { 19, { offsetof(lq::ggml::block_iq1_s, d) } },
         { 18, { offsetof(lq::ggml::block_iq3_xxs, d) } },
+        { 10, { offsetof(lq::ggml::block_q2_K, d), offsetof(lq::ggml::block_q2_K, dmin) } },
+        { 11, { offsetof(lq::ggml::block_q3_K, d) } },
+        { 17, { offsetof(lq::ggml::block_iq2_xs, d) } },
+        { 22, { offsetof(lq::ggml::block_iq2_s, d) } },
+        { 21, { offsetof(lq::ggml::block_iq3_s, d) } },
+        { 23, { offsetof(lq::ggml::block_iq4_xs, d) } },
     };
     uint64_t seed = 0xD1B54A32D192ED03ull;
     auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
@@ -4315,6 +4883,33 @@ TEST(a_deepseek_v4_release_is_imported_as_fp8_blocks_and_mxfp4_experts) {
 
     REQUIRE_EQ(ckpt_resolve(ck, prog, "n", false, &w, &why), RAD_OK);
     CHECK(w.trivial && rad_enc_is(&w.enc, "plain"));
+}
+
+/* The release ships its vision patch weight as plain BF16 beside the block-FP8 linears, so a pad of
+ * it reads the tensor and zero-fills the tail; a tensor with an imported form is still refused. */
+TEST(a_plain_tensor_of_an_imported_checkpoint_pads) {
+    const T wq = e4m3_codes("l.wq.weight", { 64, 96 }, 3), wqs = e8m0("l.wq.scale", { 2, 3 }, 1);
+    Checkpoint ck;
+    REQUIRE_OK(open_ck(ck, { wq, wqs, bf16("v.patch.weight", { 3, 4 }, 1.0f) }, kDsConfig));
+    REQUIRE(ck.imports() == Checkpoint::Import::Fp8Mx);
+    Program prog;
+    prog.name_map.push_back(map("patch", RAD_MAP_PAD, { "v.patch.weight" }, {}, 0));
+    prog.name_map.back().src_rows[0] = 5;
+    prog.name_map.push_back(map("wq", RAD_MAP_PAD, { "l.wq.weight" }, {}, 0));
+    prog.name_map.back().src_rows[0] = 96;
+
+    CkptWeight w;
+    std::string why;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "patch", false, &w, &why), RAD_OK);
+    CHECK(w.trivial && w.padded);
+    CHECK_EQ(w.shape[0], (int64_t)5);
+    CHECK_EQ(w.shape[1], (int64_t)4);
+    std::vector<float> rows(5 * 4, -1.0f);
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, 5, rows.data(), &why), RAD_OK);
+    for (int64_t i = 0; i < 5 * 4; ++i)
+        CHECK_EQ(rows[(size_t)i], i < 3 * 4 ? 1.0f + (float)i : 0.0f);
+
+    expect_resolve_fail(ck, prog, "wq", "plain unscaled", RAD_E_UNSUPPORTED);
 }
 
 /* ---------------------------------------------------------------- KRAFTON Raon-1's release form
@@ -5377,6 +5972,132 @@ TEST(add_lora_supports_lora_up_and_alpha_before_down) {
     }
 }
 
+/* A PEFT adapter's adapter_config.json states its scale, and the merge applies it as the runtime
+ * loader does (lora::read_adapter_scaling): lora_alpha / r, lora_alpha / sqrt(r) with use_rslora,
+ * per module by rank_pattern / alpha_pattern, --lora-strength a multiplier on top. A `.alpha`
+ * or __metadata__ alpha that agrees with the config is accepted; one that disagrees, a module whose
+ * rank is not the config's, a scale no f32 holds and a config that cannot be read are refused. A
+ * config without lora_alpha leaves the scale to the tensors (here 1). */
+TEST(add_lora_scales_by_adapter_config_lora_alpha) {
+    auto vals = [](const std::string& name, std::vector<int64_t> shape, const char* dt,
+                   const std::vector<float>& v) {
+        const uint32_t d = std::string(dt) == "F32" ? RAD_F32 : RAD_BF16;
+        T t{ name, dt, std::move(shape), {} };
+        t.bytes.resize(v.size() * (d == RAD_F32 ? 4 : 2));
+        for (size_t i = 0; i < v.size(); ++i) rad_store_f32(t.bytes.data(), d, (int64_t)i, v[i]);
+        return t;
+    };
+    auto bf16_round = [](float v) {
+        uint8_t b[2];
+        rad_store_f32(b, RAD_BF16, 0, v);
+        return rad_load_f32(b, RAD_BF16, 0);
+    };
+    const int N = 2, K = 4;
+    const char* const kQ = "model.layers.0.self_attn.q_proj";
+    const char* const kD = "model.layers.0.mlp.down_proj";
+    std::vector<float> w((size_t)(N * K));
+    for (size_t i = 0; i < w.size(); ++i) w[i] = 1.0f + 0.0625f * (float)(i % 8);
+    const std::string dir = write_checkpoint({ vals(std::string(kQ) + ".weight", { N, K }, "BF16", w),
+                                               vals(std::string(kD) + ".weight", { N, K }, "BF16", w) },
+                                             kConfig);
+    auto a_of = [&](int r) {
+        std::vector<float> a((size_t)(r * K));
+        for (size_t i = 0; i < a.size(); ++i) a[i] = 0.125f * (float)((int)(i % 5) - 2);
+        return a;
+    };
+    auto b_of = [&](int r) {
+        std::vector<float> b((size_t)(N * r));
+        for (size_t i = 0; i < b.size(); ++i) b[i] = 0.25f * (float)((i % 3) + 1);
+        return b;
+    };
+    /* An adapter of q_proj and down_proj (down_proj at rank rd), `extra` tensors and `cfg`; merged
+     * at `strength`, each module checked against W + scale * B @ A. */
+    auto run = [&](const std::string& cfg, int rq, int rd, double strength,
+                   const std::vector<T>& extra, int want_rc, float sq, float sd,
+                   const std::string& metadata = "") {
+        const std::string ldir = fresh_dir();
+        write_file(ldir + "/adapter_config.json", cfg);
+        std::vector<T> ts = extra;
+        for (const auto& [mod, r] : { std::pair<const char*, int>{ kQ, rq }, { kD, rd } }) {
+            const std::string pre = std::string("base_model.model.") + mod;
+            ts.push_back(vals(pre + ".lora_A.weight", { r, K }, "F32", a_of(r)));
+            ts.push_back(vals(pre + ".lora_B.weight", { N, r }, "F32", b_of(r)));
+        }
+        write_shard(ldir + "/adapter_model.safetensors", ts, metadata);
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        const int rc = ck.add_lora(ldir, strength, nullptr);
+        CHECK_EQ(rc, want_rc);
+        if (rc != RAD_OK || want_rc != RAD_OK) return;
+        for (const auto& [mod, r, scale] : { std::tuple<const char*, int, float>{ kQ, rq, sq },
+                                             { kD, rd, sd } }) {
+            const SrcTensor* W = ck.find(std::string(mod) + ".weight");
+            REQUIRE(W != nullptr);
+            CkptWeight cw;
+            cw.name = mod; cw.rank = 2; cw.shape[0] = N; cw.shape[1] = K;
+            cw.rows = N; cw.cols = K; cw.pieces = { W }; cw.scales = { nullptr };
+            cw.enc = rad_enc_plain(RAD_BF16); cw.trivial = true;
+            std::vector<float> got((size_t)(N * K));
+            std::string why;
+            REQUIRE_EQ(ckpt_rows_f32(cw, 0, N, got.data(), &why), RAD_OK);
+            const std::vector<float> a = a_of(r), b = b_of(r);
+            for (int n = 0; n < N; ++n)
+                for (int k = 0; k < K; ++k) {
+                    float d = 0.0f;
+                    for (int j = 0; j < r; ++j) d += b[(size_t)(n * r + j)] * a[(size_t)(j * K + k)];
+                    CHECK_NEAR(got[(size_t)(n * K + k)],
+                               bf16_round(w[(size_t)(n * K + k)] + (float)strength * scale * d),
+                               1e-6f);
+                }
+        }
+    };
+    /* alpha / r = 8 / 4. */
+    run("{\"r\": 4, \"lora_alpha\": 8}", 4, 4, 1.0, {}, RAD_OK, 2.0f, 2.0f);
+    /* --lora-strength multiplies it. */
+    run("{\"r\": 4, \"lora_alpha\": 8}", 4, 4, 0.5, {}, RAD_OK, 2.0f, 2.0f);
+    /* rsLoRA: alpha / sqrt(r) = 8 / 2. */
+    run("{\"r\": 4, \"lora_alpha\": 8, \"use_rslora\": true}", 4, 4, 1.0, {}, RAD_OK, 4.0f, 4.0f);
+    /* alpha_pattern: down_proj at 2 / 4, q_proj at lora_alpha / r. */
+    run("{\"r\": 4, \"lora_alpha\": 8, \"alpha_pattern\": {\"down_proj\": 2}}", 4, 4, 1.0, {},
+        RAD_OK, 2.0f, 0.5f);
+    /* rank_pattern: down_proj at rank 2, so 8 / 2. */
+    run("{\"r\": 4, \"lora_alpha\": 8, \"rank_pattern\": {\"down_proj\": 2}}", 4, 2, 1.0, {},
+        RAD_OK, 2.0f, 4.0f);
+    /* A `weight` targeted as a parameter: PEFT matches the pattern against its full name. */
+    run("{\"r\": 4, \"lora_alpha\": 8, \"target_parameters\": [\"mlp.down_proj.weight\"], "
+        "\"alpha_pattern\": {\"down_proj.weight\": 2, \"q_proj.weight\": 2}}", 4, 4, 1.0, {},
+        RAD_OK, 2.0f, 0.5f);
+    /* A `.alpha` tensor that states the config's alpha is accepted ... */
+    run("{\"r\": 4, \"lora_alpha\": 8}", 4, 4, 1.0,
+        { vals(std::string("base_model.model.") + kQ + ".alpha", {}, "F32", { 8.0f }) }, RAD_OK,
+        2.0f, 2.0f);
+    /* ... one that states another is refused, as is a rank the config does not state. */
+    run("{\"r\": 4, \"lora_alpha\": 8}", 4, 4, 1.0,
+        { vals(std::string("base_model.model.") + kQ + ".alpha", {}, "F32", { 16.0f }) },
+        RAD_E_FORMAT, 0.0f, 0.0f);
+    run("{\"r\": 8, \"lora_alpha\": 8}", 4, 4, 1.0, {}, RAD_E_FORMAT, 0.0f, 0.0f);
+    /* The same for __metadata__'s alpha, a string. */
+    run("{\"r\": 4, \"lora_alpha\": 8}", 4, 4, 1.0, {}, RAD_OK, 2.0f, 2.0f, "{\"alpha\":\"8\"}");
+    run("{\"r\": 4, \"lora_alpha\": 8}", 4, 4, 1.0, {}, RAD_E_FORMAT, 0.0f, 0.0f,
+        "{\"alpha\":\"16\"}");
+    /* bf16 holds 8.01 as 8: a bf16 .alpha of 8 agrees with it and the config's value is used,
+     * an f32 one of 8 does not. */
+    const std::string qa = std::string("base_model.model.") + kQ + ".alpha";
+    run("{\"r\": 4, \"lora_alpha\": 8.01}", 4, 4, 1.0, { vals(qa, {}, "BF16", { 8.0f }) }, RAD_OK,
+        2.0025f, 2.0025f);
+    run("{\"r\": 4, \"lora_alpha\": 8.01}", 4, 4, 1.0, { vals(qa, {}, "F32", { 8.0f }) },
+        RAD_E_FORMAT, 0.0f, 0.0f);
+    /* A scale f32 does not hold, as the runtime loader refuses it; also through the strength. */
+    run("{\"r\": 4, \"lora_alpha\": 1e40}", 4, 4, 1.0, {}, RAD_E_FORMAT, 0.0f, 0.0f);
+    run("{\"r\": 4, \"lora_alpha\": 1e38}", 4, 4, 100.0, {}, RAD_E_FORMAT, 0.0f, 0.0f);
+    /* A config that is not JSON, not an object, or states lora_alpha without r. */
+    run("{\"r\": 4,", 4, 4, 1.0, {}, RAD_E_FORMAT, 0.0f, 0.0f);
+    run("[4, 8]", 4, 4, 1.0, {}, RAD_E_FORMAT, 0.0f, 0.0f);
+    run("{\"lora_alpha\": 8}", 4, 4, 1.0, {}, RAD_E_FORMAT, 0.0f, 0.0f);
+    /* No lora_alpha in the config: no .alpha either, so a scale of 1. */
+    run("{\"r\": 4}", 4, 4, 1.0, {}, RAD_OK, 1.0f, 1.0f);
+}
+
 /* PEFT `target_parameters`: an adapter on a fused MoE layer's stacked [E, N, K] expert tensor
  * names only the parent module, A is [E r, K] (expert e's rank-j row at e r + j) and B [N, E r]
  * (its column at j E + e). Each expert's slice reads W[e] + scale B_e A_e. */
@@ -5394,22 +6115,13 @@ TEST(add_lora_merges_peft_target_parameters_into_stacked_experts) {
         rad_store_f32(b, RAD_BF16, 0, v);
         return rad_load_f32(b, RAD_BF16, 0);
     };
-    const int E = 3, N = 4, K = 6, r = 2;
+    const int E = 3, N = 4, K = 6, r = 4;
     std::vector<float> w((size_t)(E * N * K)), a((size_t)(E * r * K)), b((size_t)(N * E * r));
     for (size_t i = 0; i < w.size(); ++i) w[i] = 1.0f + 0.125f * (float)(i % 11);
     for (size_t i = 0; i < a.size(); ++i) a[i] = 0.25f * (float)((i % 5) + 1);
     for (size_t i = 0; i < b.size(); ++i) b[i] = 0.125f * (float)((i % 7) - 3);
     const std::string dir = write_checkpoint(
         { vals("model.layers.0.mlp.experts.down_proj", { E, N, K }, "BF16", w) }, kConfig);
-    const std::string ldir = fresh_dir();
-    write_file(ldir + "/adapter_config.json",
-               "{\"r\": 2, \"target_parameters\": "
-               "[\"model.layers.0.mlp.experts.down_proj\"]}");
-    write_shard(ldir + "/adapter_model.safetensors", {
-        vals("base_model.model.model.layers.0.mlp.experts.lora_A.weight", { E * r, K }, "F32", a),
-        vals("base_model.model.model.layers.0.mlp.experts.lora_B.weight", { N, E * r }, "F32", b),
-    });
-
     /* Without the config the module has no target, and is refused by name. */
     {
         const std::string bare = fresh_dir();
@@ -5421,38 +6133,61 @@ TEST(add_lora_merges_peft_target_parameters_into_stacked_experts) {
         REQUIRE_EQ(ck.open(dir), RAD_OK);
         CHECK_EQ(ck.add_lora(bare, 1.0, nullptr), (int)RAD_E_NOTFOUND);
     }
-    Checkpoint ck;
-    REQUIRE_EQ(ck.open(dir), RAD_OK);
-    std::vector<std::string> merged;
-    REQUIRE_EQ(ck.add_lora(ldir, 0.5, &merged), RAD_OK);
-    REQUIRE_EQ(merged.size(), (size_t)1);
-    CHECK_EQ(merged[0], std::string("model.layers.0.mlp.experts.down_proj"));
-    CHECK_EQ(ck.owned_bytes(), (size_t)0);
+    /* PEFT's ParamWrapper gives every expert rank r, so A holds E r rows and the scale is
+     * lora_alpha / r (sqrt(r) with rsLoRA), and it matches the patterns against the parameter's
+     * full name, not its module's. Merged at strength 0.5. */
+    const struct { const char* cfg; int rc; float scale; } cases[] = {
+        { "\"r\": 4", RAD_OK, 1.0f },   /* no lora_alpha and no alpha tensor: strength alone */
+        { "\"r\": 4, \"lora_alpha\": 8", RAD_OK, 2.0f },
+        { "\"r\": 4, \"lora_alpha\": 8, \"use_rslora\": true", RAD_OK, 4.0f },
+        { "\"r\": 4, \"lora_alpha\": 8, \"alpha_pattern\": {\"down_proj\": 16}", RAD_OK, 4.0f },
+        { "\"r\": 4, \"lora_alpha\": 8, \"alpha_pattern\": {\"experts\": 16}", RAD_OK, 2.0f },
+        { "\"r\": 2, \"lora_alpha\": 8, \"rank_pattern\": {\"down_proj\": 4}", RAD_OK, 2.0f },
+        { "\"r\": 12, \"lora_alpha\": 8", RAD_E_FORMAT, 0.0f },   /* E r, not r */
+    };
+    for (const auto& c : cases) {
+        const std::string ldir = fresh_dir();
+        write_file(ldir + "/adapter_config.json",
+                   std::string("{") + c.cfg + ", \"target_parameters\": "
+                   "[\"model.layers.0.mlp.experts.down_proj\"]}");
+        write_shard(ldir + "/adapter_model.safetensors", {
+            vals("base_model.model.model.layers.0.mlp.experts.lora_A.weight", { E * r, K }, "F32", a),
+            vals("base_model.model.model.layers.0.mlp.experts.lora_B.weight", { N, E * r }, "F32", b),
+        });
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        std::vector<std::string> merged;
+        CHECK_EQ(ck.add_lora(ldir, 0.5, &merged), c.rc);
+        if (c.rc != RAD_OK) continue;
+        REQUIRE_EQ(merged.size(), (size_t)1);
+        CHECK_EQ(merged[0], std::string("model.layers.0.mlp.experts.down_proj"));
+        CHECK_EQ(ck.owned_bytes(), (size_t)0);
 
-    const SrcTensor* X = ck.find("model.layers.0.mlp.experts.down_proj");
-    REQUIRE(X != nullptr);
-    const float scale = 0.5f;   /* no alpha tensor: strength alone */
-    for (int e = 0; e < E; ++e) {
-        const SrcTensor* S = ck.slice(*X, e, "s");
-        REQUIRE(S != nullptr);
-        CkptWeight ws;
-        ws.name = "s"; ws.rank = 2; ws.shape[0] = N; ws.shape[1] = K;
-        ws.rows = N; ws.cols = K; ws.pieces = { S }; ws.scales = { nullptr };
-        ws.enc = rad_enc_plain(RAD_BF16); ws.trivial = true;
-        std::vector<float> got((size_t)(N * K));
-        std::vector<uint16_t> pl((size_t)(N * K));
-        std::string why;
-        REQUIRE_EQ(ckpt_rows_f32(ws, 0, N, got.data(), &why), RAD_OK);
-        REQUIRE_EQ(ckpt_plane_rows(ws, 0, 0, N, pl.data(), &why), RAD_OK);
-        for (int n = 0; n < N; ++n)
-            for (int k = 0; k < K; ++k) {
-                float d = 0.0f;
-                for (int j = 0; j < r; ++j)
-                    d += scale * b[(size_t)(n * E * r + j * E + e)] * a[(size_t)((e * r + j) * K + k)];
-                const float want = bf16_round(bf16_round(w[(size_t)((e * N + n) * K + k)]) + d);
-                CHECK_EQ(got[(size_t)(n * K + k)], want);
-                CHECK_EQ(rad_bf16_to_f32(pl[(size_t)(n * K + k)]), want);
-            }
+        const SrcTensor* X = ck.find("model.layers.0.mlp.experts.down_proj");
+        REQUIRE(X != nullptr);
+        const float scale = 0.5f * c.scale;
+        for (int e = 0; e < E; ++e) {
+            const SrcTensor* S = ck.slice(*X, e, "s");
+            REQUIRE(S != nullptr);
+            CkptWeight ws;
+            ws.name = "s"; ws.rank = 2; ws.shape[0] = N; ws.shape[1] = K;
+            ws.rows = N; ws.cols = K; ws.pieces = { S }; ws.scales = { nullptr };
+            ws.enc = rad_enc_plain(RAD_BF16); ws.trivial = true;
+            std::vector<float> got((size_t)(N * K));
+            std::vector<uint16_t> pl((size_t)(N * K));
+            std::string why;
+            REQUIRE_EQ(ckpt_rows_f32(ws, 0, N, got.data(), &why), RAD_OK);
+            REQUIRE_EQ(ckpt_plane_rows(ws, 0, 0, N, pl.data(), &why), RAD_OK);
+            for (int n = 0; n < N; ++n)
+                for (int k = 0; k < K; ++k) {
+                    float d = 0.0f;
+                    for (int j = 0; j < r; ++j)
+                        d += scale * b[(size_t)(n * E * r + j * E + e)] * a[(size_t)((e * r + j) * K + k)];
+                    const float want = bf16_round(bf16_round(w[(size_t)((e * N + n) * K + k)]) + d);
+                    CHECK_EQ(got[(size_t)(n * K + k)], want);
+                    CHECK_EQ(rad_bf16_to_f32(pl[(size_t)(n * K + k)]), want);
+                }
+        }
     }
 }
 
@@ -5934,4 +6669,505 @@ TEST(a_seedvr2_checkpoint_is_folded_for_its_one_step) {
     const std::string err = stderr_of([&] { rc = other.open(checkpoint(0.5)); });
     CHECK_EQ(rc, RAD_E_UNSUPPORTED);
     CHECK(err.find("rotary frequencies differ") != std::string::npos);
+}
+
+/* ---------------------------------------------------------------- Mistral's native release
+ *
+ * NemoChonk-Nano ships as Mistral publishes its own models: params.json (no config.json),
+ * consolidated.safetensors.index.json over consolidated-0000N-of-0000M shards, tekken.json. The
+ * routed experts are packed MXFP4 (`X.weight` U8 [N, K/2] beside `X.weight_scale` U8 [N, K/32]
+ * e8m0), the trunk BF16 with F32 `qscale_weight` MX scales beside some linears (nemochonk-ref spec
+ * moe.md §6, radiance_map.md §3.2-3.3). */
+namespace {
+
+const char* kNemoChonkParams =
+    "{\"dim\":64,\"n_layers\":4,\"head_dim\":32,\"hidden_dim\":256,\"n_heads\":2,"
+    "\"n_kv_heads\":1,\"rope_theta\":10000.0,\"norm_eps\":1e-05,\"vocab_size\":128,"
+    "\"tied_embeddings\":false,\"max_position_embeddings\":4096,\"ragged_attention\":null,"
+    "\"nope\":\"nope\",\"dsa\":{\"topk\":16,\"n_heads\":4,\"head_dim\":16,"
+    "\"sharing\":\"off,full,off,off\"},"
+    "\"moe\":{\"num_experts\":8,\"num_experts_per_tok\":2,\"routed_scale\":3.16,"
+    "\"expert_hidden_dim\":64,\"num_shared_experts\":1,\"expert_latent_dim\":32,"
+    "\"expert_latent_rms_norm\":true,\"shortcut_moe_pos1\":true,\"experts_fake_quant\":\"mxfp4\","
+    "\"renorm_strategy\":\"NORMALIZED_SIGMOID\",\"router_bias_space\":\"score\"},"
+    "\"hybrid_layer_pattern\":\"M*E-\","
+    "\"gdp\":{\"n_qk_heads\":2,\"n_v_heads\":2,\"qk_head_dim\":16,\"v_head_dim\":8,"
+    "\"conv_kernel_size\":4,\"output_gate\":\"mamba2\",\"num_householder\":3},"
+    "\"residual\":{\"wide_residual\":{\"num_residuals\":3,\"wide_embedding\":false}},"
+    "\"quantization\":{\"qformat_weight\":\"fp8_e4m3\",\"qscheme_weight\":\"BLOCK\","
+    "\"block_size_out\":1,\"block_size_in\":32,\"use_ue8m0_for_qscales\":true},"
+    "\"converted\":{\"PackMxfp4RoutedExperts\":true}}";
+
+/* Packed codes [N, K/2] whose bytes vary over every nibble pair, and e8m0 exponents [N, K/32]
+ * in 118..126 (the release's own range is 120..125). */
+T mx_codes(const std::string& name, int64_t N, int64_t K, int seed) {
+    T t{ name, "U8", { N, K / 2 }, {} };
+    for (int64_t i = 0; i < N * K / 2; ++i) t.bytes.push_back((uint8_t)((i * 37 + seed * 11) & 0xff));
+    return t;
+}
+T mx_scales(const std::string& name, int64_t N, int64_t K, int seed) {
+    T t{ name, "U8", { N, K / 32 }, {} };
+    for (int64_t i = 0; i < N * K / 32; ++i) t.bytes.push_back((uint8_t)(118 + (i + seed) % 9));
+    return t;
+}
+T f32t(const std::string& name, std::vector<int64_t> shape, float tag) {
+    T t{ name, "F32", shape, {} };
+    int64_t n = 1;
+    for (int64_t s : shape) n *= s;
+    t.bytes.resize((size_t)n * 4);
+    for (int64_t i = 0; i < n; ++i) rad_store_f32(t.bytes.data(), RAD_F32, i, tag + (float)i);
+    return t;
+}
+
+/* A two-shard Mistral-native directory: params.json, consolidated.safetensors.index.json and the
+ * shards it names, with no config.json and no model.safetensors*. */
+std::string write_mistral_native(const std::vector<T>& a, const std::vector<T>& b,
+                                 const std::string& params = kNemoChonkParams) {
+    const std::string dir = fresh_dir();
+    const char* s1 = "consolidated-00001-of-00002.safetensors";
+    const char* s2 = "consolidated-00002-of-00002.safetensors";
+    write_shard(dir + "/" + s1, a);
+    write_shard(dir + "/" + s2, b);
+    std::string idx = "{\"metadata\":{\"total_size\":0},\"weight_map\":{";
+    bool first = true;
+    for (const auto& [ts, f] : { std::pair{ &a, s1 }, std::pair{ &b, s2 } })
+        for (const T& t : *ts) {
+            idx += (first ? "\"" : ",\"") + t.name + "\":\"" + f + "\"";
+            first = false;
+        }
+    idx += "}}";
+    write_file(dir + "/consolidated.safetensors.index.json", idx);
+    write_file(dir + "/params.json", params);
+    return dir;
+}
+
+}  /* namespace */
+
+/* params.json is the meta: the typed fields from Mistral's names (n_ff is the dense FFN's
+ * hidden_dim, as vLLM maps it to intermediate_size; the expert width stays a free key), every key
+ * flattened, the arch recognised as mistrallarge5, no quant descriptor
+ * (the trunk is stored BF16), and the packed experts imported. The shards come from the
+ * consolidated index, from the directory or the index path alike. */
+TEST(a_mistral_native_release_reads_params_json_and_consolidated_shards) {
+    const std::vector<T> a = { bf16("tok_embeddings.weight", { 128, 64 }, 0),
+                               bf16("layers.1.attention.wq.weight", { 64, 64 }, 1),
+                               f32t("layers.1.attention.wq.qscale_weight", { 64, 2 }, 0.5f) };
+    const std::vector<T> b = { mx_codes("layers.1.experts.0.w1.weight", 64, 64, 1),
+                               mx_scales("layers.1.experts.0.w1.weight_scale", 64, 64, 1),
+                               f32t("layers.1.router_biases", { 8 }, 0) };
+    const std::string dir = write_mistral_native(a, b);
+    for (const std::string& in : { dir, dir + "/consolidated.safetensors.index.json" }) {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(in), RAD_OK);
+        const MetaOwn& m = ck.meta();
+        CHECK_EQ(m.arch, std::string("mistrallarge5"));
+        CHECK_EQ(m.quant, std::string(""));
+        CHECK_EQ(m.m.n_layers, (int64_t)4);
+        CHECK_EQ(m.m.n_embd, (int64_t)64);
+        CHECK_EQ(m.m.n_head, (int64_t)2);
+        CHECK_EQ(m.m.n_head_kv, (int64_t)1);
+        CHECK_EQ(m.m.head_dim, (int64_t)32);
+        CHECK_EQ(m.m.n_ff, (int64_t)256);            /* hidden_dim, not moe.expert_hidden_dim */
+        REQUIRE(m.get("moe.expert_hidden_dim"));
+        CHECK_EQ(std::string(m.get("moe.expert_hidden_dim")), std::string("64"));
+        CHECK_EQ(m.m.n_vocab, (int64_t)128);
+        CHECK_EQ(m.m.n_ctx_train, (int64_t)4096);
+        CHECK_EQ(m.m.n_expert, (int64_t)8);
+        CHECK_EQ(m.m.n_expert_used, (int64_t)2);
+        CHECK_EQ(m.m.n_expert_shared, (int64_t)1);
+        CHECK_NEAR(m.m.rms_eps, 1e-5, 1e-12);
+        REQUIRE(m.get("hidden_dim") && m.get("hybrid_layer_pattern") &&
+                m.get("gdp.num_householder") && m.get("dsa.sharing"));
+        CHECK_EQ(std::string(m.get("hidden_dim")), std::string("256"));
+        CHECK_EQ(std::string(m.get("hybrid_layer_pattern")), std::string("M*E-"));
+        CHECK_EQ(std::string(m.get("moe.routed_scale")).substr(0, 4), std::string("3.16"));
+        CHECK(ck.imports() == Checkpoint::Import::MistralMx);
+        CHECK(ck.import_refusal().empty());
+        CHECK_EQ(ck.tensors().size(), (size_t)6);
+        CHECK(ck.find("tok_embeddings.weight") && ck.find("layers.1.router_biases"));
+    }
+    /* A params.json of another family is read the same way under the generic arch id. */
+    {
+        const std::string d2 = write_mistral_native(
+            { bf16("tok_embeddings.weight", { 16, 8 }, 0) }, { bf16("norm.weight", { 8 }, 1) },
+            "{\"dim\":8,\"n_layers\":1,\"n_heads\":2,\"hidden_dim\":32,\"vocab_size\":16}");
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(d2), RAD_OK);
+        CHECK_EQ(ck.meta().arch, std::string("mistral"));
+        CHECK_EQ(ck.meta().m.n_ff, (int64_t)32);
+        CHECK_EQ(ck.meta().m.head_dim, (int64_t)4);
+        CHECK(ck.imports() == Checkpoint::Import::None);
+    }
+}
+
+/* A packed expert is `fp4_e2m1*e8m0[1x32]` byte for byte (moe.md §6.1): trivially copied, so the
+ * planes rad-convert writes are the release's bytes, and the decoded value of element k is
+ * LUT[nibble] * 2^(e - 127) with element 2j in the low nibble. The BF16 trunk and its F32
+ * qscale_weight read plain beside it. */
+TEST(a_mistral_packed_mxfp4_expert_is_its_bytes) {
+    const int64_t N = 4, K = 64;
+    const T w1 = mx_codes("layers.1.experts.3.w1.weight", N, K, 2);
+    const T s1 = mx_scales("layers.1.experts.3.w1.weight_scale", N, K, 2);
+    const T w2 = mx_codes("layers.1.experts.3.w2.weight", K, N * 8, 3);     /* [64, 32/2] */
+    const T s2 = mx_scales("layers.1.experts.3.w2.weight_scale", K, N * 8, 3);
+    const T trunk = bf16("layers.1.shared_experts.w1.weight", { 8, 64 }, 4);
+    const T qs = f32t("layers.1.shared_experts.w1.qscale_weight", { 8, 2 }, 0.25f);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(write_mistral_native({ w1, s1, trunk }, { w2, s2, qs })), RAD_OK);
+    REQUIRE(ck.imports() == Checkpoint::Import::MistralMx);
+    Program prog;
+    prog.name_map.push_back(map("e1", RAD_MAP_COPY, { "layers.1.experts.3.w1.weight" }));
+    prog.name_map.push_back(map("e2", RAD_MAP_COPY, { "layers.1.experts.3.w2.weight" }));
+    prog.name_map.push_back(map("sh", RAD_MAP_COPY, { "layers.1.shared_experts.w1.weight" }));
+    prog.name_map.push_back(map("qs", RAD_MAP_COPY, { "layers.1.shared_experts.w1.qscale_weight" }));
+    std::string why;
+    for (const auto& [name, codes, scales, rows] :
+         { std::tuple{ "e1", &w1, &s1, N }, std::tuple{ "e2", &w2, &s2, K } }) {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, name, false, &w, &why), RAD_OK);
+        REQUIRE(w.trivial);
+        CHECK(!w.imported);
+        const int64_t cols = codes->shape[1] * 2;
+        CHECK_EQ(w.rows, rows);
+        CHECK_EQ(w.cols, cols);
+        REQUIRE_EQ(w.enc.n_planes, 2);
+        CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_FP4E2M1);
+        CHECK_EQ(w.enc.plane[1].dtype, (uint32_t)RAD_E8M0);
+        CHECK_EQ(w.enc.plane[1].block[0], (int64_t)1);
+        CHECK_EQ(w.enc.plane[1].block[1], (int64_t)32);
+        CHECK(rad_enc_valid(&w.enc));
+        /* The planes as rad-convert copies them: the release's bytes, bit for bit. */
+        std::vector<uint8_t> cp(codes->bytes.size()), sp(scales->bytes.size());
+        REQUIRE_EQ(ckpt_plane_rows(w, 0, 0, rows, cp.data(), &why), RAD_OK);
+        REQUIRE_EQ(ckpt_plane_rows(w, 1, 0, rows, sp.data(), &why), RAD_OK);
+        CHECK(cp == codes->bytes);
+        CHECK(sp == scales->bytes);
+        /* Decoded through the core: element 2j is the low nibble. */
+        std::vector<float> f((size_t)(rows * cols));
+        REQUIRE_EQ(ckpt_rows_f32(w, 0, rows, f.data(), &why), RAD_OK);
+        int bad = 0;
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t k = 0; k < cols; ++k) {
+                const uint8_t byte = codes->bytes[(size_t)(r * cols / 2 + k / 2)];
+                const float code = rad_fp4e2m1_to_f32((uint8_t)(k % 2 ? byte >> 4 : byte & 15));
+                const float sc =
+                    std::ldexp(1.0f, (int)scales->bytes[(size_t)(r * cols / 32 + k / 32)] - 127);
+                float want = code * sc;
+                if (std::memcmp(&f[(size_t)(r * cols + k)], &want, 4) != 0) ++bad;
+            }
+        CHECK_EQ(bad, 0);
+    }
+    CkptWeight w;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "sh", false, &w, &why), RAD_OK);
+    CHECK(w.trivial && rad_enc_is(&w.enc, "plain"));
+    CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_BF16);
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "qs", false, &w, &why), RAD_OK);
+    CHECK(w.trivial && rad_enc_is(&w.enc, "plain"));
+    CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_F32);
+}
+
+/* What the import refuses: a packed expert with no scale plane, and a scale plane of the wrong
+ * shape. A params.json that packs the experts in another format is not imported. */
+TEST(a_mistral_packed_expert_without_its_scale_is_refused) {
+    const T w1 = mx_codes("layers.1.experts.0.w1.weight", 4, 64, 1);
+    T bad_s = mx_scales("layers.1.experts.1.w1.weight_scale", 4, 64, 1);
+    bad_s.shape = { 2, 4 };
+    const T w1b = mx_codes("layers.1.experts.1.w1.weight", 4, 64, 1);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(write_mistral_native({ w1 }, { w1b, bad_s })), RAD_OK);
+    expect_resolve_fail(ck, map("e0", RAD_MAP_COPY, { "layers.1.experts.0.w1.weight" }),
+                        "e8m0 plane");
+    expect_resolve_fail(ck, map("e1", RAD_MAP_COPY, { "layers.1.experts.1.w1.weight" }),
+                        "[N, K/32]");
+    std::string p = kNemoChonkParams;
+    p.replace(p.find("\"experts_fake_quant\":\"mxfp4\""), 28, "\"experts_fake_quant\":\"nvfp4\"");
+    Checkpoint c2;
+    REQUIRE_EQ(c2.open(write_mistral_native({ w1 }, { bf16("n.weight", { 4 }, 0) }, p)), RAD_OK);
+    CHECK(c2.imports() == Checkpoint::Import::None);
+    CHECK(c2.import_refusal().find("nvfp4") != std::string::npos);
+}
+
+/* The real release, when it is on this machine ($NEMOCHONK_SRC, the directory holding params.json):
+ * one routed expert of the first MoE layer, w1 and w2, read through the checkpoint as rad-convert
+ * copies it, is the safetensors bytes at their header offsets, read here with plain file I/O.
+ * Lazily mapped: only the two experts' pages are touched. */
+TEST(the_mistrallarge5_release_expert_planes_are_its_file_bytes) {
+    const char* src = std::getenv("NEMOCHONK_SRC");
+    if (!src || !*src) SKIP("NEMOCHONK_SRC is not set (the NemoChonk-Nano release directory)");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(src), RAD_OK);
+    CHECK_EQ(ck.meta().arch, std::string("mistrallarge5"));
+    CHECK_EQ(ck.meta().m.n_layers, (int64_t)72);
+    CHECK_EQ(ck.meta().m.n_expert, (int64_t)512);
+    /* n_ff is the dense FFN (layers.N.ffn.ffn.w1 is [12288, 3072]); the expert width is a key. */
+    CHECK_EQ(ck.meta().m.n_ff, (int64_t)12288);
+    REQUIRE(ck.meta().get("moe.expert_hidden_dim"));
+    CHECK_EQ(std::string(ck.meta().get("moe.expert_hidden_dim")), std::string("4096"));
+    REQUIRE(ck.imports() == Checkpoint::Import::MistralMx);
+    /* The file holding `name` and its bytes, from the index and the shard header alone. */
+    auto file_bytes = [&](const std::string& name) -> std::vector<uint8_t> {
+        std::ifstream ix(std::string(src) + "/consolidated.safetensors.index.json");
+        std::stringstream ss;
+        ss << ix.rdbuf();
+        const std::string idx = ss.str();
+        const size_t at = idx.find("\"" + name + "\"");
+        if (at == std::string::npos) return {};
+        const size_t q1 = idx.find('"', idx.find(':', at + name.size() + 2)) + 1;
+        const std::string shard = idx.substr(q1, idx.find('"', q1) - q1);
+        std::ifstream f(std::string(src) + "/" + shard, std::ios::binary);
+        uint64_t n = 0;
+        f.read((char*)&n, 8);
+        std::string hdr((size_t)n, '\0');
+        f.read(hdr.data(), (std::streamsize)n);
+        const size_t h = hdr.find("\"" + name + "\"");
+        if (h == std::string::npos) return {};
+        const size_t o = hdr.find("data_offsets", h);
+        unsigned long long b = 0, e = 0;
+        if (std::sscanf(hdr.c_str() + hdr.find('[', o), "[%llu,%llu]", &b, &e) != 2) return {};
+        std::vector<uint8_t> out((size_t)(e - b));
+        f.seekg((std::streamoff)(8 + n + b));
+        f.read((char*)out.data(), (std::streamsize)out.size());
+        return out;
+    };
+    for (const char* base : { "layers.5.experts.0.w1", "layers.5.experts.511.w2" }) {
+        const std::string wn = std::string(base) + ".weight";
+        Program prog;
+        prog.name_map.push_back(map("e", RAD_MAP_COPY, { wn.c_str() }));
+        CkptWeight w;
+        std::string why;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "e", false, &w, &why), RAD_OK);
+        REQUIRE(w.trivial);
+        CHECK_EQ(enc_name(w.enc), std::string("fp4_e2m1*e8m0[1x32]"));
+        const std::vector<uint8_t> codes = file_bytes(wn), scales = file_bytes(wn + "_scale");
+        REQUIRE(!codes.empty() && !scales.empty());
+        std::vector<uint8_t> cp(codes.size()), sp(scales.size());
+        REQUIRE_EQ(ckpt_plane_rows(w, 0, 0, w.rows, cp.data(), &why), RAD_OK);
+        REQUIRE_EQ(ckpt_plane_rows(w, 1, 0, w.rows, sp.data(), &why), RAD_OK);
+        CHECK(cp == codes);
+        CHECK(sp == scales);
+    }
+}
+
+/* ComfyUI comfy_quant int8_tensorwise (with and without ConvRot grouped regular Hadamard):
+ * ckpt_resolve recognises it, refuses raw serving (!trivial && !imported), and ckpt_rows_f32
+ * dequantises and un-rotates both whole tensors and RAD_MAP_ROWS slices against explicit
+ * Kronecker H_4 matrix multiplication. */
+TEST(comfy_quant_int8_convrot_decodes_and_unrotates_whole_and_row_slices) {
+    auto kron_h4 = [](int64_t g) {
+        std::vector<double> H = { 1.0 };
+        int64_t cur = 1;
+        static const double h4[4][4] = {
+            {  1,  1,  1, -1 }, {  1,  1, -1,  1 },
+            {  1, -1,  1,  1 }, { -1,  1,  1,  1 },
+        };
+        while (cur < g) {
+            std::vector<double> nxt((size_t)(cur * 4 * cur * 4), 0.0);
+            for (int64_t r = 0; r < cur; ++r)
+                for (int64_t c = 0; c < cur; ++c)
+                    for (int i = 0; i < 4; ++i)
+                        for (int j = 0; j < 4; ++j)
+                            nxt[(size_t)((r * 4 + i) * (cur * 4) + (c * 4 + j))] =
+                                H[(size_t)(r * cur + c)] * h4[i][j] * 0.5;
+            H.swap(nxt);
+            cur *= 4;
+        }
+        return H;
+    };
+    auto u8_str = [](const std::string& name, const std::string& s) {
+        T t{ name, "U8", { (int64_t)s.size() }, {} };
+        t.bytes.assign(s.begin(), s.end());
+        return t;
+    };
+    auto make_convrot = [&](const std::string& stem, int64_t N, int64_t K, int64_t g,
+                            std::vector<float>* ref_out) {
+        const std::vector<double> H = g > 0 ? kron_h4(g) : std::vector<double>{};
+        std::vector<int8_t> q((size_t)(N * K));
+        std::vector<float> sc((size_t)N);
+        ref_out->assign((size_t)(N * K), 0.0f);
+        for (int64_t r = 0; r < N; ++r) {
+            sc[(size_t)r] = 0.02f * (float)(r + 1);
+            for (int64_t c = 0; c < K; ++c)
+                q[(size_t)(r * K + c)] = (int8_t)(((r * 37 + c * 13) % 201) - 100);
+            if (g > 0) {
+                for (int64_t b = 0; b < K; b += g)
+                    for (int64_t j = 0; j < g; ++j) {
+                        double acc = 0.0;
+                        for (int64_t i = 0; i < g; ++i)
+                            acc += ((double)q[(size_t)(r * K + b + i)] * (double)sc[(size_t)r]) *
+                                   H[(size_t)(i * g + j)];
+                        (*ref_out)[(size_t)(r * K + b + j)] = (float)acc;
+                    }
+            } else {
+                for (int64_t c = 0; c < K; ++c)
+                    (*ref_out)[(size_t)(r * K + c)] = (float)q[(size_t)(r * K + c)] * sc[(size_t)r];
+            }
+        }
+        T tw{ stem + ".weight", "I8", { N, K }, {} };
+        tw.bytes.resize((size_t)(N * K));
+        std::memcpy(tw.bytes.data(), q.data(), tw.bytes.size());
+        T ts{ stem + ".weight_scale", "F32", { N, 1 }, {} };
+        ts.bytes.resize((size_t)N * 4);
+        std::memcpy(ts.bytes.data(), sc.data(), ts.bytes.size());
+        const std::string meta = g > 0
+            ? "{\"format\":\"int8_tensorwise\",\"convrot\":true,\"convrot_groupsize\":" +
+                  std::to_string(g) + "}"
+            : "{\"format\":\"int8_tensorwise\",\"convrot\":false}";
+        return std::vector<T>{ std::move(tw), std::move(ts), u8_str(stem + ".comfy_quant", meta) };
+    };
+
+    std::vector<float> ref64, ref16, ref_plain;
+    std::vector<T> ts;
+    for (T& t : make_convrot("a", 6, 128, 64, &ref64)) ts.push_back(std::move(t));
+    for (T& t : make_convrot("b", 4, 32, 16, &ref16)) ts.push_back(std::move(t));
+    for (T& t : make_convrot("c", 3, 16, 0, &ref_plain)) ts.push_back(std::move(t));
+    /* Unsupported format and non-power-of-4 group size must be refused. */
+    ts.push_back(T{ "bad_fmt.weight", "I8", { 2, 16 }, std::vector<uint8_t>(32, 1) });
+    ts.push_back(T{ "bad_fmt.weight_scale", "F32", { 2, 1 }, std::vector<uint8_t>(8, 0) });
+    ts.push_back(u8_str("bad_fmt.comfy_quant", "{\"format\":\"float8_e4m3fn\"}"));
+    ts.push_back(T{ "bad_gs.weight", "I8", { 2, 16 }, std::vector<uint8_t>(32, 1) });
+    ts.push_back(T{ "bad_gs.weight_scale", "F32", { 2, 1 }, std::vector<uint8_t>(8, 0) });
+    ts.push_back(u8_str("bad_gs.comfy_quant",
+                        "{\"format\":\"int8_tensorwise\",\"convrot\":true,\"convrot_groupsize\":8}"));
+
+    Checkpoint ck;
+    REQUIRE_EQ(open_ck(ck, ts), RAD_OK);
+
+    /* Whole tensor decode (convrot_groupsize=64 and unrotated). */
+    for (const auto& tc : std::vector<std::tuple<const char*, const std::vector<float>*, bool>>{
+             { "a.weight", &ref64, true }, { "c.weight", &ref_plain, false } }) {
+        CkptWeight w;
+        std::string why;
+        REQUIRE_EQ(resolve_one(ck, "w", std::get<0>(tc), &w, &why), RAD_OK);
+        CHECK(!w.trivial && !w.imported);
+        CHECK_EQ(has(w.why, "convrot"), std::get<2>(tc));
+        std::vector<float> got((size_t)(w.rows * w.cols));
+        REQUIRE_EQ(ckpt_rows_f32(w, 0, w.rows, got.data(), &why), RAD_OK);
+        const auto& ref = *std::get<1>(tc);
+        REQUIRE_EQ(got.size(), ref.size());
+        for (size_t i = 0; i < got.size(); ++i)
+            CHECK(std::fabs(got[i] - ref[i]) < 1e-4f);
+    }
+
+    /* Row-sliced decode (RAD_MAP_ROWS, as adaln_proj splits 3 modalities). */
+    RadNameMap rm{};
+    rm.declared = "slice";
+    rm.mode = RAD_MAP_ROWS;
+    rm.n_src = 1;
+    rm.src[0] = "b.weight";
+    rm.src_index[0] = 1;
+    rm.src_rows[0] = 2;
+    CkptWeight sw;
+    std::string why;
+    REQUIRE_EQ(resolve_one(ck, rm, &sw, &why), RAD_OK);
+    CHECK(!sw.trivial && !sw.imported);
+    CHECK_EQ(sw.rows, (int64_t)2);
+    std::vector<float> sgot((size_t)(2 * 32));
+    REQUIRE_EQ(ckpt_rows_f32(sw, 0, 2, sgot.data(), &why), RAD_OK);
+    for (int64_t i = 0; i < 2 * 32; ++i)
+        CHECK(std::fabs(sgot[(size_t)i] - ref16[(size_t)(32 + i)]) < 1e-4f);
+
+    expect_resolve_fail(ck, map("bf", RAD_MAP_COPY, { "bad_fmt.weight" }), "float8_e4m3fn",
+                        RAD_E_UNSUPPORTED);
+    expect_resolve_fail(ck, map("bg", RAD_MAP_COPY, { "bad_gs.weight" }), "power of 4",
+                        RAD_E_FORMAT);
+}
+
+/* Overlaying a ComfyUI MiniMax-H3 single-file denoiser via add_file detects the ComfyUI layout,
+ * prefix, and curve-form adaln_t_table dimensions in metadata. */
+TEST(minimaxh3_comfyui_add_sets_layout_and_curve_metadata) {
+    const std::string dir = fresh_dir();
+    write_file(dir + "/model_index.json",
+               "{\"_class_name\":\"MiniMaxH3ModularPipeline\"}");
+    for (const char* sub : { "text_encoder", "transformer", "vae", "audio_vae",
+                             "scheduler", "audio_scheduler" })
+        REQUIRE(std::filesystem::create_directory(dir + "/" + sub));
+    write_file(dir + "/text_encoder/config.json",
+               "{\"model_type\":\"qwen3_vl\",\"text_config\":{\"hidden_size\":256,"
+               "\"num_hidden_layers\":51,\"num_attention_heads\":2,\"num_key_value_heads\":2,"
+               "\"head_dim\":128,\"intermediate_size\":256,\"vocab_size\":256}}");
+    write_shard(dir + "/text_encoder/model.safetensors", { bf16("x", { 2, 2 }, 0) });
+    write_file(dir + "/transformer/config.json",
+               "{\"num_layers\":1,\"hidden_size\":256,\"time_embed_dim\":2688}");
+    write_shard(dir + "/transformer/diffusion_pytorch_model.safetensors",
+                { bf16("context_embedder.weight", { 4, 4 }, 0) });
+    write_file(dir + "/vae/config.json", "{\"latent_channels\":24}");
+    write_shard(dir + "/vae/diffusion_pytorch_model.safetensors", { bf16("v", { 2, 2 }, 0) });
+    write_file(dir + "/audio_vae/config.json", "{\"latent_channels\":32}");
+    write_shard(dir + "/audio_vae/diffusion_pytorch_model.safetensors", { bf16("a", { 2, 2 }, 0) });
+    write_file(dir + "/scheduler/scheduler_config.json", "{\"shift\":12.0}");
+    write_file(dir + "/audio_scheduler/scheduler_config.json", "{\"shift\":3.0}");
+
+    const std::string comfy = dir + "/singularity_pruned.safetensors";
+    write_shard(comfy, {
+        bf16("model.diffusion_model.condition_proj.weight", { 4, 4 }, 1),
+        bf16("model.diffusion_model.blocks.0.attn.qkv_proj.weight", { 12, 4 }, 2),
+        bf16("model.diffusion_model.video_patch_proj.weight", { 4, 4 }, 3),
+        T{ "model.diffusion_model.adaln_t_table", "F32", { 1025, 8 },
+           std::vector<uint8_t>(1025 * 8 * 4, 0) },
+    });
+
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK_EQ(ck.meta().arch, std::string("minimaxh3"));
+    CHECK(ck.meta().get("minimaxh3.transformer_layout") == nullptr);
+    REQUIRE_EQ(ck.add_file(comfy), RAD_OK);
+    REQUIRE(ck.meta().get("minimaxh3.transformer_layout") != nullptr);
+    CHECK_EQ(std::string(ck.meta().get("minimaxh3.transformer_layout")), std::string("comfy"));
+    CHECK_EQ(std::string(ck.meta().get("minimaxh3.transformer_prefix")),
+             std::string("model.diffusion_model."));
+    CHECK_EQ(std::string(ck.meta().get("transformer.adaln_curve_grid")), std::string("1025"));
+    CHECK_EQ(std::string(ck.meta().get("transformer.time_embed_dim")), std::string("8"));
+}
+
+/* Kandinsky ImageSR 2.0 Flash: nested flash_layout flattens into transformer.flash_layout,
+ * finish_kandinsky_sr folds scaling into in_layer, builds out_layer.mod_table and rope_pos,
+ * validates bridge.weight / bridge_bias, and refuses a Flash bundle missing the bridge. */
+TEST(kandinsky_imagesr_flash_finishes_and_validates_bridge) {
+    auto mk_flash = [&](bool with_bridge) {
+        const std::string dir = fresh_dir();
+        std::filesystem::create_directories(dir + "/transformer");
+        std::filesystem::create_directories(dir + "/vae");
+        write_file(dir + "/model_index.json",
+                   "{\"_class_name\":\"KandinskyImageSRPipeline\","
+                   "\"transformer\":[\"kandinsky_image_sr\",\"KandinskyImageSRBakedTransformer3DModel\"],"
+                   "\"vae\":[\"diffusers\",\"AutoencoderKL\"]}");
+        write_file(dir + "/vae/config.json",
+                   "{\"_class_name\":\"AutoencoderKL\",\"scaling_factor\":0.5,"
+                   "\"latent_channels\":4}");
+        write_file(dir + "/transformer/config.json",
+                   "{\"_class_name\":\"KandinskyImageSRBakedTransformer3DModel\","
+                   "\"model_dim\":128,\"ff_dim\":256,\"in_visual_dim\":4,\"out_visual_dim\":4,"
+                   "\"num_visual_blocks\":2,\"baked_latent_size\":4,\"patch_size\":[1,2,2],"
+                   "\"time_dim\":8,\"visual_cond\":false,\"baked_visual_modulation\":true,"
+                   "\"axes_dims\":[32,48,48],\"baked_timesteps\":[0.15,0.244],"
+                   "\"flash_layout\":[[1,128],[2,256]]}");
+        std::vector<T> ts = {
+            bf16("visual_embeddings.in_layer.weight", { 128, 16 }, 1.0f),
+            bf16("time_embed_table", { 2, 8 }, 0.25f),
+            bf16("out_layer.modulation.out_layer.weight", { 256, 8 }, 0.5f),
+            bf16("out_layer.modulation.out_layer.bias", { 256 }, 0.0f),
+        };
+        if (with_bridge) {
+            ts.push_back(bf16("bridge.weight", { 128, 128 }, 0.0f));
+            ts.push_back(bf16("bridge_bias", { 128 }, 0.0f));
+        }
+        write_shard(dir + "/transformer/diffusion_pytorch_model.safetensors", ts);
+        return dir;
+    };
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(mk_flash(/*with_bridge=*/true)), RAD_OK);
+        CHECK_EQ(ck.meta().arch, std::string("kandinskyimagesr"));
+        REQUIRE(ck.meta().get("transformer.flash_layout"));
+        CHECK_EQ(std::string(ck.meta().get("transformer.flash_layout")),
+                 std::string("1 128 2 256"));
+        CHECK(ck.find("transformer.out_layer.mod_table") != nullptr);
+        CHECK(ck.find("transformer.rope_pos") != nullptr);
+        CHECK(ck.find("transformer.bridge.weight") != nullptr);
+        CHECK(ck.find("transformer.bridge_bias") != nullptr);
+    }
+    {
+        Checkpoint ck;
+        CHECK_EQ(ck.open(mk_flash(/*with_bridge=*/false)), RAD_E_FORMAT);
+    }
 }

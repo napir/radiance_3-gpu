@@ -84,6 +84,7 @@
  */
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -289,6 +290,12 @@ struct Model {
     rad_weight w_tok = 0, w_lm_head = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0;
     rad_op op_gather_h = 0, op_gather = 0, op_logits = 0;
+    /* The zero logits rows a decision-head plugin issues instead of op_logits when the batch's
+     * plugin words answer every sampled row (the clef4 plugin's lm_head skip, mirroring the
+     * qwen35 plugins'; the op itself is arch/clef/rad_block_clef.h's clef_logits_fill). Zero for
+     * every other deployment: a plain container then declares and steps the same graph as before,
+     * and a decision batch is a prefill-only step no chat serving records. */
+    rad_op op_logits_fill = 0;
     /* The indexer's within-step buffers store_keys touches are excluded from sharing (declare),
      * so a layer's keys may be issued behind its attention's launches (step_serial, QsaSide). */
     bool   qsa_defer = false;
@@ -354,6 +361,9 @@ static bool hc_wread_on() {
 }
 
 static Model g_model[MAX_SLOTS];
+/* The sizing declare's scratch (RadBuildCtx::shape_probe, declare). At namespace scope so a head
+ * plugin wrapping this trunk follows the same routing as the trunk itself does. */
+static thread_local Model probe_model;
 
 /* The n-gram table's row count, by prime search.
  *
@@ -520,7 +530,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* A sizing declare writes scratch: the step reads g_model, filled by the real declare at the
      * real max_tok (RadBuildCtx::shape_probe). */
-    static thread_local Model probe_model;
     Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
     /* The reset drops the pinned window copy (pipe_bounds); free it first -- a re-declare of the
      * same rank (every rebuild, every test case) otherwise overwrites the pointer and leaks the
@@ -2005,7 +2014,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.b_mtp_hout = decl_b(b, nm.f("mtp_hout"), g.act_dtype, {g.max_logit_rows, g.n_embd});
         /* The 2-bit draft head, when the model holds one: asked once here, since the answer
          * decides the head's buffers and the block reads it back from them. */
-        if (mtp_draft_head_q2(b, MtpHcBlock::head_name(nm), nm.ckpt("lm_head.weight"))) {
+        const char* q2_opt =
+            rad_param_gets(meta->options, meta->n_options, "mtp-draft-head-q2", "on");
+        const bool q2_off =
+            std::strcmp(q2_opt, "off") == 0 ||
+            (std::strcmp(q2_opt, "auto") == 0 && g.world > 1 && !MtpHcBlock::head_sharded(g));
+        if (q2_off && ctx->draft_coupling) {
+            fprintf(stderr, "radiance: qwen4exp: --draft-coupling on requires the 2-bit candidate "
+                            "head's reranked top8 (incompatible with mtp-draft-head-q2=%s)\n",
+                    q2_opt);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (!q2_off &&
+            mtp_draft_head_q2(b, MtpHcBlock::head_name(nm), nm.ckpt("lm_head.weight"))) {
             const int64_t dmpad = ((g.max_logit_rows + 15) / 16) * 16;
             m.b_mtp_dq   = decl_b(b, nm.f("mtp_dq"),   RAD_I8,  {g.max_logit_rows, g.n_embd});
             m.b_mtp_ds   = decl_b(b, nm.f("mtp_ds"),   RAD_F32, {g.max_logit_rows, 1});
@@ -2050,6 +2071,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "round(s), fixed-seed tokens are NOT preserved",
                          (long long)g.max_spec);
             }
+        } else if (q2_off && !ctx->shape_probe && g.rank == 0) {
+            const char* reason = std::strcmp(q2_opt, "auto") == 0 ? " (unreranked TP vocab)" : "";
+            rad_note(b, "qwen4exp: mtp-draft-head-q2=%s disabled 2-bit MTP draft head%s; "
+                        "using full lm_head",
+                     q2_opt, reason);
+            fprintf(stderr, "radiance: qwen4exp: mtp-draft-head-q2=%s disabled 2-bit MTP draft "
+                            "head%s; using full lm_head\n",
+                    q2_opt, reason);
         }
 
         MtpHcBlock::Wire tw{};
@@ -3690,7 +3719,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
      * are sampled and gather the wide stream first on sparse chunks (0 < n_out < T). Always
      * populate m.b_hout (the declared read buffer of op_logits, tracked as prog_.logits_hidden_buf)
      * whenever n_out > 0. */
-    const bool need_full_mixer = m.has_tail_tap || m.cs_head >= 0;
+    /* A decision head's step (the clef4 plugin): the plugin words cover every sampled row, so the
+     * logits row is zero-filled rather than computed, and the head reads the mixer's output for
+     * EVERY token row -- the dense mixer runs even at n_out < T, and its all-rows output in
+     * `a_x.x` is what the head's step_tokens reads (the qwen35 plugins' a_h.x). */
+    const bool decision_rows = m.op_logits_fill && plugin_words_cover_rows(batch);
+    const bool need_full_mixer = m.has_tail_tap || m.cs_head >= 0 || decision_rows;
     const bool sparse_tail =
         !need_full_mixer && m.op_gather_h && batch->n_out > 0 && batch->n_out < T;
     const bool skip_mixer = !need_full_mixer && batch->n_out <= 0;
@@ -3716,7 +3750,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (m.cs_head >= 0) m.calib.tap(c, (size_t)m.cs_head, T);
         if (m.has_tail_tap && !m.layers.empty())
             issue_taps(c, m, (int64_t)m.layers.size() - 1, T);
-        if (batch->n_out > 0) {
+        if (batch->n_out > 0 && !decision_rows) {
             RAD_ISSUE_N(c, m.op_gather, batch->n_out,
                         brows(m.a_x.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
                         brows(m.b_hout, batch->n_out));
@@ -3725,6 +3759,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
     m.calib.after_step(c, T);
 
     if (batch->n_out > 0) {
+        if (decision_rows) {
+            RAD_ISSUE_N(c, m.op_logits_fill, batch->n_out, brows(m.b_logits, batch->n_out));
+            return;
+        }
         RAD_ISSUE_N(c, m.op_logits, batch->n_out,
                     brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
                     brows(m.b_logits, batch->n_out));
@@ -3863,6 +3901,16 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PROBE(qwen4exp_fp8)
+static const char* const kMtpDraftHeadQ2[] = { "auto", "on", "off" };
+static const RadOptionSpec kOptions[] = {
+    { "mtp-draft-head-q2", RAD_OPT_ENUM, "on", kMtpDraftHeadQ2, 3,
+      "2-bit MTP draft head: on uses it when present, auto skips it when unreranked "
+      "(world > 1 without vocab sharding), off always uses lm_head" },
+};
+extern "C" int rad_plugin_option_count(void) { return 1; }
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return i == 0 ? &kOptions[0] : nullptr;
+}
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN_CLAIMS(qwen4exp_fp8, "0.1.0",

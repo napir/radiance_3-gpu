@@ -1,0 +1,55 @@
+# minimax-h3-curve-i8.recipe -- MiniMax-H3 curve-form checkpoints (adaln_t_table) with every
+# quantised linear int8.
+#
+# Same as minimax-h3-i8.recipe without the modulation quantisation rule: a curve-form checkpoint
+# replaces the timestep sinusoid and MLP with an adaln_t_table (`[grid, 8]`), so each block's
+# modulation projection is a K=8 bf16 GEMM that stays bf16 rather than rotated int8. ComfyUI
+# pruned int8 ConvRot releases (such as Minimax-h3_Singularity_ref2va_v3_pruned_int8.safetensors)
+# also store the modulation biases in f16 and the patch/output projection weights in bf16; the
+# cast rules below bring them to the bf16 and f32 dtypes the plugin declares.
+#
+#   rad-convert <MiniMax-H3 pipeline directory> \
+#       --add Minimax-h3_Singularity_ref2va_v3_pruned_int8.safetensors \
+#       --recipe data/recipes/minimax-h3-curve-i8.recipe -o minimax-h3-singularity-v3-pruned-i8.rad
+#
+# To reuse the text encoder and VAEs from an existing minimax-h3-i8.rad container, add
+# `--reuse minimax-h3-i8.rad --changed <denoiser tensor names>`.
+te.blk.*.attn_qkv.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.attn_output.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.ffn_gate_up.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.ffn_down.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.attn_norm.weight            cast dtype=f32
+te.blk.*.ffn_norm.weight             cast dtype=f32
+ref.blk.*.attn_qkv.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+ref.blk.*.attn_output.weight         rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+ref.blk.*.ffn_gate_up.weight         rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+ref.blk.*.ffn_down.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.blk.*.attn_qkv.weight            rtn  codes=i8 group=128 scale=bf16 clamp=sym
+dit.blk.*.attn_output.weight         rtn  codes=i8 group=128 scale=bf16 clamp=sym
+dit.blk.*.ffn_gate_up.weight         rtn  codes=i8 group=128 scale=bf16 clamp=sym
+dit.blk.*.ffn_down.weight            rtn  codes=i8 group=128 scale=bf16 clamp=sym
+dit.blk.*.ada*.bias                  cast dtype=bf16
+dit.nout.lin.bias                    cast dtype=bf16
+dit.video_in.weight                  cast dtype=f32
+dit.audio_in.weight                  cast dtype=f32
+dit.video_out.weight                 cast dtype=f32
+dit.audio_out.weight                 cast dtype=f32
+vae.blk.*.attn_qkv.weight            cast dtype=bf16
+vae.blk.*.attn_out.weight            cast dtype=bf16
+vae.blk.*.ffn_up.weight              cast dtype=bf16
+vae.blk.*.ffn_down.weight            cast dtype=bf16
+vae.proj_out.*                       cast dtype=bf16
+aud.*.weight                         cast dtype=f32
+aenc.d*.w                            cast dtype=bf16
+aenc.d*.b                            cast dtype=bf16
+aenc.pb.*                            cast dtype=bf16
+aenc.b*.u*.c1.weight                 cast dtype=f32
+aenc.b*.u*.c2.weight                 cast dtype=f32
+aenc.cin.weight                      cast dtype=f32
+aenc.fin.weight                      cast dtype=f32
+venc.l*.b*.c1w                       cast dtype=bf16
+venc.l*.b*.c2w                       cast dtype=bf16
+venc.l*.dnw                          cast dtype=bf16
+venc.cout.weight                     cast dtype=bf16
+ups.embed.*                          cast dtype=f32
+ups.*.emb_layers.*                   cast dtype=f32

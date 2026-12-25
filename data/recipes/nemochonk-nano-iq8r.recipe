@@ -1,0 +1,31 @@
+# nemochonk-nano-iq8r.recipe -- NemoChonk-Nano-95B-A7B-Preview with an IQ8R trunk, the routed
+# experts left as Mistral's MXFP4 bytes.
+#
+#   rad-convert <NemoChonk-Nano-95B-A7B-Preview release> \
+#       --recipe data/recipes/nemochonk-nano-iq8r.recipe \
+#       --tokenizer <tokenizer.json> --chat-template deploy/chat-templates/mistrallarge5.jinja \
+#       --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128 \
+#       -o nemochonk-nano-iq8r.rad
+#
+# The trunk's linears become int8 codes in -127..127 with one u8 scale per (row, 256 of K) under
+# one bf16 scale a row, each 128 of K rotated by the unnormalised Hadamard before rounding
+# (transform=fwht128). Round to nearest with a scale search; no calibration data is read.
+#
+# arch/mistrallarge5 declares the latent-norm output and the shared expert's product without the
+# int8 pair, so blk.*.ffn_latent_out.weight and blk.*.ffn_down_shexp.weight cannot be int8 and are
+# left out.
+#
+# Kept as the checkpoint holds them: the routed experts (MXFP4), the router, the norms and
+# scalars, the indexer's attn_idx_wkw (a bf16 LinearQ by design), the MTP head's linears, the
+# Pixtral vision tower, the embedding and the head (declared RAD_BF16 by arch/mistrallarge5),
+# and gdp_ab / gdp_conv1d (bf16 by arch/mistrallarge5).
+
+blk.*.gdp_in.weight                 rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.gdp_out.weight                rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_qkv.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_idx_wq_b.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_up.weight                 rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_latent_in.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_up_shexp.weight           rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search

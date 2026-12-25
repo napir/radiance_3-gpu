@@ -8,6 +8,7 @@
 // WMMA form decodes the head once per 16-row vocabulary tile for every other M.
 #include "r3d.h"
 #include "r3d_args.h"
+#include "r3dh_iqr.h"
 #include "r3dh_wmma.h"
 #include "r3dh_fp8_wmma.h"
 #include "r3dh_enc.h"
@@ -486,6 +487,45 @@ int lm_i8_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc
 
 extern "C" int r3d_rad_logits_gemm_i8(const RadArgs* a, RadStream s) {
     return logits_run<true>(a, s, RAD_I8);
+}
+
+/* An IQR head (r3dh_iqr.h's lm form): the int8 head's kernels with each sixteen codes read at their
+ * width and looked up in the row form's table (lm_codes16), so the arithmetic is the int8 head's
+ * over the same values. libhalo's entry (halo_logits_gemm.hip:449) verbatim but for the rename;
+ * the TB kernels below are already in this file (libr4d's code as it is). */
+extern "C" int r3d_rad_logits_gemm_iqr(const RadArgs* a, RadStream s) {
+    const RadTensor* X = r3d_opt(a, 0);
+    const RadTensor* W = r3d_opt(a, 1);
+    const RadTensor* Y = r3d_opt(a, 2);
+    if (!X || !W || !Y) return R3D_NO(RAD_E_INVAL);
+    if (X->dtype != RAD_BF16 || Y->dtype != RAD_F32 || !r3dh_iqr::is_weight_dtype(W->dtype))
+        return R3D_NO(RAD_E_DTYPE);
+    const uint32_t word = W->dtype & r3dh_iqr::kWordMask;
+    if (!r3dh_iqr::lm_built(word)) return R3D_NO(RAD_E_DTYPE);
+    const r3dh_iqr::Form f = r3dh_iqr::form(word);
+    const long long N = r3d_geti_or(a, "n_vocab", r3d_dim(W, 0));
+    const long long K = r3d_geti_or(a, "n_embd", 0);
+    if (N <= 0 || K <= 0 || K % 128) return R3D_NO(RAD_E_SHAPE);
+    if (W->rank != 2 || W->shape[0] != N || W->shape[1] != K) return R3D_NO(RAD_E_SHAPE);
+    const long stride = (long)r3dh_iqr::lm_row(f, K);
+    long long M = 0, My = 0;
+    const long long x_ld = r3d_rows_pitch(X, K, &M);
+    const long long y_ld = r3d_rows_pitch(Y, N, &My);
+    if (x_ld < 0 || y_ld < 0) return R3D_NO(RAD_E_STRIDE);
+    if (M <= 0 || My < M) return R3D_NO(RAD_E_SHAPE);
+    if (((uintptr_t)r3d_p(X) & 15) || ((uintptr_t)r3d_p(W) & 255)) return R3D_NO(RAD_E_ALIGN);
+    const uint16_t* xp = (const uint16_t*)r3d_p(X);
+    const uint8_t* wp = (const uint8_t*)r3d_p(W);
+    float* yp = (float*)r3d_p(Y);
+    const hipStream_t st = (hipStream_t)s;
+    switch (f.bits) {
+    case 2: logits_launch<true, 2>(xp, wp, yp, (int)M, (int)N, K, stride, x_ld, y_ld, st); break;
+    case 3: logits_launch<true, 3>(xp, wp, yp, (int)M, (int)N, K, stride, x_ld, y_ld, st); break;
+    case 4: logits_launch<true, 4>(xp, wp, yp, (int)M, (int)N, K, stride, x_ld, y_ld, st); break;
+    case 5: logits_launch<true, 5>(xp, wp, yp, (int)M, (int)N, K, stride, x_ld, y_ld, st); break;
+    default: logits_launch<true, 6>(xp, wp, yp, (int)M, (int)N, K, stride, x_ld, y_ld, st); break;
+    }
+    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 extern "C" int r3d_layout_i8_logits(const RadParam* p, int n_p, int operand,

@@ -389,8 +389,8 @@ extern "C" int r4d_rad_gemm_bf16x12_tiled(const RadArgs* a, RadStream s) {
   rc = cfg_for(a, g.K, g.M, R4D_X12_BLOCK, BR_FLAT, &c, (g.N + 15) / 16);
   if (rc != RAD_OK) return rc;
   int tile = (int)r4d_geti_or(a, "tile", 0);
+  if (tile != 0 && tile != 1 && tile != 2) return R4D_NO(RAD_E_SHAPE);
   if (tile == 0) tile = r4d_gemm_bf16_nt_tiled_arm((int)g.M, (int)g.N);
-  if (tile != 1 && tile != 2) return R4D_NO(RAD_E_SHAPE);
   const R4dX12Regions rg = r4d_x12_regions(g.N, g.K, 0);
   const long w = r4d_addr(g.b), wb = (long)(uintptr_t)a->scratch, st = (long)(uintptr_t)s;
   if (x12_unpack(w + rg.sm, w + rg.d, w + rg.e, w + rg.esc, wb, g.N * (g.K / R4D_X12_BLOCK), st))

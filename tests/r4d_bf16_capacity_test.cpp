@@ -102,7 +102,7 @@ void run(int M, int N, int K, const std::vector<std::array<int, 4>>& configs) {
 }
 }
 TEST(bf16_capacity_preserves_existing_kernel_selection) {
-    if (!rad_has_device()) SKIP("requires real device");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     rad::Registry r;
     REQUIRE_EQ(r.load_dir(home() + "/kernels", {"libr4d", "libref"}), RAD_OK);
     // Nomic/Qwen projection widths, a narrow output, and a vision-style K tail. Enlarging
@@ -131,21 +131,21 @@ TEST(bf16_capacity_preserves_existing_kernel_selection) {
     }
 }
 TEST(bf16_capacity_old_boundary_and_ragged_tails) {
-    if (!rad_has_device()) SKIP("requires real device");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     for (int m : {65536, 65537, 131073})
         run(m, 129, 64, {{0, 1, 1, 1}, {0, 4, 3, 2}, {1, 1, 1, 1}, {2, 4, 1, 1}});
 }
 TEST(bf16_capacity_grid_row_rebase) {
-    if (!rad_has_device()) SKIP("requires real device");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     run(65535 * 16 + 1, 17, 64, {{0, 1, 1, 1}});
 }
 TEST(bf16_capacity_unsigned_activation_offset_rebase) {
-    if (!rad_has_device()) SKIP("requires real device");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     // >2^32 BF16 elements (~8 GiB). Host staging stays bounded at 8 MiB.
     run(65539, 129, 65536, {{0, 4, 1, 1}, {1, 4, 1, 1}, {2, 1, 1, 1}});
 }
 TEST(bf16_capacity_preserves_chained_decode_dependencies) {
-    if (!rad_has_device()) SKIP("requires real device");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     KernelPlugin lib;
     lib.open_named_or_throw("libr4d", false);
     const auto* k = lib.row_or_throw("gemm_bf16_nt_m64");
@@ -188,7 +188,7 @@ TEST(bf16_capacity_preserves_chained_decode_dependencies) {
         rad_dev_free(v, RAD_MEM_DEVICE);
 }
 TEST(bf16_capacity_invalid_and_multilaunch_chain_fail_before_issue) {
-    if (!rad_has_device()) SKIP("requires real device");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     KernelPlugin lib;
     lib.open_named_or_throw("libr4d", false);
     RadTensor t[] = {tensor((void*)0x1000, 65539, 65536), tensor((void*)0x2000, 129, 65536),
@@ -216,7 +216,7 @@ TEST(bf16_capacity_invalid_and_multilaunch_chain_fail_before_issue) {
  * ratio-1 compressor's (512 x 5120). The last launch names another split count and must differ:
  * equal bytes above are then the kernels' order, not sums that happen to be exact. */
 TEST(bf16_gemm_rows_keep_their_bytes_at_every_row_count_and_in_every_band) {
-    if (!rad_has_device()) SKIP("requires real device");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     KernelPlugin lib;
     lib.open_named_or_throw("libr4d", false);
     RadStreamGuard s;

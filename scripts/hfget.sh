@@ -37,6 +37,22 @@
 # saturate the link and more only make the destination seek.
 set -e
 
+# Run curl without exposing HF_TOKEN in process argv, restricting protocol to HTTPS and disabling globbing.
+hf_curl() {
+    if [ -n "$HF_TOKEN" ]; then
+        case "$HF_TOKEN" in
+            *'"'*|*'\\'*|*'
+'*|*''*)
+                echo "hfget: HF_TOKEN contains invalid characters" >&2
+                exit 2;;
+        esac
+        printf 'header = "Authorization: Bearer %s"\n' "$HF_TOKEN" \
+            | curl --proto =https --proto-redir =https --globoff -K - "$@"
+    else
+        curl --proto =https --proto-redir =https --globoff "$@"
+    fi
+}
+
 # ---- child mode: one file, named by "<size><tab><oid><tab><path>" in $1, everything else inherited.
 # Size comes first because a non-LFS file has no oid and busybox `xargs -I` strips leading blanks,
 # so a line starting with an empty oid field would arrive one tab short.
@@ -70,14 +86,12 @@ if [ -n "$HFGET_CHILD" ]; then
         echo "  > $path"
     fi
     mkdir -p "$(dirname "$out")"
-    if [ -n "$HF_TOKEN" ]; then
-        curl -sSL --fail --retry 5 --retry-delay 5 --retry-all-errors -C - \
-             -H "Authorization: Bearer $HF_TOKEN" \
-             -o "$out" "https://huggingface.co/$HFGET_REPO/resolve/$HFGET_REV/$path"
-    else
-        curl -sSL --fail --retry 5 --retry-delay 5 --retry-all-errors -C - \
-             -o "$out" "https://huggingface.co/$HFGET_REPO/resolve/$HFGET_REV/$path"
+    if [ -L "$out" ]; then
+        echo "hfget: refusing to write through symlink '$out'" >&2
+        exit 1
     fi
+    hf_curl -sSL --fail --retry 5 --retry-delay 5 --retry-all-errors -C - \
+            -o "$out" -- "https://huggingface.co/$HFGET_REPO/resolve/$HFGET_REV/$path"
     got=$(stat -c %s "$out")
     [ "$got" = "$size" ] || { echo "hfget: $path is $got bytes, listing says $size" >&2; exit 1; }
     # An LFS name carries the sha256 the hub claims. Believe it only after computing it: the
@@ -98,8 +112,18 @@ fi
 # ---- parent ------------------------------------------------------------------------------------
 repo=$1
 [ -n "$repo" ] || { echo "usage: hfget.sh <repo-id> [dest-dir] [revision]" >&2; exit 2; }
+case "$repo" in
+    */*/*|/*|*/|.|..|*..*|*[!A-Za-z0-9._/-]*)
+        echo "hfget: invalid repo-id '$repo'" >&2; exit 2;;
+    */*) ;;
+    *) echo "hfget: repo-id must be owner/name, got '$repo'" >&2; exit 2;;
+esac
 dest=${2:-$HOME/models/$repo}
 rev=${3:-main}
+case "$rev" in
+    ""|/*|*/|.|..|*..*|*[!A-Za-z0-9._/-]*)
+        echo "hfget: invalid revision '$rev'" >&2; exit 2;;
+esac
 jobs=${HFGET_JOBS:-4}
 command -v jq >/dev/null || { echo "hfget: jq is required" >&2; exit 2; }
 command -v curl >/dev/null || { echo "hfget: curl is required" >&2; exit 2; }
@@ -117,12 +141,7 @@ while [ -n "$api" ]; do
     # Report a failed request here rather than letting set -e exit silently with curl's status;
     # exit 3, since nothing has been written yet.
     st=0
-    if [ -n "$HF_TOKEN" ]; then
-        body=$(curl -sSL --fail-with-body -D "$hdr" -H "Authorization: Bearer $HF_TOKEN" "$api") \
-            || st=$?
-    else
-        body=$(curl -sSL --fail-with-body -D "$hdr" "$api") || st=$?
-    fi
+    body=$(hf_curl -sSL --fail-with-body -D "$hdr" -- "$api") || st=$?
     [ "$(printf '%s' "$body" | jq -r 'type' 2>/dev/null)" = "array" ] || {
         rm -f "$hdr"
         echo "hfget: listing $repo@$rev failed (curl exit $st)" >&2
@@ -133,6 +152,12 @@ while [ -n "$api" ]; do
     listing=$(printf '%s\n%s' "$listing" "$body" | jq -s 'add')
     api=$(tr -d '\r' < "$hdr" | sed -n 's/^[Ll]ink: *<\([^>]*\)>; *rel="next".*/\1/p' | head -1)
     rm -f "$hdr"
+    if [ -n "$api" ]; then
+        case "$api" in
+            https://huggingface.co/*) ;;
+            *) echo "hfget: refusing pagination Link to non-HuggingFace URL" >&2; exit 1;;
+        esac
+    fi
     page=$((page + 1))
     [ "$page" -gt 200 ] && { echo "hfget: listing did not terminate after 200 pages" >&2; exit 1; }
 done

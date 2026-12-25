@@ -65,6 +65,31 @@ __device__ __forceinline__ long long key_off(const int32_t* bt_row, int bi, int 
     }
 }
 
+/* attn_paged_rel's extra operands (libref ref_attn_paged_rel): key j of query row i (position pos)
+ * gets the unscaled bias r[i, h] . rel_proj[:, pos - j] for 0 <= pos - j < extent, and a sink logit
+ * per (row, head) joins the softmax's maximum and denominator with no value. All bf16. */
+constexpr int kRelMaxD = 32;
+struct RelArgs {
+    const void* r = nullptr;          /* [rows, q_heads, d_rel] at r_rs / r_hs */
+    const void* rp = nullptr;         /* [d_rel, extent] at rp_c / rp_d */
+    const void* sink = nullptr;       /* [rows, q_heads] at s_rs / s_hs */
+    long long r_rs = 0, r_hs = 0, rp_c = 0, rp_d = 0, s_rs = 0, s_hs = 0;
+    int d_rel = 0, extent = 0;
+    int r_f32 = 0, rp_f32 = 0, s_f32 = 0;   /* each bf16 or f32 */
+};
+
+__device__ __forceinline__ float rel_ld(const void* p, int f32, long long i)
+{
+    return f32 ? ((const float*)p)[i] : bf16_to_f32(((const uint16_t*)p)[i]);
+}
+
+/* The sink's share: out = o / l * 1 / (1 + exp(sink - lse)); no visible key stays a zero row. */
+__device__ __forceinline__ float rel_sink_factor(const RelArgs& rel, int q_tok, int h_q, float lse)
+{
+    const float sv = rel_ld(rel.sink, rel.s_f32, (long long)q_tok * rel.s_rs + (long long)h_q * rel.s_hs);
+    return 1.0f / (1.0f + expf(sv - lse));
+}
+
 /* ---- main paged attention kernel (handles both unsplit and split-KV) ------------------------
  *
  * Grid: blockIdx.x is the KV head `h_kv`, blockIdx.y the query tile. Without `cu_seqlens`,
@@ -83,7 +108,7 @@ __device__ __forceinline__ long long key_off(const int32_t* bt_row, int bi, int 
  * KV head share one read; at GQA 16 two blocks share it 8-way; at GQA 2 (the sliding layers) up to
  * four tokens of two heads; and at prefill eight rows of the same sequence.
  */
-template <int HD, int GQA, int KV_KIND, int PB = kBlockSize> /* KV_KIND: 0 bf16, 1 fp8_e4m3, 2 i8 */
+template <int HD, int GQA, int KV_KIND, int PB = kBlockSize, bool REL = false> /* KV_KIND: 0 bf16, 1 fp8_e4m3, 2 i8 */
 __global__ void __launch_bounds__(kNThreads)
 attn_paged_kernel(const uint16_t* __restrict__ q,
                   const void* __restrict__ kv_cache,
@@ -98,7 +123,8 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
                   int num_seqs, int q_len_param, int n_head_kv, int max_blocks_per_seq,
                   long long q_row_stride, long long o_row_stride,
                   long long kv_nb0, long long kv_nb1, long long kv_nb2,
-                  float sm_scale, int causal, int window, int ahead, int num_splits, int des_per)
+                  float sm_scale, int causal, int window, int ahead, int num_splits, int des_per,
+                  RelArgs rel)
 {
     constexpr int NC = HD / 128;   /* 128 dims per 32-lane subwave (4 dims/lane) */
 
@@ -201,6 +227,19 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
         }
     }
 
+    /* attn_paged_rel: lane l scores the bias of key (l & 15) of each page over the c = l >> 4, +2,
+     * ... half of r's d_rel columns, then the xor-16 pair sums; r is held for those columns. */
+    float rv[kRelMaxD / 2];
+    if constexpr (REL) {
+#pragma unroll
+        for (int i = 0; i < kRelMaxD / 2; ++i) {
+            const int c = (hlane >> 4) + 2 * i;
+            rv[i] = (sw_active && c < rel.d_rel)
+                        ? rel_ld(rel.r, rel.r_f32, (long long)q_tok * rel.r_rs + (long long)h_q * rel.r_hs + c)
+                        : 0.0f;
+        }
+    }
+
     /* fp8 descales are per (sequence, kv head) [num_seqs, n_head_kv]; a single-element tensor broadcasts. */
     const int des_i  = des_per ? seq_id * n_head_kv + h_kv : 0;
     const float k_sc = (KV_KIND == 1 && k_descale) ? k_descale[des_i] : 1.0f;
@@ -237,6 +276,21 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
             }
 #pragma unroll
             for (int t = 0; t < kBlockSize; ++t) sc[t] = subwave_sum32(sc[t]);
+            if constexpr (REL) {
+                const int dist = q_pos - (k_base + (hlane & 15));
+                float b = 0.0f;
+                if (dist >= 0 && dist < rel.extent) {
+#pragma unroll
+                    for (int i = 0; i < kRelMaxD / 2; ++i) {
+                        const int c = (hlane >> 4) + 2 * i;
+                        if (c < rel.d_rel)
+                            b += rv[i] * rel_ld(rel.rp, rel.rp_f32, (long long)c * rel.rp_c + (long long)dist * rel.rp_d);
+                    }
+                }
+                b += cdna_xor_lane<16>(b);
+#pragma unroll
+                for (int t = 0; t < kBlockSize; ++t) sc[t] += __shfl(b, t, 32);
+            }
             float m_pg = -INFINITY;
 #pragma unroll
             for (int t = 0; t < kBlockSize; ++t) {
@@ -405,7 +459,9 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
             po[d0 + 3] = o_acc[c][3] * inv_l;
         }
     } else {
-        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        if constexpr (REL)
+            if (l_i > 0.0f) inv_l *= rel_sink_factor(rel, q_tok, h_q, m_i + logf(l_i));
         uint16_t* dst = out + (long long)q_tok * o_row_stride + (long long)h_q * HD;
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
@@ -683,7 +739,8 @@ attn_merge_kernel(const float* __restrict__ partial_o,
                   const float* __restrict__ partial_lse,
                   const int32_t* __restrict__ cu_seqlens,
                   uint16_t* __restrict__ out,
-                  int total_q_rows, int num_seqs, int n_head_q, int num_splits, long long o_row_stride)
+                  int total_q_rows, int num_seqs, int n_head_q, int num_splits, long long o_row_stride,
+                  RelArgs rel)
 {
     const int row_qh = (int)blockIdx.x;
     if (row_qh >= total_q_rows * n_head_q) return;
@@ -703,7 +760,8 @@ attn_merge_kernel(const float* __restrict__ partial_o,
         const float my_w = (lane < num_splits && max_lse > -INFINITY && my_lse > -INFINITY)
                            ? expf(my_lse - max_lse) : 0.0f;
         const float sum_w = wave_sum(my_w);
-        const float inv_w = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
+        float inv_w = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
+        if (rel.sink && sum_w > 0.0f) inv_w *= rel_sink_factor(rel, q_tok, h_q, max_lse + logf(sum_w));
         s_w[lane] = my_w * inv_w;
     }
     __syncthreads();
@@ -765,7 +823,8 @@ int64_t attn_scratch_bytes(const RadArgs* a)
 }
 
 template <int HD, int GQA>
-int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, bool ahead)
+int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, bool ahead,
+                      bool rel = false)
 {
     const RadTensor* Q   = cdna_opt(a, 0);
     const RadTensor* KV  = cdna_opt(a, 1);
@@ -774,7 +833,7 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
     const RadTensor* KD  = cdna_opt(a, 4);
     const RadTensor* VD  = cdna_opt(a, 5);
     const RadTensor* CU  = cdna_opt(a, 6);
-    const RadTensor* Out = cdna_opt(a, 7);
+    const RadTensor* Out = cdna_opt(a, rel ? 10 : 7);
     if (!Q || !KV || !BT || !Seq || !Out) return CDNA_NO(RAD_E_INVAL);
     if (Q->dtype != RAD_BF16 || Out->dtype != RAD_BF16) return CDNA_NO(RAD_E_DTYPE);
     if (BT->dtype != RAD_I32 || Seq->dtype != RAD_I32 || !cdna_contig(BT) || !cdna_contig(Seq))
@@ -820,6 +879,28 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
     if (!allow_pitched_q && q_ld != q_cols)
         return CDNA_NO(RAD_E_STRIDE);
 
+    RelArgs relv{};
+    if (rel) {
+        const RadTensor *R = cdna_opt(a, 7), *RP = cdna_opt(a, 8), *SK = cdna_opt(a, 9);
+        if (!R || !RP || !SK) return CDNA_NO(RAD_E_INVAL);
+        for (const RadTensor* T : {R, RP, SK})
+            if (T->dtype != RAD_BF16 && T->dtype != RAD_F32) return CDNA_NO(RAD_E_DTYPE);
+        const long long d_rel = cdna_geti_or(a, "d_rel", 0), extent = cdna_geti_or(a, "extent", 0);
+        if (d_rel < 1 || d_rel > kRelMaxD || extent < 1 || RP->rank != 2 || RP->shape[0] != d_rel ||
+            RP->shape[1] != extent)
+            return CDNA_NO(RAD_E_SHAPE);
+        long long mr = 0, ms = 0;
+        const long long r_ld = cdna_rows_pitch(R, (long long)n_head_q * d_rel, &mr);
+        const long long s_ld = cdna_rows_pitch(SK, n_head_q, &ms);
+        if (r_ld < 0 || s_ld < 0 || mr < total_q || ms < total_q) return CDNA_NO(RAD_E_SHAPE);
+        relv.r = cdna_p(R);   relv.r_rs = r_ld;  relv.r_hs = d_rel;
+        relv.rp = cdna_p(RP); relv.rp_c = RP->stride[0]; relv.rp_d = RP->stride[1];
+        relv.sink = cdna_p(SK); relv.s_rs = s_ld; relv.s_hs = 1;
+        relv.r_f32 = R->dtype == RAD_F32; relv.rp_f32 = RP->dtype == RAD_F32;
+        relv.s_f32 = SK->dtype == RAD_F32;
+        relv.d_rel = (int)d_rel; relv.extent = (int)extent;
+    }
+
     const int num_seqs = CU ? (int)(cdna_numel(CU) - 1) : (int)cdna_dim(BT, 0);
     const int max_blocks_per_seq = (int)cdna_dim(BT, 1);
     if (num_seqs <= 0 || max_blocks_per_seq <= 0 || cdna_numel(Seq) < num_seqs)
@@ -861,7 +942,7 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
                        ((KV->stride[0] * kv_es) % kv_al) == 0 && cdna_aligned(cdna_p(KV), kv_al);
     CdnaSplitCfg pf_cfg;
     cdna_cfg_split(a, &pf_cfg);                      /* a stated split count keeps the split kernel */
-    if (pf_max_q >= 16 && pf_cfg.splits <= 1 && kv_ok && (q_ld % 8) == 0 && (o_ld % 4) == 0 &&
+    if (!rel && pf_max_q >= 16 && pf_cfg.splits <= 1 && kv_ok && (q_ld % 8) == 0 && (o_ld % 4) == 0 &&
         cdna_aligned(cdna_p(Q), 16) && cdna_aligned(cdna_p(Out), 8)) {
         const long long max_q_per_seq = pf_max_q;
         const dim3 pgrid((unsigned)((max_q_per_seq * GQA + 63) / 64), (unsigned)n_head_kv, (unsigned)num_seqs);
@@ -912,18 +993,19 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
     const dim3 block(kNThreads);
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
 
-    auto launch_dec = [&](auto pbc) {
+    auto launch_dec = [&](auto pbc, auto rvc) {
         constexpr int PBV = decltype(pbc)::value;
+        constexpr bool RV = decltype(rvc)::value;
         if (kv_kind == 0)
-            CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 0, PBV>)), grid, block, s,
+            CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 0, PBV, RV>)), grid, block, s,
                          (const uint16_t*)cdna_p(Q), cdna_p(KV), (const int32_t*)cdna_p(BT),
                          (const int32_t*)cdna_p(Seq), nullptr, nullptr,
                          CU ? (const int32_t*)cdna_p(CU) : nullptr, (uint16_t*)cdna_p(Out),
                          partial_o, partial_lse, num_seqs, q_len_param, n_head_kv, max_blocks_per_seq,
                          q_ld, o_ld, KV->stride[0], KV->stride[1], KV->stride[2],
-                         sm_scale, causal, window, ahead ? 1 : 0, num_splits, des_per);
+                         sm_scale, causal, window, ahead ? 1 : 0, num_splits, des_per, relv);
         else if (kv_kind == 1)
-            CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 1, PBV>)), grid, block, s,
+            CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 1, PBV, RV>)), grid, block, s,
                          (const uint16_t*)cdna_p(Q), cdna_p(KV), (const int32_t*)cdna_p(BT),
                          (const int32_t*)cdna_p(Seq),
                          KD ? (const float*)cdna_p(KD) : nullptr,
@@ -931,24 +1013,27 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
                          CU ? (const int32_t*)cdna_p(CU) : nullptr, (uint16_t*)cdna_p(Out),
                          partial_o, partial_lse, num_seqs, q_len_param, n_head_kv, max_blocks_per_seq,
                          q_ld, o_ld, KV->stride[0], KV->stride[1], KV->stride[2],
-                         sm_scale, causal, window, ahead ? 1 : 0, num_splits, des_per);
+                         sm_scale, causal, window, ahead ? 1 : 0, num_splits, des_per, relv);
         else
-            CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 2, PBV>)), grid, block, s,
+            CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 2, PBV, RV>)), grid, block, s,
                          (const uint16_t*)cdna_p(Q), cdna_p(KV), (const int32_t*)cdna_p(BT),
                          (const int32_t*)cdna_p(Seq), nullptr, nullptr,
                          CU ? (const int32_t*)cdna_p(CU) : nullptr, (uint16_t*)cdna_p(Out),
                          partial_o, partial_lse, num_seqs, q_len_param, n_head_kv, max_blocks_per_seq,
                          q_ld, o_ld, KV->stride[0], KV->stride[1], KV->stride[2],
-                         sm_scale, causal, window, ahead ? 1 : 0, num_splits, des_per);
+                         sm_scale, causal, window, ahead ? 1 : 0, num_splits, des_per, relv);
     };
-    if (pb4) launch_dec(std::integral_constant<int, 4>{});
-    else     launch_dec(std::integral_constant<int, kBlockSize>{});
+    if (rel) {
+        if (pb4) return CDNA_NO(RAD_E_SHAPE);
+        launch_dec(std::integral_constant<int, kBlockSize>{}, std::true_type{});
+    } else if (pb4) launch_dec(std::integral_constant<int, 4>{}, std::false_type{});
+    else            launch_dec(std::integral_constant<int, kBlockSize>{}, std::false_type{});
 
     if (num_splits > 1) {
         const dim3 mgrid((unsigned)(total_q * n_head_q)), mblock(HD);
         CDNA_KLAUNCH(CDNA_KNAME((attn_merge_kernel<HD>)), mgrid, mblock, s,
                      partial_o, partial_lse, CU ? (const int32_t*)cdna_p(CU) : nullptr,
-                     (uint16_t*)cdna_p(Out), (int)total_q, num_seqs, n_head_q, num_splits, o_ld);
+                     (uint16_t*)cdna_p(Out), (int)total_q, num_seqs, n_head_q, num_splits, o_ld, relv);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
@@ -1204,3 +1289,10 @@ CDNA_WIN_DEF(512, 8)
 CDNA_WIN_DEF(512, 16)
 
 #undef CDNA_WIN_DEF
+
+/* attn_paged_rel (Inkling 2): q kv_cache block_table seqused [k_descale] [v_descale] [cu_seqlens]
+ * r rel_proj sink out, through attn_paged_kernel's REL form at every height. */
+extern "C" int cdna_rad_attn_paged_rel_h128_gqa3(const RadArgs* a, RadStream s)
+{ return launch_attn_paged<128, 3>(a, s, true, false, true); }
+extern "C" int64_t cdna_rad_attn_paged_rel_h128_gqa3_scratch(const RadArgs* a)
+{ return attn_scratch_bytes<128, 3>(a); }

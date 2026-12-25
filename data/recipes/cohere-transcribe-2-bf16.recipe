@@ -1,0 +1,20 @@
+# cohere-transcribe-2-bf16.recipe -- Cohere Transcribe 2 (an encoder-decoder ASR with word
+# timestamps) at bf16. Every weight stays as the release holds it; the one thing computed here is
+# the conformer's batch norm, folded into the per-channel affine it is in evaluation mode:
+#   (x - mean) / sqrt(var + eps) * gain + bias  ==  (x - mean') / std'
+#   std' = std / gain,  mean' = mean - bias * std / gain
+# so the model serves it with a channel norm and no eps, and the four tensors the checkpoint ships
+# (running_mean, running_var, weight, bias) become two vectors, `a.blk.N.bnm` and `a.blk.N.bnv`.
+#
+#   rad-convert <CohereLabs/cohere-transcribe-2.0> \
+#       --tokenizer2 <CohereLabs/cohere-transcribe-2.0>/alignment_tokenizer/tokenizer.json \
+#       --chat-template data/cohereasrv2-chat-template.jinja \
+#       --recipe data/recipes/cohere-transcribe-2-bf16.recipe \
+#       -o cohere-transcribe-2-bf16.rad
+#
+# The chat template is the repository's, not the checkpoint's: the checkpoint's reads `language`
+# and `transcript_mode` off a content block this engine's chat message does not carry, and builds
+# its markers by concatenation. See the file's own comment.
+
+a.blk.*.bnm   cast dtype=bf16
+a.blk.*.bnv   cast dtype=bf16

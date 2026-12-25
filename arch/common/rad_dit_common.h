@@ -108,13 +108,14 @@ inline rad_op dit_s2d_pack(RadBuilder* b, int64_t rows, int64_t cin, int64_t cou
               { in, out }, { out });
 }
 
+/* `b_inp`, the lanes' picture latents (RAD_GEN_COND_INIT), starts an image from its picture. */
 inline rad_op dit_randn_lanes(RadBuilder* b, int64_t rows, int64_t C, int64_t stride,
-                              rad_buf b_state) {
-    return rw(b, RAD_OP(b, "randn_lanes",
-                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", C),
-                                   RAD_INT("stride", stride), RAD_STR("dtype", "bf16")),
-                        RAD_NOWEIGHTS),
-              { b_state }, { b_state });
+                              rad_buf b_state, rad_buf b_inp = 0) {
+    rad_op op = RAD_OP(b, "randn_lanes",
+                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", C),
+                                  RAD_INT("stride", stride), RAD_STR("dtype", "bf16")),
+                       RAD_NOWEIGHTS);
+    return b_inp ? rw(b, op, { b_state, b_inp }, { b_state }) : rw(b, op, { b_state }, { b_state });
 }
 
 inline rad_op dit_lane_gather(RadBuilder* b, int64_t rows, int64_t C, int64_t stride,
@@ -206,9 +207,14 @@ inline void dit_fill_scheduler(RadGeneratorDecl& d, const RadModelMeta* meta,
 inline void dit_issue_randn_gather(RadCtx* c, rad_op op_randn, rad_op op_lgather, int64_t rows,
                                    int64_t S, const RadGenBatch* G, const RadOperand& lanes,
                                    const RadOperand& cu, rad_buf b_state, int64_t LR,
-                                   rad_buf b_lat) {
-    RAD_ISSUE_N(c, op_randn, rows, praw(G->flags, RAD_I32, S), praw(G->seed, RAD_U32, 2 * S),
-                lanes, cu, brows(b_state, LR));
+                                   rad_buf b_lat, rad_buf b_inp = 0) {
+    if (b_inp)
+        RAD_ISSUE_N(c, op_randn, rows, praw(G->flags, RAD_I32, S),
+                    praw(G->seed, RAD_U32, 2 * S), lanes, cu, brows(b_state, LR),
+                    praw(G->sigma, RAD_F32, S), brows(b_inp, LR));
+    else
+        RAD_ISSUE_N(c, op_randn, rows, praw(G->flags, RAD_I32, S),
+                    praw(G->seed, RAD_U32, 2 * S), lanes, cu, brows(b_state, LR));
     RAD_ISSUE_N(c, op_lgather, rows, brows(b_state, LR), lanes, cu, brows(b_lat, rows));
 }
 

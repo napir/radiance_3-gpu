@@ -41,5 +41,6 @@ inline const RadChatFormat* chat_format(const RadModelMeta*) { return &kFlintCha
 RAD_ARCH_CHAT_FORMAT(flint)
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN(flint, "flint", "", "0.1.0",
-                "Recursive Flint: 2 dense + 47 sigmoid MoE layers, sink attention, 513 window")
+                "Recursive Flint: 2 dense + 47 sigmoid MoE layers, sink attention, 513 window, "
+                "a DFlash2 drafter")
 #endif

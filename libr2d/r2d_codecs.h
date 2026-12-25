@@ -60,6 +60,66 @@ R2D_HD uint16_t f32_to_bf16(float f) {
 R2D_HD float bf16w_lo(uint32_t w) { return r2d_float_of(w << 16); }
 R2D_HD float bf16w_hi(uint32_t w) { return r2d_float_of(w & 0xffff0000u); }
 
+/* ================================================================== e4m3 */
+
+/* OCP fp8 e4m3 ("e4m3fn"): 1-4-3, bias 7, no infinity, S1111111 the only NaN, max 448. Widening is
+ * exact -- 4 mantissa bits into 23 -- which is what lets a kernel decode a weight row with it and
+ * match libref, whose rad_fp8e4m3_to_f32 this is (abi/rad_plugin.h), one element a table entry. */
+R2D_HD float e4m3_to_f32(uint8_t b) {
+    const uint32_t s = (uint32_t)(b >> 7) << 31;
+    uint32_t e = (uint32_t)(b >> 3) & 0xfu;
+    uint32_t m = (uint32_t)b & 0x7u;
+    uint32_t u;
+    if (e == 0u) {
+        if (m == 0u) {
+            u = s;
+        } else {
+            int sh = 0;
+            while (!(m & 0x8u)) { m <<= 1; ++sh; }
+            m &= 0x7u;
+            u = s | ((uint32_t)(127 - 6 - sh) << 23) | (m << 20);
+        }
+    } else if (e == 0xfu && m == 0x7u) {
+        u = s | 0x7fc00000u;
+    } else {
+        u = s | ((e - 7u + 127u) << 23) | (m << 20);
+    }
+    return r2d_float_of(u);
+}
+
+/* The narrowing, saturating at 448 rather than overflowing (every fp8 cast in this project clamps)
+ * and rounding to nearest even: abi/rad_plugin.h's rad_f32_to_fp8e4m3, element for element. */
+R2D_HD uint8_t f32_to_e4m3(float f) {
+    const uint32_t u = r2d_bits_of(f);
+    const uint8_t s = (uint8_t)((u >> 24) & 0x80u);
+    uint32_t a = u & 0x7fffffffu;
+    uint32_t m;
+    int e;
+    if (a > 0x7f800000u) return (uint8_t)(s | 0x7fu);          /* nan */
+    if (a >= 0x43e00000u) return (uint8_t)(s | 0x7eu);         /* >= 448: the largest finite */
+    e = (int)(a >> 23) - 127;
+    m = a & 0x7fffffu;
+    if (e < -10) return s;                                     /* below half the smallest */
+    if (e < -6) {                                              /* subnormal fp8 */
+        const int sh = -6 - e + 20;
+        const uint32_t lo = (m | 0x800000u) & ((1u << sh) - 1u);
+        uint32_t q = (m | 0x800000u) >> sh;
+        const uint32_t half = 1u << (sh - 1);
+        if (lo > half || (lo == half && (q & 1u))) ++q;
+        return (uint8_t)(s | q);
+    }
+    {
+        uint32_t q = m >> 20;
+        const uint32_t lo = m & 0xfffffu;
+        int ee;
+        if (lo > 0x80000u || (lo == 0x80000u && (q & 1u))) ++q;
+        ee = e + 7;
+        if (q == 0x8u) { q = 0; ++ee; }
+        if (ee > 15 || (ee == 15 && q >= 7u)) return (uint8_t)(s | 0x7eu);
+        return (uint8_t)(s | ((uint32_t)ee << 3) | q);
+    }
+}
+
 /* ================================================================== f16 */
 
 R2D_HD float f16_to_f32(uint16_t h) {

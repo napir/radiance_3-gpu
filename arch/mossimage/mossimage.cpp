@@ -1,4 +1,5 @@
-/* mossimage -- MOSS-Image (OpenMOSS-Team/MOSS-Image-SFT): a prompt to one RGB picture.
+/* mossimage -- MOSS-Image (OpenMOSS-Team/MOSS-Image-SFT): a prompt, and with the `references`
+ * option reference pictures, to one RGB picture.
  *
  * ============================== THE MODEL ==============================
  *
@@ -31,6 +32,24 @@
  * conditioning rows in this plugin's store at every lane and branch, DENOISE runs the joint
  * sequence once a step for each entry (two with guidance), DECODE unpacks and decodes.
  *
+ * ============================== REFERENCE PICTURES ==============================
+ *
+ * The release makes pictures from text only. Edit adapters trained for it read reference pictures
+ * as a prefix the prompt and the image attend to, which the `references` option serves
+ * (`prefix-t0`): each picture is encoded by the VAE's encoder (the BatchNorm-normalised 2x2
+ * tokens, as the decoder reads them) and goes through `video_embedder` and every block at timestep
+ * 0, attending only to the pictures, at rotary positions (k + 1, 0, h, w) for picture k with h and
+ * w centred as the image's are. Nothing in that pass depends on the prompt or the step, so the
+ * COND pass runs it once and keeps each block's keys (normed and rotated) and values; every
+ * denoising entry is then [prompt | image] as without pictures, and its attention reads its own
+ * keys followed by the pictures' (`attn_cross`). The core lays a picture's latent rows into every
+ * entry (the JOINT_STEP layout); the plugin drops them from the pass it runs (plan_refs). One
+ * picture is in flight at a time (kMaxLanes), so one set of keys and values serves. They take 42
+ * blocks x 2 x 3072 bf16 values a picture token, 2.2 GiB at tp 1 for each picture a request may
+ * carry (with the encoder's working set about 2.5 GiB), so they are declared only with the
+ * option. The store keeps the prompt's rows alone, and a prompt may not take the rows the core
+ * reserves for pictures a request does not carry.
+ *
  * ============================== TWO RANKS ==============================
  *
  * At two ranks nothing is split across them, unless the model asks for the weights split (the
@@ -52,7 +71,7 @@
  *
  * The DiT (`transformer/`) is declared as `dit.*` and its text refiner as `txt.*`; the trunk
  * (`text_encoder/`'s `language_model.*`) as `te.*` and its unused vision tower as `v.*`; the
- * VAE's decoder as `vae.*` and its unused encoder as `venc.*`. Each declaration's map_* call
+ * VAE's decoder as `vae.*` and its encoder as `venc.*`. Each declaration's map_* call
  * names the checkpoint tensors it reads. The one thing the engine cannot express is the DiT's
  * rotary positions, which the plugin writes into a host buffer itself (write_positions).
  */
@@ -66,6 +85,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -83,6 +103,19 @@ enum { kMaxLanes = 1 };
 enum { kUncondSkip = 22 };
 /* The delta net's tile, which `gdn_conv_prep`'s gate cumsum is cut at (rad_block_gdn_q.h's 64). */
 enum { kGdnChunk = 64 };
+/* Reference pictures (the `references` option): each resized to 1024 x 1024 pixels of area at its
+ * own aspect, four at most; --image-gen-max-refs says how many, one when it does not. */
+enum { kMaxRefs = 4, kRefArea = 1024 * 1024 };
+/* A picture's latent tokens at most: its area over 16 x 16 and the slack of its sides' rounding
+ * (the driver's bound). */
+static inline int64_t ref_tokens_max() { return (int64_t)kRefArea / 256 * 11 / 10 + 64; }
+/* The pictures a request may carry: none without the `references` option, otherwise as many as
+ * --image-gen-max-refs (`asked`) says, one when it says nothing. */
+static int64_t max_refs_of(const RadModelMeta* meta, int64_t asked) {
+    const char* refs = rad_param_gets(meta->options, meta->n_options, "references", "none");
+    if (!refs || std::strcmp(refs, "prefix-t0") != 0) return 0;
+    return asked > 0 ? std::min<int64_t>(asked, kMaxRefs) : 1;
+}
 
 /* Weight groups: the trunk's layers take 0..31, so everything model-level starts well clear. */
 enum : int {
@@ -123,13 +156,31 @@ struct DitLayer {
     rad_weight w_n1 = 0, w_n2 = 0, w_qn = 0, w_kn = 0;
     LinearQ    qkv{}, o{}, gate_up{}, down{};
     rad_op op_n1 = 0, op_n2 = 0, op_qkr = 0, op_attn = 0, op_situ = 0, op_ar1 = 0, op_ar2 = 0;
+    /* Reference pictures: the block's keys and values for them into the cache (COND), and an
+     * entry's own beside them for its attention (DENOISE). */
+    rad_op op_kvcap = 0, op_kvj = 0, op_xattn = 0;
+};
+
+/* A denoising pass with reference pictures, as the plugin runs it: the core lays each entry out
+ * as [prompt | pictures | image], and the pictures' rows are left out, since their keys and values
+ * are the COND pass's. `src` names each row's source as RadGenBatch::src does (a store row at
+ * `cond_rows` a lane and branch, or an image row), `cu` bounds each entry's rows and `img` places
+ * the compact image order's rows. Each entry's attention reads its own keys and then the pictures'
+ * `nr`: `ck` bounds those runs, and `kv` names each key's source for gather_rows2 -- the pictures'
+ * cache row k, or -(1 + r) for row r of the pass. */
+struct RefPlan {
+    std::vector<int32_t> src, cu, ck, kv, img;
 };
 
 struct Model {
     Names nm{""};
     Geom  gt{}, gd{};
     int64_t max_tok = 0;
+    /* A conditioning's rows in the store: the prompt's. The core's conditioning also lays out the
+     * reference pictures (`ref_rows` for `max_refs` of them, 0 without the `references` option),
+     * which the store does not keep (REFERENCE PICTURES). */
     int64_t cond_rows = kMaxCond;
+    int64_t max_refs = 0, ref_rows = 0;
     int64_t pass_rows = 0;
     /* The delta net's geometry, which only the trunk's declare reads and only its step needs:
      * 16 key and 32 value heads of 128, one convolution of 8192 channels, `conv_width` 4. */
@@ -193,6 +244,21 @@ struct Model {
     /* Probed in declare() on m.dit[0].qkv and m.te[0].gate_up before declare_te/declare_dit. */
     std::vector<DitLayer> dit;
 
+    /* ---- the reference pictures: the encoder, `video_embedder` into the pass's rows, every
+     * block's keys and values ([layer, ref_rows] rows of [k | v]), and the plan arrays
+     * (plan_refs) */
+    Vae         enc{};
+    Flux2VaeEnc venc{};
+    std::map<std::string, std::string> enc_names;
+    rad_op  op_ri = 0;
+    rad_buf b_kv = 0, b_kvj = 0, b_jsrc = 0, b_jcu = 0, b_jck = 0, b_jkv = 0, b_jimg = 0,
+            b_kidx = 0, b_rcu = 0;
+    /* The plan on the device and what it was made from (S, the entries, their lanes and the
+     * pictures' rows): a request's steps share one. `kidx_up`: b_kidx holds its identity. */
+    mutable RefPlan              plan;
+    mutable std::vector<int32_t> plan_key;
+    mutable bool                 kidx_up = false;
+
     /* ---- the decoder */
     Vae        dec{};
     Flux2VaeIn vin{};
@@ -207,7 +273,13 @@ static Model g_model[MAX_SLOTS];
 /* The plugin's options (rad_abi.h, "plugin options"): `plugin-options: { mossimage: { ... } }` in
  * radiance.yaml, server-wide or a model's own. */
 static const char* const kTpSplitValues[] = { "auto", "weights", "branches" };
+static const char* const kReferencesValues[] = { "none", "prefix-t0" };
 static const RadOptionSpec kOptions[] = {
+    { "references", RAD_OPT_ENUM, "none", kReferencesValues, 2,
+      "reference pictures for /v1/images/edits: none, or prefix-t0, each picture encoded once at "
+      "timestep 0 attending only to the pictures, its keys and values kept for every block and "
+      "attended by the prompt and the image (what edit adapters for this model are trained on; "
+      "about 2.5 GiB of VRAM at tp 1 for each picture --image-gen-max-refs allows, 1 by default)" },
     { "tp-split", RAD_OPT_ENUM, "auto", kTpSplitValues, 3,
       "what two cards divide: branches, the whole model on each card and one of a guided step's "
       "two passes each (faster, the one-card picture, more VRAM a card); weights, every linear "
@@ -246,7 +318,7 @@ static int check_format(const RadModelMeta* meta) {
 static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     Geom& g = m.gt;
     Names& nm = m.nm;
-    const int64_t T = m.cond_rows;
+    const int64_t T = kMaxCond;
     const int64_t E = g.n_embd, hd = g.head_dim;
     /* The trunk's full attention is replicated at every world: its weights, buffers and op rows
      * take the whole counts, while the FFN takes g's per-rank n_ff and all-reduces its partial
@@ -491,7 +563,7 @@ static int declare_txt(RadBuilder* b, const RadModelMeta* meta, Model& m) {
      * sharded DiT blocks below. */
     const int64_t nh = g.world > 1 ? g.n_head_all : g.n_head;
     const int64_t nhk = g.world > 1 ? g.n_head_kv_all : g.n_head_kv;
-    const int64_t T = m.cond_rows, D = g.n_embd, hd = g.head_dim, qd = nh * hd,
+    const int64_t T = kMaxCond, D = g.n_embd, hd = g.head_dim, qd = nh * hd,
                 ff = g.world > 1 ? g.n_ff_all : g.n_ff;
     m.rfn_qd = qd;
     const char* pre = "transformer.text_embedder";
@@ -657,6 +729,24 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
      * (a negative index) one of the image's rows, in the compact image order. */
     m.op_imgrows = rows_op(b, "gather_rows", R, D, { m.b_h }, { m.b_hi });
 
+    /* ---- the reference pictures' keys and values, an entry's own joined to them, and the plan
+     * arrays that address both (plan_refs) */
+    /* An entry's keys are its rows and the pictures'. */
+    const int64_t KR = R + 2 * kMaxLanes * m.ref_rows;
+    if (m.max_refs) {
+        const int64_t E = 2 * kMaxLanes + 1;
+        m.b_kv   = decl_b(b, nm.f("dit.refkv"), RAD_BF16, { g.n_layer * m.ref_rows, 2 * qd },
+                          RAD_BUF_PERSIST);
+        m.b_kvj  = decl_b(b, nm.f("dit.kvj"), RAD_BF16, { KR, 2 * qd });
+        m.b_jsrc = decl_b(b, nm.f("dit.jsrc"), RAD_I32, { R }, RAD_BUF_PERSIST);
+        m.b_jcu  = decl_b(b, nm.f("dit.jcu"), RAD_I32, { E }, RAD_BUF_PERSIST);
+        m.b_jck  = decl_b(b, nm.f("dit.jck"), RAD_I32, { E }, RAD_BUF_PERSIST);
+        m.b_jkv  = decl_b(b, nm.f("dit.jkv"), RAD_I32, { KR }, RAD_BUF_PERSIST);
+        m.b_jimg = decl_b(b, nm.f("dit.jimg"), RAD_I32, { R }, RAD_BUF_PERSIST);
+        m.b_kidx = decl_b(b, nm.f("dit.kidx"), RAD_I32, { m.ref_rows }, RAD_BUF_PERSIST);
+        m.b_rcu  = decl_b(b, nm.f("dit.rcu"), RAD_I32, { 2 }, RAD_BUF_PERSIST);
+    }
+
     /* ---- the blocks */
     m.dit.resize((size_t)g.n_layer);
     const char* pre = "transformer.layers";
@@ -711,6 +801,13 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                 RAD_WEIGHTS(L.w_qn, L.w_kn)),
                       { m.b_qkv }, { m.b_qkv });
         L.op_attn = dit_attn_dense(b, "attn_dense", R, hd, g.gqa(), 0, { m.b_qkv }, m.b_attn, R);
+        if (m.max_refs) {
+            L.op_kvcap = rows_op(b, "gather_rows", m.ref_rows, 2 * qd, { m.b_qkv }, { m.b_kv });
+            L.op_kvj = rows_op(b, "gather_rows2", KR, 2 * qd, { m.b_kv, m.b_qkv }, { m.b_kvj });
+            L.op_xattn = dit_attn_dense(b, "attn_cross", R, hd, g.gqa(), 0, { m.b_qkv, m.b_kvj },
+                                        m.b_attn);
+            if (!L.op_kvcap || !L.op_kvj || !L.op_xattn) return RAD_E_INVAL;
+        }
         RAD_ARCH_TRY(L.o.probe(b, nm, g, nm.f("dit.blk.%d.attn_output", li),
                                { nm.ckpt("%s.%d.proj.o.weight", pre, li) }));
         RAD_ARCH_TRY(L.o.declare(b, nm, g, nm.f("dit.blk.%d.attn_output", li), D, qd,
@@ -796,13 +893,82 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 }
 
 /* ================================================================== the checkpoint's unused parts */
+/* The VAE encoder's modules under the names the containers hold them by (the `venc.` prefix, as
+ * declare_unused first wrote them), each with the checkpoint module it maps and its `.weight`'s
+ * shape; every module has a `.bias` of the shape's first extent. */
+struct EncModule {
+    std::string dn, ck;
+    std::vector<int64_t> shape;
+};
+
+static std::vector<EncModule> encoder_modules(const RadModelMeta* meta) {
+    const int64_t zd = rad_meta_geti(meta, "vae.latent_channels", 32);
+    const int64_t nres = rad_meta_geti(meta, "vae.layers_per_block", 2);
+    const int64_t chs[4] = { 128, 256, 512, 512 };
+    std::vector<EncModule> v;
+    char dn[96], ck[128];
+    auto add = [&](std::vector<int64_t> shape) { v.push_back({ dn, ck, std::move(shape) }); };
+    std::snprintf(dn, sizeof dn, "venc.conv_in");
+    std::snprintf(ck, sizeof ck, "vae.encoder.conv_in");
+    add({ chs[0], 3, 3, 3 });
+    for (int i = 0; i < 4; ++i) {
+        const int64_t cin = i ? chs[i - 1] : chs[0], cout = chs[i];
+        for (int r = 0; r < (int)nres; ++r) {
+            const int64_t ci = r ? cout : cin;
+            const struct { const char* d; const char* c; std::vector<int64_t> shape; } parts[] = {
+                { "n1", "norm1", { ci } },
+                { "c1", "conv1", { cout, ci, 3, 3 } },
+                { "n2", "norm2", { cout } },
+                { "c2", "conv2", { cout, cout, 3, 3 } },
+            };
+            for (const auto& q : parts) {
+                std::snprintf(dn, sizeof dn, "venc.d%d.r%d.%s", i, r, q.d);
+                std::snprintf(ck, sizeof ck, "vae.encoder.down_blocks.%d.resnets.%d.%s", i, r, q.c);
+                add(q.shape);
+            }
+            if (r == 0 && cin != cout) {
+                std::snprintf(dn, sizeof dn, "venc.d%d.r%d.sc", i, r);
+                std::snprintf(ck, sizeof ck, "vae.encoder.down_blocks.%d.resnets.%d.conv_shortcut",
+                              i, r);
+                add({ cout, cin, 1, 1 });
+            }
+        }
+        if (i < 3) {
+            std::snprintf(dn, sizeof dn, "venc.d%d.ds", i);
+            std::snprintf(ck, sizeof ck, "vae.encoder.down_blocks.%d.downsamplers.0.conv", i);
+            add({ cout, cout, 3, 3 });
+        }
+    }
+    for (int i = 0; i < 2; ++i)
+        for (const char* q : { "norm1", "conv1", "norm2", "conv2" }) {
+            std::snprintf(dn, sizeof dn, "venc.m.r%d.%s", i, q);
+            std::snprintf(ck, sizeof ck, "vae.encoder.mid_block.resnets.%d.%s", i, q);
+            add(q[0] == 'n' ? std::vector<int64_t>{ 512 } : std::vector<int64_t>{ 512, 512, 3, 3 });
+        }
+    const struct { const char* d; const char* c; std::vector<int64_t> shape; } tail[] = {
+        { "venc.m.gn", "vae.encoder.mid_block.attentions.0.group_norm", { 512 } },
+        { "venc.m.to_q", "vae.encoder.mid_block.attentions.0.to_q", { 512, 512 } },
+        { "venc.m.to_k", "vae.encoder.mid_block.attentions.0.to_k", { 512, 512 } },
+        { "venc.m.to_v", "vae.encoder.mid_block.attentions.0.to_v", { 512, 512 } },
+        { "venc.m.o", "vae.encoder.mid_block.attentions.0.to_out.0", { 512, 512 } },
+        { "venc.out_norm", "vae.encoder.conv_norm_out", { 512 } },
+        { "venc.out", "vae.encoder.conv_out", { 2 * zd, 512, 3, 3 } },
+        { "venc.q", "vae.quant_conv", { 2 * zd, 2 * zd, 1, 1 } },
+    };
+    for (const auto& q : tail) {
+        std::snprintf(dn, sizeof dn, "%s", q.d);
+        std::snprintf(ck, sizeof ck, "%s", q.c);
+        add(q.shape);
+    }
+    return v;
+}
+
 /* model_index.json names the whole Qwen3.5 model and the whole AutoencoderKLFlux2, and rad-convert
- * writes every declared weight -- so the vision tower and the VAE encoder are declared here as
- * plain weights with no op that reads them. This plugin makes pictures from text only (`max_refs`
- * 0), and a declared-but-unissued weight keeps the container self-describing while the converter's
- * "read by no declared weight" report stays empty. The cost is ~0.9 GB (the vision tower) and
- * ~35 MB (the encoder) of container; a converter rule for known-unused tensors would be the
- * cleaner fix. */
+ * writes every declared weight -- so the vision tower, and without the `references` option the VAE
+ * encoder, are declared here as plain weights with no op that reads them. A declared-but-unissued
+ * weight keeps the container self-describing while the converter's "read by no declared weight"
+ * report stays empty. The cost is ~0.9 GB (the vision tower) and ~35 MB (the encoder) of
+ * container; a converter rule for known-unused tensors would be the cleaner fix. */
 static int declare_unused(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     Names& nm = m.nm;
     auto plain = [&](const char* name, const char* src, std::initializer_list<int64_t> shape,
@@ -849,60 +1015,37 @@ static int declare_unused(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         RAD_ARCH_TRY(plain_wb("v.m.fc2", nm.ckpt("%s.merger.linear_fc2", vp),
                               { 4096, wm }, kGrpVision));
     }
-    /* The VAE's encoder: AutoencoderKLFlux2 is one component and /v1/images/edits is refused. */
-    {
-        const int64_t zd = rad_meta_geti(meta, "vae.latent_channels", 32);
-        const int64_t nres = rad_meta_geti(meta, "vae.layers_per_block", 2);
-        const int64_t chs[4] = { 128, 256, 512, 512 };
-        RAD_ARCH_TRY(plain_wb("venc.conv_in", "vae.encoder.conv_in", { chs[0], 3, 3, 3 }, kGrpVae));
-        for (int i = 0; i < 4; ++i) {
-            const int64_t cin = i ? chs[i - 1] : chs[0], cout = chs[i];
-            for (int64_t r = 0; r < nres; ++r) {
-                const int64_t ci = r ? cout : cin;
-                const char* dp = nm.ckpt("venc.d%d.r%d", i, (int)r);
-                const char* cp = nm.ckpt("vae.encoder.down_blocks.%d.resnets.%d", i, (int)r);
-                RAD_ARCH_TRY(plain_wb(nm.ckpt("%s.n1", dp), nm.ckpt("%s.norm1", cp), { ci },
-                                      kGrpVae));
-                RAD_ARCH_TRY(plain_wb(nm.ckpt("%s.c1", dp), nm.ckpt("%s.conv1", cp),
-                                      { cout, ci, 3, 3 }, kGrpVae));
-                RAD_ARCH_TRY(plain_wb(nm.ckpt("%s.n2", dp), nm.ckpt("%s.norm2", cp), { cout },
-                                      kGrpVae));
-                RAD_ARCH_TRY(plain_wb(nm.ckpt("%s.c2", dp), nm.ckpt("%s.conv2", cp),
-                                      { cout, cout, 3, 3 }, kGrpVae));
-                if (r == 0 && cin != cout)
-                    RAD_ARCH_TRY(plain_wb(nm.ckpt("%s.sc", dp), nm.ckpt("%s.conv_shortcut", cp),
-                                          { cout, cin, 1, 1 }, kGrpVae));
-            }
-            if (i < 3)
-                RAD_ARCH_TRY(plain_wb(nm.ckpt("venc.d%d.ds", i),
-                                      nm.ckpt("vae.encoder.down_blocks.%d.downsamplers.0.conv", i),
-                                      { cout, cout, 3, 3 }, kGrpVae));
+    /* The VAE's encoder, which declare_encoder declares under the same names with the option. */
+    if (!m.max_refs)
+        for (const EncModule& e : encoder_modules(meta)) {
+            const char* dn = e.dn.c_str();
+            const char* ck = e.ck.c_str();
+            const std::vector<int64_t>& s = e.shape;
+            RAD_ARCH_TRY(s.size() == 1   ? plain_wb(dn, ck, { s[0] }, kGrpVae)
+                         : s.size() == 2 ? plain_wb(dn, ck, { s[0], s[1] }, kGrpVae)
+                                         : plain_wb(dn, ck, { s[0], s[1], s[2], s[3] }, kGrpVae));
         }
-        for (int i = 0; i < 2; ++i) {
-            const char* nn[2] = { "norm1", "norm2" };
-            const char* cc[2] = { "conv1", "conv2" };
-            for (int q = 0; q < 2; ++q) {
-                RAD_ARCH_TRY(plain_wb(nm.ckpt("venc.m.r%d.%s", i, nn[q]),
-                                      nm.ckpt("vae.encoder.mid_block.resnets.%d.%s", i, nn[q]),
-                                      { 512 }, kGrpVae));
-                RAD_ARCH_TRY(plain_wb(nm.ckpt("venc.m.r%d.%s", i, cc[q]),
-                                      nm.ckpt("vae.encoder.mid_block.resnets.%d.%s", i, cc[q]),
-                                      { 512, 512, 3, 3 }, kGrpVae));
-            }
-        }
-        RAD_ARCH_TRY(plain_wb("venc.m.gn", "vae.encoder.mid_block.attentions.0.group_norm",
-                              { 512 }, kGrpVae));
-        for (const char* pr : { "to_q", "to_k", "to_v" })
-            RAD_ARCH_TRY(plain_wb(nm.ckpt("venc.m.%s", pr),
-                                  nm.ckpt("vae.encoder.mid_block.attentions.0.%s", pr),
-                                  { 512, 512 }, kGrpVae));
-        RAD_ARCH_TRY(plain_wb("venc.m.o", "vae.encoder.mid_block.attentions.0.to_out.0",
-                              { 512, 512 }, kGrpVae));
-        RAD_ARCH_TRY(plain_wb("venc.out_norm", "vae.encoder.conv_norm_out", { 512 }, kGrpVae));
-        RAD_ARCH_TRY(plain_wb("venc.out", "vae.encoder.conv_out", { 2 * zd, 512, 3, 3 }, kGrpVae));
-        RAD_ARCH_TRY(plain_wb("venc.q", "vae.quant_conv", { 2 * zd, 2 * zd, 1, 1 }, kGrpVae));
-    }
     return RAD_OK;
+}
+
+/* ================================================================== the reference pictures */
+/* FLUX.2's VAE encoder over a reference picture, under the `venc.` names the containers hold it by
+ * (encoder_modules), then `video_embedder` into the pass's rows. Declared after the DiT, so the
+ * rows the embedder writes outlive the encoder's own buffers. */
+static int declare_encoder(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+    for (const EncModule& e : encoder_modules(meta)) {
+        m.enc_names[e.ck + ".weight"] = e.dn + ".weight";
+        m.enc_names[e.ck + ".bias"] = e.dn + ".bias";
+    }
+    m.enc.declared_as = [&m](const char* src) -> const char* {
+        const auto it = m.enc_names.find(src);
+        return it == m.enc_names.end() ? nullptr : m.nm.f("%s", it->second.c_str());
+    };
+    RAD_ARCH_TRY(flux2_vae_declare_enc(b, meta, m.nm, m.enc, &m.venc, ref_tokens_max() * 256,
+                                       kGrpVae));
+    m.op_ri = gemm_bias_op(b, m.venc.tok, m.gd.n_embd, m.C, m.w_ti, m.w_ti_b, m.venc.b_lat,
+                           m.b_h);
+    return m.op_ri ? RAD_OK : RAD_E_INVAL;
 }
 
 /* ================================================================== the decoder */
@@ -913,6 +1056,9 @@ static int declare_vae(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     const int64_t NT = m.max_tok;
     const int64_t zc = rad_meta_geti(meta, "vae.latent_channels", 32);
     const double bn_eps = rad_meta_getf(meta, "vae.batch_norm_eps", 1e-4);
+    /* The encoder's BatchNorm statistics are the decoder's. */
+    m.vin.w_mean = m.venc.w_mean;
+    m.vin.w_std  = m.venc.w_std;
     RAD_ARCH_TRY(flux2_vae_declare_in(b, m.nm, &m.vin, NT, m.C, zc, bn_eps, m.b_state, m.b_prev,
                                       &m.b_dl, &m.b_din, &m.b_cu4));
     m.zc = zc;
@@ -1031,23 +1177,35 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_UNSUPPORTED;
     }
     m.max_tok = image_tokens(ctx->gen_max_pixels);
+    m.max_refs = max_refs_of(meta, ctx->gen_max_refs);
+    m.ref_rows = m.max_refs * ref_tokens_max();
     /* The conditioning rides in every denoising step (JOINT_STEP), so a pass is the conditioning
      * and the image together, twice with guidance: `probe()` states that sum to the core, which is
-     * what --max-model-len must cover. */
+     * what --max-model-len must cover. The core's pass also carries the pictures' rows, which the
+     * plugin's pass leaves out; their own pass is `ref_rows` at most. */
     m.cond_rows = kMaxCond;
-    m.pass_rows = std::max<int64_t>(m.gt.max_tok, 2 * (m.cond_rows + m.max_tok));
+    m.pass_rows = std::max({ m.gt.max_tok - 2 * m.ref_rows, m.ref_rows,
+                             2 * (m.cond_rows + m.max_tok) });
 
     /* ---- in issue order: the two unused sub-models, the trunk, the text refiner, the DiT, the
      * decoder (whose latent buffers the DiT declares). */
     RAD_ARCH_TRY(declare_unused(b, meta, m));
     /* ---- adapter key names. LoRA files for MOSS-Image name the DiT's linears as the checkpoint
-     * does (`layers.N.proj.q`, `.k`, `.v`, `.o`, `.ffn_up_gate`, `.ffn_down`), under PEFT's
-     * `transformer.` or ComfyUI's `diffusion_model.`, so no module needs an alias. The trunk takes
-     * no adapters (the trainers keep the text encoder frozen). */
-    RAD_ARCH_TRY(lora_names(b, "transformer.", kLoraDiffusionSpellings, {}));
+     * does (`layers.N.proj.q`, `.k`, `.v`, `.o`, `.ffn_up_gate`, `.ffn_down`), or with a fused
+     * `layers.N.proj.qkv` (`[q | k | v]`), under PEFT's `transformer.` or ComfyUI's
+     * `diffusion_model.`. The trunk takes no adapters (the trainers keep the text encoder
+     * frozen). */
+    {
+        const int64_t D = gd.n_embd;
+        RAD_ARCH_TRY(lora_names(b, "transformer.", kLoraDiffusionSpellings,
+                                { { "layers.#.proj.qkv", "layers.#.proj.q", 0, D, 0 },
+                                  { "layers.#.proj.qkv", "layers.#.proj.k", D, 2 * D, 0 },
+                                  { "layers.#.proj.qkv", "layers.#.proj.v", 2 * D, 3 * D, 0 } }));
+    }
     RAD_ARCH_TRY(declare_te(b, meta, m));
     RAD_ARCH_TRY(declare_txt(b, meta, m));
     RAD_ARCH_TRY(declare_dit(b, meta, m));
+    if (m.max_refs) RAD_ARCH_TRY(declare_encoder(b, meta, m));
     RAD_ARCH_TRY(declare_vae(b, meta, m));
     m.b_img = m.vdec.b_img;   /* what a DECODE pass fills, handed to the core */
 
@@ -1074,8 +1232,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.pixel_channels = 3;
         d.slot_rows = 1;
         d.max_tokens = m.max_tok;
-        d.max_refs = 0;
-        d.ref_area = 1024 * 1024;
+        d.max_refs = m.max_refs;
+        d.ref_area = kRefArea;
         d.default_width = 1024;
         d.default_height = 1024;
         d.default_steps = 50;
@@ -1100,7 +1258,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.cfg_original = 0;
         d.max_lanes = kMaxLanes;
         d.image_out = m.b_img;
-        d.cond_rows = m.cond_rows;
+        d.cond_rows = m.cond_rows + m.ref_rows;
+        if (m.max_refs) d.text_rows = m.cond_rows;
         /* Unused: the positions are the plugin's own [4, rows] buffer. */
         d.rope_hw_scale = 1.0;
         d.rope_text_l = 0;
@@ -1112,6 +1271,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * EMPTY one (MOSSImagePipeline's `negative_prompt=''`), not a refusal. */
         d.default_negative = "";
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+        /* Around the reference's 50 steps at 3. */
+        RAD_ARCH_TRY(rad_gen_recommend(b, 30, 50, 2.5, 4.0));
     }
 
     rad_note(b, "rank %d/%d: MOSS-Image -- trunk %lld layers (%lld heads, %lld KV a rank), a "
@@ -1123,6 +1284,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              m.gt.w_bf16 ? "bf16" : m.i8t ? "rotated int8" : "another format",
              (long long)m.cond_rows, (long long)m.max_tok,
              m.bp ? "; one guidance branch a rank, nothing split" : "");
+    if (m.max_refs)
+        rad_note(b, "rank %d/%d: MOSS-Image reference pictures: %lld a request, their keys and "
+                    "values over %lld rows a block",
+                 m.gt.rank, m.gt.world, (long long)m.max_refs, (long long)m.ref_rows);
     return RAD_OK;
 }
 
@@ -1141,16 +1306,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
  * tokens -- `latent_scale` 16 makes the driver's `j.tokens` exactly that (`driver.cpp:222`,
  * `:284`). */
 static void write_positions(RadCtx* c, const RadBatch* batch, const Model& m, int64_t rows,
-                            int64_t c0, int64_t compact) {
+                            int64_t c0, int64_t compact, int64_t nr) {
     const RadGenBatch* G = batch->gen_b;
     float* p = (float*)rad_buf_ptr(c, m.b_pos);
     float* q = compact > 0 ? (float*)rad_buf_ptr(c, m.b_posc) : nullptr;
     if (!p || !G) return;
     int64_t r = 0, a = 0;
     for (int64_t e = 0; e < batch->n_seq && r < rows; ++e) {
-        /* `entry_h`: the conditioning's rows, the height and width in pixels, the branch. */
+        /* `entry_h`: the conditioning's rows (with the `nr` reference rows the pass leaves out),
+         * the height and width in pixels, the branch. */
         const bool hk = G->entry_h != nullptr;
-        const int64_t ntext = hk ? (int64_t)G->entry_h[4 * e] : 0;
+        const int64_t ntext = hk ? (int64_t)G->entry_h[4 * e] - nr : 0;
         const int64_t h = hk ? (int64_t)G->entry_h[4 * e + 1] / 16 : 0;
         const int64_t w = hk ? (int64_t)G->entry_h[4 * e + 2] / 16 : 0;
         const int64_t z = a + ntext + h * w;
@@ -1196,6 +1362,56 @@ static void write_text_positions(RadCtx* c, const Model& m, int64_t rows) {
         p[2 * rows + i] = 0.0f;
         p[3 * rows + i] = 0.0f;
     }
+}
+
+/* The reference pictures' positions for their pass, plane-pitched by their `rows`: picture k's
+ * token at row y and column x of its h x w grid is (k + 1, 0, y - (h - 1) / 2, x - (w - 1) / 2). */
+static void write_ref_positions(RadCtx* c, const RadGenBatch* G, const Model& m, int64_t rows) {
+    float* p = (float*)rad_buf_ptr(c, m.b_pos);
+    if (!p) return;
+    int64_t r = 0;
+    for (int64_t k = 0; k < G->n_px && r < rows; ++k) {
+        const int64_t h = G->px_h[3 * k + 1] / 16, w = G->px_h[3 * k + 2] / 16;
+        for (int64_t i = 0; i < h * w && r < rows; ++i, ++r) {
+            p[0 * rows + r] = (float)(k + 1);
+            p[1 * rows + r] = 0.0f;
+            p[2 * rows + r] = (float)(i / w) - (float)(h - 1) / 2.0f;
+            p[3 * rows + r] = (float)(i % w) - (float)(w - 1) / 2.0f;
+        }
+    }
+}
+
+static void plan_refs(int64_t S, const int32_t* entry_h, const int32_t* lane, int64_t cond_rows,
+                      int64_t nr, RefPlan* p) {
+    p->src.clear();
+    p->kv.clear();
+    p->img.clear();
+    p->cu.assign(1, 0);
+    p->ck.assign(1, 0);
+    int64_t img = 0;
+    for (int64_t e = 0; e < S; ++e) {
+        const int64_t ntext = entry_h[4 * e] - nr;
+        const int64_t ni = (int64_t)(entry_h[4 * e + 1] / 16) * (entry_h[4 * e + 2] / 16);
+        const int64_t base = (2 * (int64_t)lane[e] + entry_h[4 * e + 3]) * cond_rows;
+        const int64_t row = p->cu.back();
+        for (int64_t i = 0; i < ntext; ++i) p->src.push_back((int32_t)(base + i));
+        for (int64_t k = 0; k < ni; ++k) {
+            p->src.push_back((int32_t)(-(1 + img + k)));
+            p->img.push_back((int32_t)(row + ntext + k));
+        }
+        for (int64_t i = 0; i < ntext + ni; ++i) p->kv.push_back((int32_t)(-(1 + row + i)));
+        for (int64_t k = 0; k < nr; ++k) p->kv.push_back((int32_t)k);
+        img += ni;
+        p->cu.push_back((int32_t)(row + ntext + ni));
+        p->ck.push_back((int32_t)(p->ck.back() + ntext + ni + nr));
+    }
+}
+
+/* Copies a plan made on the host into its device buffer. */
+template <typename T>
+static bool upload(RadCtx* c, rad_buf buf, const std::vector<T>& v) {
+    void* p = rad_buf_ptr(c, buf);
+    return p && rad_memcpy_async(p, v.data(), (int64_t)(v.size() * sizeof(T)), rad_stream(c)) >= 0;
 }
 
 /* The trunk over the prompt: Qwen3.5's 32 layers, 8 full attention and 24 gated delta nets, from a
@@ -1316,23 +1532,43 @@ static void step_txt(RadCtx* c, const RadBatch* batch, const Model& m) {
     }
 }
 
-/* The conditioning: the prompt through the trunk and the text refiner, into every lane's store at
- * this branch. The DIN's rows a lane keeps are `(2 * lane + branch) * cond_rows`, which a
- * `lane_store` at `stride` 2 * cond_rows and a view starting at the branch's offset writes. */
-static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
-    const RadGenBatch* G = batch->gen_b;
-    const int64_t T = batch->n_tok, D = m.gd.n_embd;
-    const int64_t store_rows = 2 * kMaxLanes * m.cond_rows;
-    write_text_positions(c, m, T);
-    step_te(c, batch, m);
-    step_txt(c, batch, m);
-    const int64_t base = (int64_t)G->branch * m.cond_rows;
-    RAD_ISSUE(c, m.op_store_t, brows(m.b_xt, T), praw(G->lane, RAD_I32, G->n_lane),
-              brow_slice(m.b_store, base, store_rows - base, D));
+/* What a pass's blocks do with the reference pictures' keys and values (Model::b_kv): a COND pass
+ * captures them (`kidx`, the identity over the pictures' rows); a denoising pass with `nr` > 0
+ * attends them, each entry reading its own keys and then the pictures' (plan_refs: `kv` the
+ * gather's sources, `ck` [S + 1] and its host copy `ck_h` each entry's run). */
+struct RefRows {
+    const int32_t* kidx = nullptr;
+    int64_t        nr = 0, S = 0;
+    const int32_t* kv = nullptr;
+    const int32_t* ck = nullptr;
+    const int32_t* ck_h = nullptr;
+};
+
+/* An entry's attention over rows [0, n) of the pass, bounded by `cu`: dense over its own rows, or
+ * with pictures its own keys joined to theirs (gather_rows2) for `attn_cross`. `e` picks the
+ * entries whose keys are joined: -1 every one of the pass's `S`, otherwise entry e alone. */
+static void issue_attn(RadCtx* c, const Model& m, const DitLayer& L, size_t l, int64_t n,
+                       const RadOperand& cu, const RefRows& rr, int64_t e) {
+    const int64_t qd = m.gd.q_dim();
+    if (rr.nr <= 0) {
+        RAD_ISSUE_N(c, L.op_attn, n, bcol(m.b_qkv, 0, qd, n), bcol(m.b_qkv, qd, qd, n),
+                    bcol(m.b_qkv, 2 * qd, qd, n), cu, brows(m.b_attn, n));
+        return;
+    }
+    const int64_t k0 = e < 0 ? 0 : rr.ck_h[e], nk = rr.ck_h[e < 0 ? rr.S : e + 1];
+    const int64_t nke = nk - k0;
+    RAD_ISSUE_N(c, L.op_kvj, nke, brow_slice(m.b_kv, (int64_t)l * m.ref_rows, m.ref_rows, 2 * qd),
+                bcol(m.b_qkv, qd, 2 * qd, n), praw(rr.kv + k0, RAD_I32, nke),
+                brow_slice(m.b_kvj, k0, nke, 2 * qd));
+    RAD_ISSUE_N(c, L.op_xattn, n, bcol(m.b_qkv, 0, qd, n), bcol(m.b_kvj, 0, qd, nk),
+                bcol(m.b_kvj, qd, qd, nk), cu,
+                e < 0 ? praw(rr.ck, RAD_I32, rr.S + 1) : praw(rr.ck + e, RAD_I32, 2),
+                brows(m.b_attn, n));
 }
 
 /* The DiT's blocks over the pass's rows in `b_h`, one entry a segment bounded by `cu` and seeing
- * only its own rows (the conditioning and its image together, both ways, no mask).
+ * only its own rows (the conditioning and its image together, both ways, no mask), and with
+ * reference pictures their keys (RefRows).
  *
  * `n_pos` > 0 is the first entry's row count when a negative entry follows it: the reference's
  * DEFAULT guidance runs the negative branch WITHOUT block `kUncondSkip` (MOSSImagePipeline's
@@ -1342,7 +1578,7 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
  * exactly what the next block's gated residual must read there: `b_h` is never written. */
 static void step_blocks(RadCtx* c, const Model& m, int64_t N, const RadOperand& cu,
                         const RadOperand& pos, int64_t n_pos, const RadOperand& cu_pos,
-                        const RadOperand& pos_c) {
+                        const RadOperand& pos_c, const RefRows& rr) {
     const Geom& g = m.gd;
     const int64_t D = g.n_embd, qd = g.q_dim();
     const int64_t S = 2 * kMaxLanes * 2;
@@ -1361,8 +1597,12 @@ static void step_blocks(RadCtx* c, const Model& m, int64_t N, const RadOperand& 
         m.q_hm.step(c, n);
         L.qkv.step(c, m.a_hm, m.b_qkv, n);
         RAD_ISSUE_N(c, L.op_qkr, n, brows(m.b_qkv, n), bpos, RAD_W(L.w_qn), RAD_W(L.w_kn));
-        RAD_ISSUE_N(c, L.op_attn, n, bcol(m.b_qkv, 0, qd, n), bcol(m.b_qkv, qd, qd, n),
-                    bcol(m.b_qkv, 2 * qd, qd, n), bcu, brows(m.b_attn, n));
+        if (rr.kidx)
+            RAD_ISSUE_N(c, L.op_kvcap, n, bcol(m.b_qkv, qd, 2 * qd, n),
+                        praw(rr.kidx, RAD_I32, n),
+                        brow_slice(m.b_kv, (int64_t)l * m.ref_rows, n, 2 * qd));
+        /* The skipped block's slice is the first entry alone. */
+        issue_attn(c, m, L, l, n, bcu, rr, skip ? 0 : -1);
         m.q_attn.step(c, n);
         L.o.step(c, m.a_attn, m.b_ao, n);
         if (L.op_ar1) RAD_ISSUE_N(c, L.op_ar1, n * D, brows(m.b_ao, n), RAD_NONE);
@@ -1380,6 +1620,72 @@ static void step_blocks(RadCtx* c, const Model& m, int64_t N, const RadOperand& 
     }
 }
 
+/* The reference pictures' pass (REFERENCE PICTURES above): each picture through the encoder and
+ * `video_embedder` into the rows, the modulation at the COND pass's timestep 0, and every block
+ * over the pictures alone, capturing its keys and values. Both branches' conditionings carry the
+ * same pictures, so the prompt's pass runs it. */
+static void step_refs(RadCtx* c, const RadBatch* batch, const Model& m) {
+    const RadGenBatch* G = batch->gen_b;
+    const int64_t D = m.gd.n_embd;
+    int64_t nr = 0;
+    for (int64_t i = 0; i < G->n_px; ++i) {
+        const int32_t off = G->px_h[3 * i], ph = G->px_h[3 * i + 1], pw = G->px_h[3 * i + 2];
+        const uint16_t* px = (const uint16_t*)G->px + (int64_t)off * 3;
+        const int64_t n = flux2_vae_issue_enc(c, m.enc, m.venc, px, ph, pw, m.C,
+                                              G->px_cu + 2 * i);
+        if (nr + n > m.ref_rows) {
+            rad_step_fail(c, "mossimage: the reference pictures overrun their rows");
+            return;
+        }
+        RAD_ISSUE_N(c, m.op_ri, n, brows(m.venc.b_lat, n), RAD_W(m.w_ti), RAD_W(m.w_ti_b),
+                    RAD_NONE, brow_slice(m.b_h, nr, n, D));
+        nr += n;
+    }
+    static thread_local std::vector<int32_t> rcu, kidx;
+    rcu = { 0, (int32_t)nr };
+    if (!m.kidx_up) {
+        kidx.resize((size_t)m.ref_rows);
+        for (int64_t k = 0; k < m.ref_rows; ++k) kidx[(size_t)k] = (int32_t)k;
+    }
+    if (!upload(c, m.b_rcu, rcu) || (!m.kidx_up && !upload(c, m.b_kidx, kidx))) {
+        rad_step_fail(c, "mossimage: uploading the reference pictures' rows failed");
+        return;
+    }
+    rad_stream_sync(rad_stream(c));
+    m.kidx_up = true;
+    write_ref_positions(c, G, m, nr);
+
+    RAD_ISSUE_N(c, m.op_temb, 1, praw(G->sigma, RAD_F32, 1), brows(m.b_tpr, 1));
+    RAD_ISSUE_N(c, m.op_t1, 1, brows(m.b_tpr, 1), RAD_W(m.w_t1), RAD_W(m.w_t1_b), RAD_NONE,
+                brows(m.b_te1, 1));
+    RAD_ISSUE_N(c, m.op_ts, 1, brows(m.b_te1, 1), brows(m.b_te1s, 1));
+    RAD_ISSUE_N(c, m.op_t2, 1, brows(m.b_te1s, 1), RAD_W(m.w_t2), RAD_W(m.w_t2_b), RAD_NONE,
+                brows(m.b_temb, 1));
+    RAD_ISSUE_N(c, m.op_mod, 1, brows(m.b_temb, 1), RAD_W(m.w_mod), RAD_W(m.w_mod_b), RAD_NONE,
+                brows(m.b_mod, 1));
+    RefRows rr{};
+    rr.kidx = (const int32_t*)rad_buf_ptr(c, m.b_kidx);
+    const RadOperand cu = praw(rad_buf_ptr(c, m.b_rcu), RAD_I32, 2);
+    const RadOperand pos = RAD_P_T2(rad_buf_ptr(c, m.b_pos), RAD_F32, 4, nr);
+    step_blocks(c, m, nr, cu, pos, 0, cu, pos, rr);
+}
+
+/* The conditioning: the prompt through the trunk and the text refiner, into every lane's store at
+ * this branch. The DIN's rows a lane keeps are `(2 * lane + branch) * cond_rows`, which a
+ * `lane_store` at `stride` 2 * cond_rows and a view starting at the branch's offset writes. */
+static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
+    const RadGenBatch* G = batch->gen_b;
+    const int64_t T = batch->n_tok, D = m.gd.n_embd;
+    const int64_t store_rows = 2 * kMaxLanes * m.cond_rows;
+    write_text_positions(c, m, T);
+    step_te(c, batch, m);
+    step_txt(c, batch, m);
+    const int64_t base = (int64_t)G->branch * m.cond_rows;
+    RAD_ISSUE(c, m.op_store_t, brows(m.b_xt, T), praw(G->lane, RAD_I32, G->n_lane),
+              brow_slice(m.b_store, base, store_rows - base, D));
+    if (m.max_refs && G->branch == 0 && G->n_px > 0) step_refs(c, batch, m);
+}
+
 /* One entry of a guided pass on the rank that owns it (Model::bp): entry `e`'s rows [r0, r0 + n) of
  * the pass, through every block, with nothing sent to the other rank. Row-local ops take the
  * rows as a slice; the norms find the modulation by entry, so they get the entry's own row of the
@@ -1389,7 +1695,7 @@ static void step_blocks(RadCtx* c, const Model& m, int64_t N, const RadOperand& 
  * `kUncondSkip`, as in step_blocks: its `b_ao` keeps the block before, which the next block's
  * gated residual reads. */
 static void step_entry(RadCtx* c, const Model& m, int64_t N, int64_t r0, int64_t n, int64_t e,
-                       const int32_t* cu_d, const RadOperand& pos) {
+                       const int32_t* cu_d, const RadOperand& pos, const RefRows& rr) {
     const Geom& g = m.gd;
     const int64_t D = g.n_embd, qd = g.q_dim(), W = 6 * D;
     const RadOperand ecu = praw(cu_d + e, RAD_I32, 2);
@@ -1406,8 +1712,7 @@ static void step_entry(RadCtx* c, const Model& m, int64_t N, int64_t r0, int64_t
         m.q_hm.step(c, N, r0, n);
         L.qkv.step(c, m.a_hm, m.b_qkv, N, r0, n);
         RAD_ISSUE_N(c, L.op_qkr, n, rs(m.b_qkv, 3 * qd), pos, RAD_W(L.w_qn), RAD_W(L.w_kn));
-        RAD_ISSUE_N(c, L.op_attn, N, bcol(m.b_qkv, 0, qd, N), bcol(m.b_qkv, qd, qd, N),
-                    bcol(m.b_qkv, 2 * qd, qd, N), ecu, brows(m.b_attn, N));
+        issue_attn(c, m, L, l, N, ecu, rr, e);
         m.q_attn.step(c, N, r0, n);
         L.o.step(c, m.a_attn, m.b_ao, N, r0, n);
         RAD_ISSUE_N(c, L.op_n2, n, rs(m.b_ao, D), ga, s2, RAD_W(L.w_n2), ecu, rs(m.b_h, D),
@@ -1425,8 +1730,50 @@ static void step_entry(RadCtx* c, const Model& m, int64_t N, int64_t r0, int64_t
  * image rows. The Euler step is `flow_euler`'s and runs in bf16 (THE SAMPLER above). */
 static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadGenBatch* G = batch->gen_b;
-    const int64_t N = batch->n_tok, S = batch->n_seq, NI = G->n_img;
-    const RadOperand cu = praw(batch->cu_seqlens, RAD_I32, S + 1);
+    const int64_t S = batch->n_seq, NI = G->n_img;
+    /* With reference pictures the pass runs its own rows (plan_refs): each entry's own, its share
+     * of the core's picture rows left out. One request's entries carry the same pictures. */
+    const int64_t nref = m.max_refs && G->n_mode_h && S > 0 ? G->n_mode_h[1] : 0;
+    if (nref % (S > 0 ? S : 1)) {
+        rad_step_fail(c, "mossimage: the pass's entries carry different reference pictures");
+        return;
+    }
+    const int64_t nr = S > 0 ? nref / S : 0;
+    int64_t N = batch->n_tok;
+    const int32_t* cu_d = batch->cu_seqlens;
+    const int32_t* src_d = G->src;
+    const int32_t* img_d = G->img_rows;
+    RefRows rr{};
+    /* The store keeps `cond_rows` a lane and branch where the core's `src` counts its own
+     * conditioning's, so with the option every pass runs the plugin's rows. */
+    if (m.max_refs) {
+        const RefPlan& plan = m.plan;
+        std::vector<int32_t> key = { (int32_t)S, (int32_t)nr };
+        key.insert(key.end(), G->entry_h, G->entry_h + 4 * S);
+        key.insert(key.end(), G->lane_dh, G->lane_dh + S);
+        if (key != m.plan_key) {
+            plan_refs(S, G->entry_h, G->lane_dh, m.cond_rows, nr, &m.plan);
+            if (!upload(c, m.b_jsrc, plan.src) || !upload(c, m.b_jcu, plan.cu) ||
+                !upload(c, m.b_jck, plan.ck) || !upload(c, m.b_jkv, plan.kv) ||
+                !upload(c, m.b_jimg, plan.img)) {
+                m.plan_key.clear();
+                rad_step_fail(c, "mossimage: uploading the denoising plan failed");
+                return;
+            }
+            rad_stream_sync(rad_stream(c));
+            m.plan_key = std::move(key);
+        }
+        N = (int64_t)plan.src.size();
+        cu_d = (const int32_t*)rad_buf_ptr(c, m.b_jcu);
+        src_d = (const int32_t*)rad_buf_ptr(c, m.b_jsrc);
+        img_d = (const int32_t*)rad_buf_ptr(c, m.b_jimg);
+        rr.nr = nr;
+        rr.S = S;
+        rr.kv = (const int32_t*)rad_buf_ptr(c, m.b_jkv);
+        rr.ck = (const int32_t*)rad_buf_ptr(c, m.b_jck);
+        rr.ck_h = plan.ck.data();
+    }
+    const RadOperand cu = praw(cu_d, RAD_I32, S + 1);
     const RadOperand icu = praw(G->img_cu, RAD_I32, S + 1);
     const RadOperand lanes = praw(G->lane, RAD_I32, S);
     const int64_t LR = (int64_t)kMaxLanes * m.max_tok;
@@ -1455,7 +1802,7 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
      * block `kUncondSkip`, so that block is issued over the first segment's rows only. */
     int64_t n_pos = 0;
     if (S > 1 && G->entry_h && G->entry_h[7] == 1) {
-        n_pos = (int64_t)G->entry_h[0] +
+        n_pos = (int64_t)G->entry_h[0] - nr +
                 ((int64_t)G->entry_h[1] / 16) * ((int64_t)G->entry_h[2] / 16);
         if (n_pos <= 0 || n_pos >= N) n_pos = 0;
     }
@@ -1467,35 +1814,35 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     const int64_t r0 = e ? n_pos : 0, n = split ? (e ? N - n_pos : n_pos) : N;
     const int64_t NIe = split ? NI / 2 : NI;
     const int64_t D = m.gd.n_embd;
-    write_positions(c, batch, m, N, r0, split ? n : n_pos);
+    write_positions(c, batch, m, N, r0, split ? n : n_pos, nr);
     RAD_ISSUE(c, m.op_rows, brows(m.b_store, 2 * kMaxLanes * m.cond_rows), brows(m.b_ao, NI),
-              praw(G->src, RAD_I32, N), brows(m.b_h, N));
+              praw(src_d, RAD_I32, N), brows(m.b_h, N));
     if (split) {
-        step_entry(c, m, N, r0, n, e, batch->cu_seqlens,
-                   RAD_P_T2(rad_buf_ptr(c, m.b_posc), RAD_F32, 4, n));
+        step_entry(c, m, N, r0, n, e, cu_d, RAD_P_T2(rad_buf_ptr(c, m.b_posc), RAD_F32, 4, n),
+                   rr);
         /* ---- the head on this entry's image rows: the last block's feed-forward branch gated
          * in, the image rows (which `img_rows` names by their place in the pass), the final norm
          * at the entry's own head modulation, and the projection. */
         RAD_ISSUE_N(c, m.op_gfin, n, brow_slice(m.b_ao, r0, n, D),
                     bcol_at(m.b_mod, e, 6 * D, 5 * D, D, 1),
-                    praw(batch->cu_seqlens + e, RAD_I32, 2), brow_slice(m.b_h, r0, n, D));
-        RAD_ISSUE_N(c, m.op_imgrows, NIe, brows(m.b_h, N),
-                    praw(G->img_rows + e * NIe, RAD_I32, NIe), brows(m.b_hi, NIe));
+                    praw(cu_d + e, RAD_I32, 2), brow_slice(m.b_h, r0, n, D));
+        RAD_ISSUE_N(c, m.op_imgrows, NIe, brows(m.b_h, N), praw(img_d + e * NIe, RAD_I32, NIe),
+                    brows(m.b_hi, NIe));
         RAD_ISSUE_N(c, m.op_fin, NIe, RAD_NONE, RAD_NONE, brow_slice(m.b_head, e, 1, 2 * D),
                     RAD_W(m.w_fn), praw(G->img_cu, RAD_I32, 2), brows(m.b_hi, NIe),
                     brows(m.b_hm, NIe), RAD_NONE);
         RAD_ISSUE_N(c, m.op_pout, NIe, brows(m.b_hm, NIe), RAD_W(m.w_fl), brows(m.b_v, NIe));
     } else {
         step_blocks(c, m, N, cu, RAD_P_T2(rad_buf_ptr(c, m.b_pos), RAD_F32, 4, N), n_pos,
-                    praw(batch->cu_seqlens, RAD_I32, 2),
-                    RAD_P_T2(rad_buf_ptr(c, m.b_posc), RAD_F32, 4, n_pos > 0 ? n_pos : N));
+                    praw(cu_d, RAD_I32, 2),
+                    RAD_P_T2(rad_buf_ptr(c, m.b_posc), RAD_F32, 4, n_pos > 0 ? n_pos : N), rr);
 
         /* ---- the head on the image rows, and the sampler's step */
         /* The last block's feed-forward branch, gated in before the image rows are gathered (see
          * op_gfin's declaration: the deferred residual's tail). */
         RAD_ISSUE_N(c, m.op_gfin, N, brows(m.b_ao, N), bcol(m.b_mod, 5 * D, D, 2 * kMaxLanes * 2),
                     cu, brows(m.b_h, N));
-        RAD_ISSUE_N(c, m.op_imgrows, NI, brows(m.b_h, N), praw(G->img_rows, RAD_I32, NI),
+        RAD_ISSUE_N(c, m.op_imgrows, NI, brows(m.b_h, N), praw(img_d, RAD_I32, NI),
                     brows(m.b_hi, NI));
         RAD_ISSUE_N(c, m.op_fin, NI, RAD_NONE, RAD_NONE, brows(m.b_head, S), RAD_W(m.w_fn), icu,
                     brows(m.b_hi, NI), brows(m.b_hm, NI), RAD_NONE);
@@ -1533,13 +1880,15 @@ static void step(RadCtx* c, const RadBatch* batch) {
 }
 
 /* ================================================================== the probe */
-/* A joint pass carries the conditioning and the image together, twice with guidance: that sum is
- * what the cache must hold, and --max-model-len is set from it. */
+/* A joint pass carries the conditioning (with the reference pictures' rows the core lays in) and
+ * the image together, twice with guidance: that sum is what the cache must hold, and
+ * --max-model-len is set from it. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     const int64_t tokens = image_tokens(out->gen_max_pixels);
     if (tokens == 0) return RAD_E_INVAL;
-    out->gen_rows = 2 * (kMaxCond + tokens);
+    out->gen_rows = 2 * (kMaxCond + max_refs_of(meta, out->gen_max_refs) * ref_tokens_max() +
+                         tokens);
     out->gen_patches = 0;
     return RAD_OK;
 }

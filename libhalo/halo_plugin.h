@@ -593,6 +593,7 @@ int halo_rad_mhc_pre_finish(const RadArgs*, RadStream);
 int halo_rad_kda_update(const RadArgs*, RadStream);
 int halo_rad_ssd_update(const RadArgs*, RadStream);
 int halo_rad_moe_mxfp4(const RadArgs*, RadStream);
+int halo_rad_moe_mxfp4_relu2_fp8(const RadArgs*, RadStream);
 int halo_rad_layout_moe_mxfp4(const RadParam*, int, int, const RadEncoding*, const int*,
                             const RadTensor*, int, RadLayout*);
 int halo_rad_mhc_post(const RadArgs*, RadStream);
@@ -766,6 +767,9 @@ int64_t halo_rad_gemm_mxfp4a8_m64_scratch(const RadArgs*);
 int halo_rad_gemm_fp8a8_tiled(const RadArgs*, RadStream);
 int halo_rad_gemm_i8a8_m16  (const RadArgs*, RadStream);
 int64_t halo_rad_gemm_i8a8_m16_scratch(const RadArgs*);
+int halo_rad_gemm_i8a8_quant_fp8(const RadArgs*, RadStream);
+int halo_rad_gemm_i8a8_relu2_had_i8g(const RadArgs*, RadStream);
+int64_t halo_rad_gemm_i8a8_relu2_had_i8g_scratch(const RadArgs*);
 int halo_rad_logits_gemm_i8(const RadArgs*, RadStream);
 int halo_rad_logits_gemm_iqr(const RadArgs*, RadStream);
 /* `logits_gemm_vocab`: the head as width classes of the vocabulary's rows (halo_logits_vocab.hip). */
@@ -1283,6 +1287,47 @@ int halo_rad_window_order     (const RadArgs*, RadStream);
 int halo_shape_grid_embed_cpe (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_grid_embed_pad (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_window_order   (const RadParam*, int, int operand, RadOpdDesc*);
+/* Power-of-two E4M3 quantisers for NemoChonk / SDSA (halo_quant_pow2_e4m3.hip). */
+int halo_rad_dsa_quant_pow2   (const RadArgs*, RadStream);
+int halo_rad_kv_store_fp8ds   (const RadArgs*, RadStream);
+/* NemoChonk elementwise, wide-residual and fused quantisers (halo_nemochonk_elem_bf16.hip). */
+int halo_rad_relu2_clamped                (const RadArgs*, RadStream);
+int halo_rad_relu2_clamped_quant_fp8      (const RadArgs*, RadStream);
+int halo_rad_relu2_clamped_had_quant_i8g  (const RadArgs*, RadStream);
+int halo_rad_wres_read                    (const RadArgs*, RadStream);
+int halo_rad_wres_write                   (const RadArgs*, RadStream);
+int halo_rad_wres_read_had_quant_i8g      (const RadArgs*, RadStream);
+int halo_rad_wres_read_had_quant_i8g_dual (const RadArgs*, RadStream);
+int halo_rad_gdp_gate_norm_had_quant_i8g  (const RadArgs*, RadStream);
+int halo_shape_wres_read                  (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_wres_write                 (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_relu2_clamped_quant_fp8    (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_relu2_clamped_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_wres_read_had_quant_i8g    (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_wres_read_had_quant_i8g_dual(const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_gdp_gate_norm_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
+/* SDSA token-level indexer, selection, and sparse MQA (halo_ernie_dsa.hip,
+ * halo_attn_mqa_sparse_h256.hip). */
+int     halo_rad_dsa_index_store               (const RadArgs*, RadStream);
+int     halo_rad_dsa_token_score               (const RadArgs*, RadStream);
+int     halo_rad_dsa_token_score_h4            (const RadArgs*, RadStream);
+int     halo_rad_dsa_token_select              (const RadArgs*, RadStream);
+int     halo_rad_dsa_token_select_nemo         (const RadArgs*, RadStream);
+int64_t halo_rad_dsa_token_select_nemo_scratch (const RadArgs*);
+int     halo_rad_mqa_attn_sparse_h256          (const RadArgs*, RadStream);
+int64_t halo_rad_mqa_attn_sparse_h256_scratch  (const RadArgs*);
+int     halo_shape_dsa_index_store             (const RadParam*, int, int operand, RadOpdDesc*);
+int     halo_shape_dsa_token_score             (const RadParam*, int, int operand, RadOpdDesc*);
+int     halo_shape_dsa_token_select            (const RadParam*, int, int operand, RadOpdDesc*);
+/* Gated DeltaProduct (halo_gdp.hip). */
+int     halo_rad_gdp_update                    (const RadArgs*, RadStream);
+int     halo_rad_gdp_chunk                     (const RadArgs*, RadStream);
+int64_t halo_rad_gdp_chunk_scratch             (const RadArgs*);
+/* Fused BF16 router GEMM + sigmoid top-k + scatter (halo_router_sigmoid_gemm.hip). */
+int     halo_rad_router_sigmoid_gemm_topk_scatter_init (const RadParam*, int, int rank, int world, void** out);
+void    halo_rad_router_sigmoid_gemm_topk_scatter_fini (void*);
+int     halo_rad_router_sigmoid_gemm_topk_scatter      (const RadArgs*, RadStream);
+int     halo_shape_router_sigmoid_gemm_topk_scatter    (const RadParam*, int, int operand, RadOpdDesc*);
 
 }  /* extern "C" */
 

@@ -152,6 +152,12 @@ int finish() {
 }
 }  // namespace
 
+extern "C" int halo_embed_attn_wmma_launch(
+    const void* q, const void* k, const void* v, void* o,
+    const int* cu, int64_t cu_stride, int head_dim, int heads, int gqa, int num_seqs,
+    int max_seqlen, float scale, int64_t q_ld, int64_t k_ld, int64_t v_ld, int64_t o_ld,
+    const int* valid, RadStream stream);
+
 extern "C" int64_t halo_nemotron_scratch(const RadArgs*) {
   return 4;
 }
@@ -176,6 +182,15 @@ extern "C" int halo_rad_embed_attn(const RadArgs* a, RadStream stream) {
   hipLaunchKernelGGL(validate_cu, dim3(1), dim3(1), 0, (hipStream_t)stream, (const int*)cu.data,
                      cu.stride[0], (int)M, (int)S, (int)limit, (int*)a->scratch);
   if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
+  const uintptr_t ptr_align =
+      (uintptr_t)q.data | (uintptr_t)k.data | (uintptr_t)v.data | (uintptr_t)o.data;
+  const int64_t ld_align = q.stride[0] | k.stride[0] | v.stride[0] | o.stride[0];
+  if ((ptr_align & 15u) == 0 && (ld_align & 7) == 0) {
+    return halo_embed_attn_wmma_launch(
+        q.data, k.data, v.data, o.data, (const int*)cu.data, cu.stride[0], (int)D, (int)H, (int)G,
+        (int)S, (int)limit, sc, q.stride[0], k.stride[0], v.stride[0], o.stride[0],
+        (const int*)a->scratch, stream);
+  }
   dim3 grid((limit + 15) / 16, H, S);
 #define LAUNCH(DIM)                                                                                \
   hipLaunchKernelGGL((attention<DIM>), grid, dim3(32), 0, (hipStream_t)stream,                     \

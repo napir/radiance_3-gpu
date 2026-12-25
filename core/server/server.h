@@ -72,6 +72,9 @@ struct Deps {
     IImageFilter*     filter  = nullptr;   /* an upscaler: /v1/images/edits filters the picture */
     IRestorationGen*  restoration = nullptr;   /* a restoration model's clips: /v1/videos upscales them */
     const SpeechFormat* speech = nullptr;  /* absent -> /v1/audio/transcriptions is 501 */
+    /* How the architecture plugin cuts a transcript into the words its alignment heads time
+     * (rad_arch_align_words). Absent: every whitespace-separated piece is a word. */
+    std::function<int(const std::string&, const std::string&)> align_rule;
 
     /* Engine-side state the server cannot see (per-card VRAM, the expert plane), as a snapshot
      * function since the server holds no device handle. The same function feeds the live view
@@ -303,6 +306,8 @@ struct ServerOptions {
     /* --lora-merge: the weights hold one combination at a time, so a request with no adapters
      * also goes through gen_lora_acquire (with none) and waits its turn for the base. */
     bool gen_lora_merge = false;
+    /* --edit-lora: the adapter every /v1/images/edits request runs with, alone. Empty: none. */
+    std::vector<std::pair<std::string, double>> gen_edit_loras;
 
     std::string api_key;
     /* Extra Host authorities the keyless "loopback only" guards accept (--allow-host): names an
@@ -478,10 +483,13 @@ private:
     /* ------------------------------------------------------------------ images.cpp */
     HttpResponse handle_images(const HttpRequest& req, bool edit);
     HttpResponse handle_filter(const HttpRequest& req, bool edit);
+    HttpResponse handle_mask(const HttpRequest& req);
 
     /* ------------------------------------------------------------------ audio_gen.cpp */
     HttpResponse handle_speech(const HttpRequest& req);
-    /* GET /v1/audio/voices: the voice library's names. */
+    /* An audio model's capabilities. */
+    void audio_caps(json& caps) const;
+    /* GET /v1/audio/voices: the voice library's names and the model's own. */
     HttpResponse handle_voices(const HttpRequest& req);
     /* The library's clip a request's `voice` names, for a model that clones a voice and a request
      * without references of its own; empty when it names none. */
@@ -562,6 +570,8 @@ private:
 
     /* A video model's capabilities (videos.cpp). */
     static void video_caps(json& caps, const IVideoGen* gen);
+    /* `kind`_recommended_steps and _guidance, from what the plugin stated. */
+    static void recommended_caps(json& caps, const char* kind, const Program::GenRecommended& r);
     HttpResponse handle_reset_prefix_cache(const HttpRequest& req);
     HttpResponse handle_max_in_flight(const HttpRequest& req);
     HttpResponse handle_prefix_cache_save(const HttpRequest& req);
@@ -627,7 +637,7 @@ private:
 
     /* Turn a parsed request into `n_choices` submitted engine requests. */
     int   submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
-                     const std::function<bool()>* gone = nullptr);
+                     const HttpRequest* http = nullptr);
     void  cancel_all(std::vector<Generation>& gens, bool count_disconnect);
     /* While `gens` run: once the client has left (499) or the server is stopping, every
      * generation is cancelled and retired, `n` queue places are released, and the answer is

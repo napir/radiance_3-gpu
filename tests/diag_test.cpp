@@ -453,6 +453,41 @@ TEST(host_findings) {
     CHECK(has(diag::check(f, run), "thp-never", diag::Finding::Note));
 }
 
+TEST(pinned_numa_spill_and_mbind_findings) {
+    Root r;
+    machine(r);
+    r.mkdir("/sys/devices/system/node/node0");
+    r.mkdir("/sys/devices/system/node/node1");
+    r.put("/proc/sys/vm/zone_reclaim_mode", "0\n");
+    diag::Facts f = served_machine(r);
+    CHECK_EQ(f.host.numa_nodes, 2);
+    CHECK_EQ(f.host.zone_reclaim_mode, 0);
+
+    diag::RunFacts run;
+    run.pinned_bytes = (int64_t)28 << 30;
+    run.pinned_numa_target = 1;
+    run.pinned_numa_spilled_node = 0;
+    run.pinned_numa_spilled_bytes = (int64_t)8 << 30;
+    auto found = diag::check(f, run);
+    CHECK(has(found, "pinned-numa-spill", diag::Finding::Warn));
+    CHECK(!has(found, "pinned-mbind-refused"));
+    for (const diag::Finding& x : found)
+        if (x.id == "pinned-numa-spill") {
+            CHECK(x.what.find("zone_reclaim_mode is 0") != std::string::npos);
+            CHECK(x.fix.find("pinned-numa-policy: bind") != std::string::npos);
+        }
+
+    /* Below the 64 MiB threshold stays quiet. */
+    run.pinned_numa_spilled_bytes = (int64_t)32 << 20;
+    CHECK(!has(diag::check(f, run), "pinned-numa-spill"));
+
+    /* Refused mbind warns on multi-NUMA hosts and stays quiet on single-NUMA hosts. */
+    run.pinned_mbind_errno = EPERM;
+    CHECK(has(diag::check(f, run), "pinned-mbind-refused", diag::Finding::Warn));
+    f.host.numa_nodes = 1;
+    CHECK(!has(diag::check(f, run), "pinned-mbind-refused"));
+}
+
 /* CWSR off is refused where cards serve, with its fix; the host backend beside a loaded driver is
  * only told. */
 TEST(what_startup_refuses_is_named_with_its_fix) {

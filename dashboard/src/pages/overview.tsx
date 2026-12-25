@@ -67,7 +67,7 @@ export function Overview() {
         </a>
       ))}
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
-        <Kpi label="VRAM in use" value={cv} unit={cu} detail={`${resident.length} of ${f.models.length} models · ${fBytes(vram)} in all`} />
+        <Kpi label="Model VRAM" value={cv} unit={cu} detail={`${resident.length} of ${f.models.length} models · ${fBytes(vram)} in all`} />
         <Kpi label="Active requests" value={fNum(flight)} detail={waiting ? `${waiting} waiting` : "being served now"} />
         <Kpi label="Parked" value={fNum(parked.length)} detail={parked.length ? parked.map((m) => m.id).join(", ") : "none"} />
         <Kpi label="Host memory in use" value={hv} unit={hu} detail={(fin(f.host?.budget_bytes) ? `of ${fBytes(f.host.budget_bytes)} allowed` : "") + (copies > 0 ? ` · ${fBytes(copies)} parked copies` : "")} />
@@ -156,19 +156,29 @@ export function Overview() {
 
 function CardPanel({ fleet: f, card, hueOf, data, version, range }: { fleet: Fleet; card: number; hueOf: Map<string, string>; data: Series; version: number; range: number }) {
   const c = f.cards.find((x) => x.card === card)!
-  const parts: Part[] = f.models.map((m) => ({ key: m.id, label: m.id, value: onCard(m, card), color: hueOf.get(m.id)!, text: fBytes(onCard(m, card)) }))
-  const used = (c.vram_bytes ?? 0) - (c.free_bytes ?? 0)
-  const named = parts.reduce((a, p) => a + p.value, 0)
-  // What no model's ledger names: the open hardware queues, by the server's count, and the
-  // rest, which is buffers the loaded models' kernels allocate themselves and the driver's own.
-  const queues = Math.max(Math.min(c.queue_bytes ?? 0, used - named), 0)
-  const rest = used - named - queues
-  if (queues > 0) parts.push({ key: "~queues", label: `Queues (${c.queues ?? 0} open)`, value: queues, color: "var(--idle)", text: fBytes(queues) })
-  if (rest > 64 << 20) parts.push({ key: "~other", label: "Model buffers and driver", value: rest, color: "var(--muted-foreground)", text: fBytes(rest) })
+  const parts: Part[] = []
+  let named = 0
+  for (const m of f.models) {
+    const value = onCard(m, card)
+    if (value > 0) parts.push({ key: m.id, label: m.id, value, color: hueOf.get(m.id)!, text: fBytes(value) })
+    named += value
+  }
+  // The ledger, KFD and DRM are sampled separately. Never charge a queue estimate to another
+  // process, or identify an unmeasured remainder as Radiance's.
+  const used = c.used_bytes ?? Math.max(0, (c.vram_bytes ?? 0) - (c.free_bytes ?? 0))
+  const free = fin(c.used_bytes) && fin(c.vram_bytes) ? Math.max(0, c.vram_bytes - used) : c.free_bytes
+  const accounted = Math.max(0, Math.min(c.process_bytes ?? used, used) - named)
+  const queues = Math.min(c.queue_bytes ?? 0, accounted)
+  const runtime = fin(c.process_bytes) ? accounted - queues : 0
+  const other = used - named - queues - runtime
+  if (queues > 0) parts.push({ key: "~queues", label: `Queues (${c.queues} open, est.)`, value: queues, color: "var(--idle)", text: fBytes(queues) })
+  if (runtime > 0) parts.push({ key: "~runtime", label: "Radiance runtime & buffers", value: runtime, color: "var(--warn)", text: fBytes(runtime) })
+  if (other > 0) parts.push({ key: "~other", label: fin(c.process_bytes) && fin(c.used_bytes) ? "Other apps & driver" : "Unattributed", value: other, color: "var(--muted-foreground)", text: fBytes(other) })
   const lines: Line[] = f.models.map((m, i) => ({ key: `c${card}:${m.id}`, label: m.id, color: i + 1 }))
+  if (data.col(`process${card}`)) lines.push({ key: `process${card}`, label: "Radiance total", dash: true })
   return (
     <Panel title={<span className="flex items-baseline gap-2">Accelerator {card}<span className="text-xs font-normal text-muted-foreground">{c.name}</span></span>}
-      action={<span className="num text-xs text-muted-foreground">{fBytes(c.free_bytes)} free of {fBytes(c.vram_bytes)}</span>}>
+      action={<span className="num text-xs text-muted-foreground">{fBytes(free)} free of {fBytes(c.vram_bytes)}</span>}>
       <div className="flex flex-col gap-3">
         <PartBar parts={parts} total={c.vram_bytes} className="h-3" />
         <PartLegend parts={parts} className="content-start xl:min-h-10" />

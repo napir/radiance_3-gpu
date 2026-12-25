@@ -805,14 +805,18 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     for (const char* which : { "attn_q", "attn_k", "attn_v" }) {
                         std::snprintf(stem, sizeof stem, "blk.%d.%s", (int)l, which);
                         ok = calib_write(c, lay.attn.tap_in.h, m.g.n_embd, m.calib_rows, stem, 0) && ok;
+                        ok = lay.attn.tap_in.write_rows(c, calib_dir(), stem, which[5] == 'v') && ok;
                     }
                     std::snprintf(stem, sizeof stem, "blk.%d.ffn_gate_up", (int)l);
                     ok = calib_write(c, lay.mlp.tap_gu.h, m.g.n_embd, m.calib_rows, stem, 0) && ok;
+                    ok = lay.mlp.tap_gu.write_rows(c, calib_dir(), stem) && ok;
                 }
                 std::snprintf(stem, sizeof stem, "blk.%d.attn_o.part", (int)l);
                 ok = calib_write(c, lay.attn.tap_o.h, lay.attn.tap_o.K, m.calib_rows, stem, 0) && ok;
+                ok = lay.attn.tap_o.write_rows(c, calib_dir(), stem) && ok;
                 std::snprintf(stem, sizeof stem, "blk.%d.ffn_down.part", (int)l);
                 ok = calib_write(c, lay.mlp.tap_dn.h, lay.mlp.tap_dn.K, m.calib_rows, stem, 0) && ok;
+                ok = lay.mlp.tap_dn.write_rows(c, calib_dir(), stem) && ok;
             }
             m.tap_live = false;
             std::fprintf(stderr, "radiance: gemma3: rank %d wrote the Hessians of layers %lld:%lld "

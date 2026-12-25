@@ -350,17 +350,18 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
         if (c.rotate) { wr[n_wr++] = w.rq;  wr[n_wr++] = w.rs; }
     }
 
-    op_read = RAD_OP(b, "hc_read",
-                  RAD_PARAMS(RAD_RANGE("M", 1, c.read_rows > 0 && c.read_rows < g.max_tok
-                                                   ? c.read_rows : g.max_tok),
-                             RAD_INT("n", g.n_embd),
-                             RAD_INT("hc", c.hc), RAD_INT("lowrank", c.lowrank),
-                             RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
-                             RAD_F64("wadd", g.wadd), RAD_INT("inject", c.inject ? 1 : 0),
-                             RAD_INT("group", c.quant ? RAD_SCALE_GROUP : 0),
-                             RAD_INT("rotate", (c.rotate || xrot) ? 1 : 0),
-                             RAD_STR("mix", mix_e4m3 ? "e4m3" : "bf16")),
-                  wts, n_wts);
+    std::vector<RadParam> rp = {
+        RAD_RANGE("M", 1, c.read_rows > 0 && c.read_rows < g.max_tok ? c.read_rows : g.max_tok),
+        RAD_INT("n", g.n_embd),
+        RAD_INT("hc", c.hc), RAD_INT("lowrank", c.lowrank),
+        RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
+        RAD_F64("wadd", g.wadd), RAD_INT("inject", c.inject ? 1 : 0),
+        RAD_INT("group", c.quant ? RAD_SCALE_GROUP : 0),
+        RAD_INT("rotate", (c.rotate || xrot) ? 1 : 0),
+        RAD_STR("mix", mix_e4m3 ? "e4m3" : "bf16"),
+    };
+    if (rad_deterministic_on()) rp.push_back(RAD_INT("det", 1));
+    op_read = rad_decl_op(b, "hc_read", rp.data(), (int)rp.size(), wts, n_wts);
     if (!op_read) return RAD_E_INVAL;
     {
         const rad_buf rd[1] = { w.h };
@@ -465,15 +466,17 @@ inline int HyperConn::declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t ro
     if (c.read_rows > 0 && rows > c.read_rows) rows = c.read_rows;
     const rad_weight wts[4] = { w_norm, w_down, w_up, w_inj };
     const int n_wts = c.inject ? 4 : 3;
-    op_wread = RAD_OP_OPT(b, "hc_write_read",
-                          RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
-                                     RAD_INT("hc", c.hc), RAD_INT("lowrank", c.lowrank),
-                                     RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
-                                     RAD_F64("wadd", g.wadd), RAD_INT("inject", c.inject ? 1 : 0),
-                                     RAD_INT("group", c.quant ? RAD_SCALE_GROUP : 0),
-                                     RAD_INT("rotate", (c.rotate || xrot) ? 1 : 0),
-                                     RAD_STR("mix", mix_e4m3 ? "e4m3" : "bf16")),
-                          wts, n_wts);
+    std::vector<RadParam> wrp = {
+        RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
+        RAD_INT("hc", c.hc), RAD_INT("lowrank", c.lowrank),
+        RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
+        RAD_F64("wadd", g.wadd), RAD_INT("inject", c.inject ? 1 : 0),
+        RAD_INT("group", c.quant ? RAD_SCALE_GROUP : 0),
+        RAD_INT("rotate", (c.rotate || xrot) ? 1 : 0),
+        RAD_STR("mix", mix_e4m3 ? "e4m3" : "bf16"),
+    };
+    if (rad_deterministic_on()) wrp.push_back(RAD_INT("det", 1));
+    op_wread = rad_decl_op_optional(b, "hc_write_read", wrp.data(), (int)wrp.size(), wts, n_wts);
     if (!op_wread) return RAD_OK;
     const rad_buf rd[3] = { w.h, w.x.x, inj_prev_ };
     rad_buf wr[7];

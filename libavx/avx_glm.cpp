@@ -92,7 +92,7 @@ AVX_KERNEL(gemm_nt_f32) {
 }
 
 namespace {
-enum class Score { Sigmoid, SqrtSoftplus, Softmax };
+enum class Score { Sigmoid, SigmoidLogit, SqrtSoftplus, Softmax };
 float softplus20(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
 
 bool router_valid(const RadTensor& lg, const RadTensor& bias, const RadTensor& ids,
@@ -104,12 +104,11 @@ bool router_valid(const RadTensor& lg, const RadTensor& bias, const RadTensor& i
 }
 
 void router_sigmoid_scores(const RadTensor& lg, const RadTensor& bias, int64_t r, int64_t ne,
-                           float* prob, float* ranked, int64_t bias_space = 0) {
+                           float* prob, float* ranked, bool logit_bias = false) {
     for (int64_t e = 0; e < ne; ++e) {
-        const float x = ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg));
-        const float b = ldt(&bias, e * laststride(&bias));
-        prob[e] = 1.0f / (1.0f + std::exp(-x));
-        ranked[e] = (bias_space == 1 ? x : prob[e]) + b;
+        const float lv = ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg));
+        prob[e] = 1.0f / (1.0f + std::exp(-lv));
+        ranked[e] = (logit_bias ? lv : prob[e]) + ldt(&bias, e * laststride(&bias));
     }
 }
 
@@ -176,12 +175,11 @@ AVX_KERNEL(router_sigmoid_topk) {
     const int64_t ne = p_int(a, "n_expert", 0), k = p_int(a, "top_k", 0);
     const float factor = p_f32(a, "route_scale", 0);
     const bool norm = p_int(a, "norm", 0) != 0;
-    const int64_t bias_space = p_int(a, "bias_space", 0);
-    if ((bias_space != 0 && bias_space != 1) || !router_valid(lg, bias, ids, w, ne, k, factor))
-        return RAD_E_SHAPE;
+    const bool logit_bias = p_int(a, "logit_bias", 0) != 0;
+    if (!router_valid(lg, bias, ids, w, ne, k, factor)) return RAD_E_SHAPE;
     for (int64_t r = 0; r < lg.shape[0]; ++r) {
         float prob[512], ranked[512];
-        router_sigmoid_scores(lg, bias, r, ne, prob, ranked, bias_space);
+        router_sigmoid_scores(lg, bias, r, ne, prob, ranked, logit_bias);
         if (!router_select_emit(prob, ranked, nullptr, ne, k, norm, factor, ids, w, r))
             return RAD_E_SHAPE;
     }
@@ -197,6 +195,7 @@ AVX_KERNEL(router_scored_topk) {
     const char* name = p_str(a, "score", "");
     Score score;
     if (!std::strcmp(name, "sigmoid")) score = Score::Sigmoid;
+    else if (!std::strcmp(name, "sigmoid_logit")) score = Score::SigmoidLogit;
     else if (!std::strcmp(name, "sqrtsoftplus")) score = Score::SqrtSoftplus;
     else if (!std::strcmp(name, "softmax")) score = Score::Softmax;
     else return RAD_E_UNSUPPORTED;
@@ -208,20 +207,22 @@ AVX_KERNEL(router_scored_topk) {
     /* Serial, as router_sigmoid_topk: a row with fewer than top_k rankable experts refuses the
      * call where libref does, after the rows before it. */
     for (int64_t r = 0; r < lg.shape[0]; ++r) {
-        float scores[512], ranked[512];
+        float raw[512], scores[512], ranked[512];
         float mx = -INFINITY, den = 0;
         for (int64_t e = 0; e < ne; ++e) {
-            scores[e] = ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg));
+            raw[e] = scores[e] = ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg));
             mx = std::max(mx, scores[e]);
         }
         for (int64_t e = 0; e < ne; ++e) {
-            if (score == Score::Sigmoid) scores[e] = 1.0f / (1.0f + sc_exp(-scores[e]));
+            if (score == Score::Sigmoid || score == Score::SigmoidLogit)
+                scores[e] = 1.0f / (1.0f + sc_exp(-scores[e]));
             else if (score == Score::SqrtSoftplus) scores[e] = std::sqrt(softplus20(scores[e]));
             else { scores[e] = std::exp(scores[e] - mx); den += scores[e]; }
         }
         for (int64_t e = 0; e < ne; ++e) {
             if (score == Score::Softmax) scores[e] /= den;
-            ranked[e] = scores[e] + ldt(&bias, e * laststride(&bias));
+            ranked[e] = (score == Score::SigmoidLogit ? raw[e] : scores[e]) +
+                        ldt(&bias, e * laststride(&bias));
         }
         if (!router_select_emit(scores, ranked, nullptr, ne, k, norm, factor, ids, w, r))
             return RAD_E_SHAPE;

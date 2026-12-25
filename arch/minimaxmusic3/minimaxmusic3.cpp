@@ -997,6 +997,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.audio_out = m.b_audio;
         d.first_frame = 1;
         RAD_ARCH_TRY(rad_declare_audio_generator(b, &d));
+        RAD_ARCH_TRY(rad_audio_kind(b, RAD_AUDIO_MUSIC));
     }
     rad_note(b, "rank %d/%d: MiniMax-Music3 -- language model %lld layers (%lld heads, %lld KV "
                 "a rank), depth decoder %lld layers, DiT %lld blocks (%lld heads a rank), %s "

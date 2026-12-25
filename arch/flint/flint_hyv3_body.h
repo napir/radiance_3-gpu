@@ -4,6 +4,10 @@
 #include <arch/rad_block_attn_q.h>
 #include <arch/rad_block_mlp_q.h>
 #include <arch/rad_block_moe_q.h>
+#if FLINT_MODE
+#include <arch/rad_block_dflash2.h>
+#include <arch/rad_block_dflash1.h>   /* MuseTaps */
+#endif
 #include "rad_abi_layout.h"
 
 #include <algorithm>
@@ -49,6 +53,17 @@ struct Model {
     rad_weight token = 0, final_norm = 0, lm_head = 0;
     rad_op embed = 0, embed_ar = 0, shared_one = 0, final_rms = 0, gather = 0, logits_op = 0;
     std::vector<Layer> layers;
+#if FLINT_MODE
+    /* incoai's DFlash2 drafter (Flint-DFlash2, arch/common/rad_block_dflash2.h), declared when the
+     * container carries it (rad-convert --draft-model) and this serve speculates. The trunk copies
+     * the residual stream after each layer the drafter names into `taps.src`; the drafter's own
+     * layers take absolute indices after the trunk's. */
+    MuseTaps      taps{};
+    Dflash2       df{};
+    Dflash2::Wire dfw{};
+    rad_kvgroup   kv_draft = 0;
+    bool          have_df = false;
+#endif
 };
 
 static Model g_model[MAX_SLOTS];
@@ -396,6 +411,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     RAD_WEIGHTS(m.token)), {}, {m.x});
     if (g.world > 1) m.embed_ar = decl_all_reduce_exact(b, g, m.x);
 
+#if FLINT_MODE
+    /* ---- the drafter's taps, declared before the trunk's layers: the buffer planner takes
+     * lifetimes in declaration order, and layer_fold below keeps a tapped layer's residual add. */
+    if (rad_ctx_draft_head(ctx) && rad_meta_gets(meta, "draft.architectures", "")[0]) {
+        if (dflash_kind(meta) != 2) {
+            fprintf(stderr, "radiance: flint: the container carries a '%s' drafter; this plugin "
+                            "serves a DFlash2 one (incoai/Flint-DFlash2, rad-convert "
+                            "--draft-model)\n", rad_meta_gets(meta, "draft.architectures", ""));
+            return RAD_E_UNSUPPORTED;
+        }
+        if (m.taps.read(meta, g.n_layer) <= 0) {
+            fprintf(stderr, "radiance: flint: the container carries a drafter whose "
+                            "target_layer_ids name no layer of this %lld-layer trunk\n",
+                    (long long)g.n_layer);
+            return RAD_E_INVAL;
+        }
+        RAD_ARCH_TRY(m.taps.declare(b, nm, g, T, m.x, RAD_BF16));
+    }
+#endif
+
     AttnQ::Wire aw{};
     aw.x = m.x; aw.h = m.h; aw.q = m.q; aw.k = m.k; aw.v = m.v; aw.attn = m.attn;
     MlpQ::Wire dw{};
@@ -439,7 +474,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #if FLINT_MODE
         const rad_kvgroup grp = lay.sliding ? m.kv_win : m.kv_full;
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, grp));
-        const LayerFold f = layer_fold(g, l, g.n_layer, nullptr, 0, false);
+        const LayerFold f = layer_fold(g, l, g.n_layer, m.taps.layer, m.taps.n, false);
         int status = lay.attn.declare(b, nm, g, (int)l, grp, lay.sliding ? g.head_dim : 0, aw, as,
                                       f.mix_fold, false, f.mix_ar_in, f.mix_ar_out);
 #else
@@ -536,6 +571,36 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         RAD_WEIGHTS(m.lm_head)), {m.h_out}, {m.logits});
 
 #if FLINT_MODE
+    /* ---- the drafter, last: its passes run after the whole trunk, and declared earlier its
+     * buffers could share bytes with the trunk's tail (arch/llama_fp8's note). */
+    if (m.taps.n > 0) {
+        Dflash2MetaOpts o{};
+        o.tag          = "Flint DFlash2";
+        o.log_prefix   = "radiance: flint";
+        o.ck_head      = rad_meta_geti(meta, "tie_word_embeddings", 0)
+                             ? "model.embed_tokens.weight" : "lm_head.weight";
+        o.base_layer   = (int)g.n_layer;
+        o.n_taps       = m.taps.n;
+        o.prefetch     = (int64_t)12 << 20;
+        o.trained_blk  = dflash_block(meta);
+        o.src_buf      = m.taps.src;
+        o.tok_embd     = m.token;
+        o.head_w       = m.lm_head;
+        o.kv_repl_ok   = true;
+        o.check_embd   = true;
+        o.short_block  = true;
+        o.allow_couple = true;
+        RAD_ARCH_TRY(declare_dflash2_from_meta(b, nm, meta, ctx, g, o, &m.df, &m.dfw,
+                                               &m.kv_draft));
+        m.have_df = true;
+        char ids[64] = {};
+        int  off = 0;
+        for (int t = 0; t < m.taps.n && off < (int)sizeof(ids) - 8; ++t)
+            off += snprintf(ids + off, sizeof(ids) - (size_t)off, t ? " %d" : "%d",
+                            m.taps.layer[t]);
+        rad_note(b, "the drafter reads the residual stream after layer(s) %s; those layers keep "
+                    "their own residual add", ids);
+    }
     rad_note(b, "Flint: %lld layers (2 dense, 47 top-%lld/%lld sigmoid MoE), %lld/%lld "
                 "attention/KV heads x %lld; expert width %lld, shared %lld, window %lld on %s; "
                 "per-head sink on every layer; %s trunk, %s KV cache",
@@ -558,6 +623,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
 static void step(RadCtx* c, const RadBatch* batch) {
     Model& m = g_model[rad_slot(c)];
+#if FLINT_MODE
+    /* A drafter pass: positive is the query pass proposing the block, negative the context pass
+     * turning the rows the trunk just committed into the drafter's own K and V. */
+    if (batch->draft_pass != 0) {
+        if (!m.have_df) {
+            rad_step_fail(c, "the batch asks for a drafter pass and no drafter is declared: the "
+                             "container carries no `draft.` block, or declare ran at max_spec 0");
+            return;
+        }
+        if (batch->draft_pass > 0) m.df.step(c, batch);
+        else                       m.df.context(c, batch);
+        return;
+    }
+#endif
     RAD_ISSUE(c, m.embed,
               praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.token),
               brows(m.x, batch->n_tok));
@@ -566,10 +645,15 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.x, batch->n_tok), RAD_NONE);
     if (m.shared_one)
         RAD_ISSUE_N(c, m.shared_one, batch->n_tok, brows(m.mw.sgate, batch->n_tok));
-    for (Layer& layer : m.layers) {
+    for (size_t li = 0; li < m.layers.size(); ++li) {
+        Layer& layer = m.layers[li];
         layer.attn.step(c, batch);
         if (layer.dense) layer.dense_mlp.step(c, batch);
         else layer.moe.step(c, batch);
+#if FLINT_MODE
+        /* The drafter reads this layer's completed residual, if it taps it. */
+        m.taps.step(c, m.x, batch->n_tok, (int64_t)li, m.g.n_embd);
+#endif
     }
     RAD_ISSUE(c, m.final_rms, brows(m.x, batch->n_tok), RAD_W(m.final_norm),
               brows(m.h.x, batch->n_tok));
@@ -586,6 +670,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->draft_depth = 0;
+#if FLINT_MODE
+    /* A DFlash2 drafter denoises `block_size` rows; the anchor proposes nothing. Block diffusion
+     * is trained for one block length, so no other depth is offered. */
+    if (dflash_kind(meta) == 2) {
+        const long long bs = dflash_block(meta);
+        if (bs > 1) {
+            out->draft_depth       = (int)(bs - 1);
+            out->draft_depth_fixed = 1;
+        }
+    }
+#endif
     return RAD_OK;
 }
 

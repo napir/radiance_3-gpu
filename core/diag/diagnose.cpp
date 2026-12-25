@@ -1040,6 +1040,7 @@ std::vector<std::string> env_allowlist(char* const* env) {
         "RADIANCE_CALIB_DIR",     "RADIANCE_CALIB_TOKENS", "RADIANCE_HOME",
         "RADIANCE_HOST_DEVICES",  "RADIANCE_HOST_VRAM_MIB", "RADIANCE_KERNELS",
         "RADIANCE_LOG",           "RADIANCE_LOG_STEPS",    "RADIANCE_PINNED_NUMA_NODE",
+        "RADIANCE_PINNED_NUMA_POLICY",
         "RADIANCE_PROFILE_EVERY", "RADIANCE_TUNE",         "ROCR_VISIBLE_DEVICES",
     };
     std::vector<std::string> out;

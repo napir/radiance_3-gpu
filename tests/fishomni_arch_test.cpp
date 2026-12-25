@@ -4,6 +4,7 @@
 #include "../arch/fishomni/fishomni.cpp"
 
 extern "C" int rad_declare_audio_generator(RadBuilder*, const RadAudioGenDecl*) { return RAD_OK; }
+extern "C" int rad_audio_kind(RadBuilder*, int32_t) { return RAD_OK; }
 
 static int declare_int8_trunk(RadBuilder& b, fishomni::Model& model, int world) {
     RadModelMeta m{};

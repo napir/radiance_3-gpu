@@ -327,15 +327,17 @@ TEST(the_profile_file_and_its_tmp_name_keep_their_contracts) {
                               &out, nullptr) < 0);
     }
 
-    /* The tmp name is the destination's plus this process's PID -- public. Planted as a
-     * symlink, it must be cleared and re-created, never written through. */
+    /* Atomic writes use an exclusive unique temp name rather than following a predictable
+     * <dest>.tmp.<pid> symlink. Planted as a symlink, the victim must stay untouched and the
+     * unique temp file must be renamed onto dest without leaving any .tmp.* sibling behind. */
     const std::string victim = radtest::tmp_path("xs_victim.txt");
     if (FILE* v = std::fopen(victim.c_str(), "w")) { std::fputs("keep", v); std::fclose(v); }
     const std::string dest = radtest::tmp_path("xs_stats.json");
     const std::string tmp = dest + ".tmp." + std::to_string((long long)getpid());
     ::unlink(tmp.c_str());
     if (::symlink(victim.c_str(), tmp.c_str()) != 0) SKIP("cannot plant a symlink here");
-    CHECK_EQ(xs_write_atomic(dest, "{\"format\":\"radiance-expert-stats/1\"}\n"), RAD_OK);
+    const std::string body = "{\"format\":\"radiance-expert-stats/1\"}\n";
+    CHECK_EQ(xs_write_atomic(dest, body), RAD_OK);
     std::string kept;
     if (FILE* v = std::fopen(victim.c_str(), "r")) {
         char buf[16];
@@ -344,7 +346,23 @@ TEST(the_profile_file_and_its_tmp_name_keep_their_contracts) {
         std::fclose(v);
     }
     CHECK_EQ(kept, std::string("keep"));
-    CHECK(::access(tmp.c_str(), F_OK) != 0);   /* renamed away, not left behind */
+    std::string written;
+    if (FILE* d = std::fopen(dest.c_str(), "r")) {
+        char buf[64];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, d)) > 0) written.append(buf, n);
+        std::fclose(d);
+    }
+    CHECK_EQ(written, body);
+    ::unlink(tmp.c_str());
+    int stray_tmps = 0;
+    if (DIR* dir = ::opendir(radtest::tmpdir().c_str())) {
+        while (struct dirent* de = ::readdir(dir)) {
+            if (std::string(de->d_name).rfind("xs_stats.json.tmp.", 0) == 0) ++stray_tmps;
+        }
+        ::closedir(dir);
+    }
+    CHECK_EQ(stray_tmps, 0);   /* renamed away, not left behind */
 }
 
 RAD_TEST_MAIN()

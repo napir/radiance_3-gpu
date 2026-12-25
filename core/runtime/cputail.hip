@@ -164,7 +164,7 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
     float*  s_v = (float*)lds;                                    /* [16][kCtFbFf], after phase 1 */
     int8_t* s_q = (int8_t*)(lds + rad::kCtMaxRows * rad::kCtFbEmbd);   /* [16][kCtFbFf] */
     float*  s_as = (float*)(s_q + rad::kCtMaxRows * rad::kCtFbFf);     /* [16][20] */
-    float*  s_qs = s_as + rad::kCtMaxRows * (rad::kCtFbEmbd / 128);    /* [16][3] */
+    float*  s_qs = s_as + rad::kCtMaxRows * (rad::kCtFbEmbd / 128);    /* [16][kCtFbFf/128] */
     for (int r = 0; r < nr; ++r) {
         const int t = box->slot[jb.row0 + r] / top_k;
         const uint4* src = (const uint4*)(box->aq + (size_t)t * n_embd);
@@ -217,7 +217,7 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
             const float c = fminf(fmaxf(v[i] * inv, -127.f), 127.f);
             s_q[r * rad::kCtFbFf + b0 + i] = (int8_t)__float2int_rn(c);
         }
-        s_qs[r * 3 + b0 / 128] = sc;
+        s_qs[r * (rad::kCtFbFf / 128) + b0 / 128] = sc;
     }
     __syncthreads();
     const int8_t* D = (const int8_t*)(uintptr_t)jb.dn;
@@ -239,7 +239,7 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
             const float ws = ct_bf(DS[(size_t)o * nbk + b]);
 #pragma unroll
             for (int r = 0; r < rad::kCtMaxRows; ++r)
-                if (r < nr) acc[r] += (float)id[r] * (s_qs[r * 3 + b] * ws);
+                if (r < nr) acc[r] += (float)id[r] * (s_qs[r * (rad::kCtFbFf / 128) + b] * ws);
         }
         for (int r = 0; r < nr; ++r) edn[(size_t)(jb.row0 + r) * n_embd + o] = ct_f2bf(acc[r]);
     }
@@ -247,7 +247,7 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
 }
 
 constexpr int kFbLds = rad::kCtMaxRows * rad::kCtFbEmbd + rad::kCtMaxRows * rad::kCtFbFf +
-                       4 * rad::kCtMaxRows * (rad::kCtFbEmbd / 128 + 3);
+                       4 * rad::kCtMaxRows * (rad::kCtFbEmbd / 128 + rad::kCtFbFf / 128);
 
 __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, const uint32_t* done,
                                                           const uint16_t* plane, uint16_t* edn,
@@ -371,6 +371,11 @@ extern "C" int rad_ct_wall_clock_khz(int device) {
         khz > 0)
         return khz;
     return 100000;
+}
+
+extern "C" int rad_ct_pci_bus_id(int device, char* buf, int n) {
+    buf[0] = 0;
+    return hipDeviceGetPCIBusId(buf, n, device) == hipSuccess && buf[0] ? 0 : -1;
 }
 
 extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne, void* const* map,

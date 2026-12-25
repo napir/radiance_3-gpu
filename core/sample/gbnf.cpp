@@ -40,6 +40,9 @@ void throw_set_limit() {
 }
 
 void OpWork::over() const {
+    if (compile)
+        throw GbnfLimit("compiling the grammar's token mask plan needs more than " +
+                        std::to_string(limit) + " units of work");
     throw GbnfLimit("the grammar needs more than " + std::to_string(limit) +
                     " units of stack work at one position");
 }

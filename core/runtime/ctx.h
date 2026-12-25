@@ -128,6 +128,8 @@ struct RouteSlot {
     /* Whether the drain has taken this bank. A bank recycled while this is false is an exact
      * count of one lost histogram. */
     bool       credited[kRouteBanks] = {};
+    /* Non-zero when every report into this bank came from a pure prefill pass. */
+    uint8_t    prefill[kRouteBanks]  = {};
     int        reported   = -1;      /* the last step this layer reported at all */
 };
 
@@ -199,6 +201,11 @@ struct KVPoolBinding {
     std::vector<KVStageRun> copy_runs;
     bool                    has_copy_runs = false;
     std::vector<KVStageRun> handoff_runs;
+    /* True when the staged pass that populated `handoff_runs` produced a token (`b->n_out > 0`),
+     * so its blocks are about to be decoded next and deserve a Stage->Ring bulk refill. Mid-prompt
+     * prefill chunks (`b->n_out == 0`) skip the refill on Stage->Ring hand-off (wiping maps only)
+     * so interleaved decode steps for other sequences do not pay to preload the wrong blocks. */
+    bool                    handoff_valid = false;
 };
 
 /* The KV stage's driver (kvstream/stage.cpp), declared here for Ctx::tape_kv_stage. */
@@ -376,7 +383,9 @@ public:
      * device ranges and unit strides. Where there is nothing to do it stays off and the three
      * calls are no-ops. */
     void xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
+    void xp_update_pools(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
     void xp_close();
+    bool xp_on() const { return xp_ != nullptr; }
     /* The CPU tail (cputail.h): host-pool experts computed on the CPU at decode. ct_open at
      * bringup under RADIANCE_CPU_TAIL=1, after placement has made its pinned pools. ct_post
      * returns 1 when it issued its kernel, and the block must then issue ct_merge. */
@@ -411,6 +420,8 @@ public:
     int               last_histogram_step(int layer, int bank) const;
     /* Reports into that bank: 1 normally, n_spec for a draft head. See RouteSlot::reports. */
     int               last_histogram_reports(int layer, int bank) const;
+    /* True when every report into that bank came from a pure prefill pass. */
+    bool              last_histogram_prefill(int layer, int bank) const;
     /* Histograms the ring lost: banks recycled for a later step while still uncredited, i.e. the
      * ring is shallower than the host's run-ahead. Another pass of the same step reporting into
      * its bank is not a loss (it counts in `reports`). */
@@ -722,7 +733,9 @@ private:
                   int rec1);
     int  haz_mark(PassTape& t);
 
-    static constexpr size_t  kTapes      = 48;     /* recorded passes kept, least recently used out */
+    static constexpr size_t  kTapes      = 256;    /* recorded passes kept, least recently used out;
+                                                    * decode batches vary by active shape and
+                                                    * draft width, so 48 evicted hot tapes */
     static constexpr int64_t kAuditPlays = 1024;
 
     std::vector<PassTape> tapes_;
@@ -849,7 +862,7 @@ private:
      * the CPU, so run_pass keeps no recording made under it (the audit would see other stretches). */
     bool ct_unready_ = false;
     void ct_free(CtState& x);
-    bool ct_bind(int layer, const RadCpuTail& d);
+    bool ct_bind(int layer, const RadCpuTail& d, int64_t* n_ok);
     int  ct_refresh_slot(int32_t slot);
     int  ct_refresh_live(WeightTable& t);
     void xp_serve(XpState& x);

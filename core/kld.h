@@ -34,14 +34,31 @@
  * [rows, N] {int32 id, f32 log p}, most likely first, and rows.f32 is [rows, 3], the third column
  * the mass of every token outside the row's N, summed in double from the full row.
  *
+ * Progress (`--kld-progress FILE`, ref mode): as a document's last scored row comes back, its
+ * per-position KL is appended to FILE.kl (f32, in row order) and then one JSON line to FILE:
+ *   {"doc": d, "source": S, "row0": r, "rows": n, "kl_sum": sum in double, "top1": agreements,
+ *    "kl_off": byte offset of its rows in FILE.kl, "t": seconds since the reference was opened}
+ * in the order the documents finish. A line is written after its rows, each with one write(),
+ * so a watcher that sees a line can read its rows. The rows and the report are unchanged.
+ *
  * Document d scores positions [score_from, n - 1): the logits at p predict token p + 1, and the
  * last token predicts nothing in the corpus. Its row r is row0 + p - score_from.
+ *
+ * Media (a model with a vision tower, served with --mm-max-patches > 0): a corpus line may carry
+ * "media": [image files], one for each "<__media__>" marker in its prompt, in order. Each marker
+ * becomes the processor's token run for its picture, as the server's chat path expands it, and
+ * the request carries the pictures, so the tower's rows replace the placeholders. Since the
+ * expansion's length is known only after processing, "score_tail": N scores the last N tokens
+ * (score_from = n - 1 - N) instead of a "score_from". The manifest names each document's files and
+ * where their runs start ("media", "media_at"); --kld-ref processes the files again and refuses a
+ * document whose runs come out different from the reference's tokens.
  */
 #pragma once
 #include "rad_core.h"
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -49,6 +66,11 @@
 namespace rad {
 
 class Vocab;
+namespace mm { struct Item; struct PromptMedia; }
+
+/* A picture file processed for the model's tower: its token run and patches (core/mm). */
+using KldMediaPrep = std::function<int(const std::string& path, std::shared_ptr<mm::Item>* out,
+                                       std::string* why)>;
 
 /* One scoring entry's rows of a step: request `id`'s prompt positions [pos0, pos0 + n) are rows
  * [row0, row0 + n) of the block the engine copied back. */
@@ -76,6 +98,10 @@ public:
     Kld();
     ~Kld();
 
+    /* How a document's pictures are processed; set before open() when the program has a tower.
+     * Without it a corpus or reference with media is refused. */
+    void set_media(KldMediaPrep prep) { media_prep_ = std::move(prep); }
+
     /* Reads the corpus and creates DIR (record), or reads DIR's manifest and opens its rows (ref).
      * `model` names this run's model in the manifest and the report. */
     int open(const Config& cfg, std::shared_ptr<const Vocab> vocab, int64_t n_vocab,
@@ -86,7 +112,7 @@ public:
     int add_doc(const std::string& source, const std::vector<int32_t>& ids, int64_t score_from);
     int record_into(const std::string& dir, int64_t n_vocab, const std::string& model, int top = 0);
     int score_against(const std::string& dir, const std::string& out, int64_t n_vocab,
-                      const std::string& model);
+                      const std::string& model, const std::string& progress = std::string());
 
     /* The corpus alone, for a run that only drives it through prefill (--calib-corpus). */
     int load(const std::string& corpus, std::shared_ptr<const Vocab> vocab) { return load_corpus(corpus, vocab); }
@@ -96,6 +122,8 @@ public:
     const std::string& source(size_t d) const { return docs_[d].source; }
     /* Document d's tokens, and the request id the engine submits it under: d + 1. */
     std::vector<int32_t> tokens(size_t d) const;
+    /* Document d's pictures, placed in its tokens; null for a text document. */
+    std::shared_ptr<mm::PromptMedia> media(size_t d) const { return docs_[d].pm; }
     int64_t n_rows() const { return n_rows_; }
     int64_t rows_done() const { return done_n_.load(std::memory_order_relaxed); }
 
@@ -115,6 +143,9 @@ private:
         int64_t     n = 0;
         int64_t     score_from = 0;
         int64_t     row0 = 0;
+        std::vector<std::string> media;      /* picture files, in prompt order */
+        std::vector<int64_t>     media_at;   /* where each one's token run starts */
+        std::shared_ptr<mm::PromptMedia> pm;
         int64_t     rows() const { return n - 1 - score_from; }
     };
     struct Job {
@@ -125,6 +156,10 @@ private:
 
     int  load_corpus(const std::string& path, const std::shared_ptr<const Vocab>& vocab);
     int  load_ref(const std::string& dir);
+    /* A reference document's pictures (Doc::media) processed again into Doc::pm, each run
+     * checked against the reference's tokens at media_at. */
+    int  prepare_media(Doc& d, const std::string& where);
+    KldMediaPrep media_prep_;
     void size_rows();
     /* A worker's row-sized scratch: the f16 row (full form), the head and the head's marks
      * (sparse form). */
@@ -133,6 +168,8 @@ private:
     void score_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w);
     void score_row_top(const Job& j, const std::vector<KldShard>& sh, Scratch& w);
     int  report();
+    /* --kld-progress: the documents of `spans` whose every row is now scored, once each. */
+    int  progress(const std::vector<KldSpan>& spans);
 
     bool record_ = false;
     std::string dir_, out_, model_, ref_model_, corpus_;
@@ -145,6 +182,11 @@ private:
     std::vector<Doc> docs_;
     int64_t n_rows_ = 0;
     int fd_logp_ = -1, fd_top_ = -1, fd_rows_ = -1;
+    std::string progress_;
+    int fd_prog_ = -1, fd_prog_kl_ = -1;
+    int64_t prog_off_ = 0;             /* bytes in FILE.kl */
+    std::vector<uint8_t> doc_out_;     /* a document's progress line written */
+    double t_open_ = 0;
 
     /* Per reference row. `seen_` marks a row written or scored; the rest is the ref mode's. */
     std::vector<uint8_t> seen_;

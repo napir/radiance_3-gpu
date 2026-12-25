@@ -365,6 +365,17 @@ void read_host(const std::string& root, HostFacts* h) {
     }
     h->cwsr_enable = (int)num(root + "/sys/module/amdgpu/parameters/cwsr_enable", -1);
     {
+        const std::vector<std::string> nodes = list(root + "/sys/devices/system/node");
+        if (!nodes.empty()) {
+            int count = 0;
+            for (const std::string& n : nodes)
+                if (n.size() > 4 && n.starts_with("node") && std::isdigit((unsigned char)n[4]))
+                    ++count;
+            h->numa_nodes = count > 0 ? count : -1;
+        }
+    }
+    h->zone_reclaim_mode = (int)num(root + "/proc/sys/vm/zone_reclaim_mode", -1);
+    {
         const int64_t d = num(root + "/proc/sys/kernel/io_uring_disabled", -1);
         h->io_uring = d == 0 ? "available" : d == 1 ? "restricted to a group (io_uring_disabled 1)"
                     : d == 2 ? "refused (io_uring_disabled 2)" : "unknown";

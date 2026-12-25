@@ -70,6 +70,16 @@ void PromptMedia::layout() {
     for (size_t pi = 0; pi < items.size(); ++pi) {
         const Placed& p = items[pi];
         const Item& it = *p.item;
+        /* An item with no placeholder run is not in the token stream at all: its rows reach the
+         * model through a cross-attention (RadEncoderDecl::cross), so it gets no run and the
+         * prompt's rotary positions stay the token indices.
+         *
+         * The test has to be the placeholder run itself, not `expand` alone. A cross-attending
+         * clip sets n_seg and leaves seg_at, expand and row_tokens all empty -- which is exactly
+         * the shape this guard exists for, since seg_at[0] off an empty vector is the read it
+         * prevents -- but so is an item built by hand for a layout test, whose rows DO ride the
+         * token stream and are placed by seg_at. Testing `expand` skipped both. */
+        if (it.expand.empty() && it.row_tokens.empty() && it.seg_at.empty()) continue;
         if (!it.row_tokens.empty()) {
             /* Explicit image placeholders form flat runs separated by ordinary vocabulary
              * tokens. The scheduler already maps each run through row0; separators get no row. */

@@ -42,6 +42,7 @@ int rad_operand_shapes_hook(const RadKernelInfo* k, const Geometry& g, int n_opd
             case RAD_FILL_TRI_LOWER:     o.fill = OpdShape::FillTriLower;     break;
             case RAD_FILL_UNIT_ROW:      o.fill = OpdShape::FillUnitRow;      break;
             case RAD_FILL_SAMPLE_PARAMS: o.fill = OpdShape::FillSampleParams; break;
+            case RAD_FILL_KV_SCALES:     o.fill = OpdShape::FillKvScales;     break;
             default:                     o.fill = OpdShape::FillNormal;       break;
         }
         for (int64_t e : o.shape) if (e <= 0 && !o.absent) return RAD_E_SHAPE;

@@ -858,6 +858,7 @@ extern "C" int r2d_rad_rowtopk(const RadArgs* a, RadStream stream) {
      * global ids, and `pairs` is the [M, R, 2] plane an all_gather moves. Absent and zero is the
      * single-rank launch, bit for bit. */
     const RadTensor* pairs = r2d_opt(a, T_PAIRS);
+    if (r2d_opt(a, T_PAIRS + 1)) return R2D_NO(RAD_E_UNSUPPORTED);
     const long long off = r2d_geti_or(a, "vocab_off", 0);
     if (off < 0) return R2D_NO(RAD_E_SHAPE);
     if (pairs) {

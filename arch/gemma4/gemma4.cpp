@@ -2505,28 +2505,35 @@ static void calib_count(RadCtx* c, Model& m, int64_t T) {
             const bool split = m.moe && y.full;
             std::snprintf(stem, sizeof stem, split ? "blk.%d.attn_q" : "blk.%d.attn_qkv", (int)l);
             ok = calib_write_to(c, y.tap_in.h, y.tap_in.K, m.calib_rows, stem, 0, dir) && ok;
+            ok = y.tap_in.write_rows(c, dir, stem, !split) && ok;
             if (split) {
                 std::snprintf(stem, sizeof stem, "blk.%d.attn_k", (int)l);
                 ok = calib_write_to(c, y.tap_in.h, y.tap_in.K, m.calib_rows, stem, 0, dir) && ok;
+                ok = y.tap_in.write_rows(c, dir, stem) && ok;
             }
             std::snprintf(stem, sizeof stem, "blk.%d.ffn_gate_up", (int)l);
             ok = calib_write_to(c, y.tap_gu.h, y.tap_gu.K, m.calib_rows, stem, 0, dir) && ok;
+            ok = y.tap_gu.write_rows(c, dir, stem) && ok;
             if (y.tap_egu.op) {
                 /* The pooled expert stream: whole on every rank (the router is replicated and
                  * gate/up reads whole rows), so rank 0 writes it under the name the experts'
                  * pooled Hessian is read from (calib_stem strips the expert index). */
                 std::snprintf(stem, sizeof stem, "blk.%d.ffn_gate_up_exps", (int)l);
                 ok = calib_write_to(c, y.tap_egu.h, y.tap_egu.K, m.calib_rows, stem, 0, dir) && ok;
+                ok = y.tap_egu.write_rows(c, dir, stem) && ok;
             }
         }
         std::snprintf(stem, sizeof stem, m.moe ? "blk.%d.attn_output.part"
                                                : "blk.%d.attn_o.part", (int)l);
         ok = calib_write_to(c, y.tap_o.h, y.tap_o.K, m.calib_rows, stem, 0, dir) && ok;
+        ok = y.tap_o.write_rows(c, dir, stem) && ok;
         std::snprintf(stem, sizeof stem, "blk.%d.ffn_down.part", (int)l);
         ok = calib_write_to(c, y.tap_dn.h, y.tap_dn.K, m.calib_rows, stem, 0, dir) && ok;
+        ok = y.tap_dn.write_rows(c, dir, stem) && ok;
         if (y.tap_edn.op && rk == 0) {
             std::snprintf(stem, sizeof stem, "blk.%d.ffn_down_exps", (int)l);
             ok = calib_write_to(c, y.tap_edn.h, y.tap_edn.K, m.calib_rows, stem, 0, dir) && ok;
+            ok = y.tap_edn.write_rows(c, dir, stem) && ok;
         }
     }
     m.tap_live = false;

@@ -423,6 +423,150 @@ __global__ __launch_bounds__(kT) void attn_na3d_bf16_kernel(
     for (int d = 0; d < HD; ++d) o[r * o_ld + h * HD + d] = f32_to_bf16(acc[d] * inv);
 }
 
+// head_dim 128: two threads per (query, head) each hold 64 channels (no VGPR spill across
+// gfx9/10/11/12) and run a single-pass tiled online softmax over the window, combining the two
+// half-dots with __shfl_xor(..., 1, 32). Both paired lanes share the same query row `r`, so they
+// enter and exit the loop together.
+constexpr int kNaHalf = 64;
+constexpr int kNaTile = 16;
+constexpr int kNaRows128 = kT / 2;
+
+__global__ __launch_bounds__(kT) void attn_na3d_h128_kernel(
+    const void* __restrict__ q, const void* __restrict__ k, const void* __restrict__ v,
+    const int* __restrict__ geom, void* __restrict__ o, long long rows, int kt, int kh, int kw,
+    float scale, long long q_ld, long long k_ld, long long v_ld, long long o_ld, bool qbf, bool kbf,
+    bool vbf, bool obf) {
+    const int h = blockIdx.y;
+    const int half = threadIdx.x & 1;
+    const long long r = (long long)blockIdx.x * kNaRows128 + (threadIdx.x >> 1);
+    const int T = geom[0], H = geom[1], W = geom[2];
+    if (T <= 0 || H <= 0 || W <= 0 || T > rows || H > rows || W > rows) return;
+    const long long hw = (long long)H * W;
+    if (hw > rows || T > rows / hw) return;
+    const long long vol = (long long)T * hw;
+    if (r >= vol) return;
+    const int nt = min(kt, T), nh = min(kh, H), nw = min(kw, W);
+    const int t = (int)(r / hw), i = (int)((r / W) % H), j = (int)(r % W);
+    const int t0 = min(max(t - nt / 2, 0), T - nt), i0 = min(max(i - nh / 2, 0), H - nh);
+    const int j0 = min(max(j - nw / 2, 0), W - nw);
+    const int hd = 2 * kNaHalf, col0 = h * hd + half * kNaHalf;
+    float qv[kNaHalf], acc[kNaHalf];
+    for (int d = 0; d < kNaHalf; ++d) {
+        qv[d] = ldx(q, (size_t)(r * q_ld + col0 + d), qbf);
+        acc[d] = 0.0f;
+    }
+    float mx = -INFINITY, sum = 0.0f;
+    float sc[kNaTile];
+    long long vk[kNaTile];
+    int ntile = 0;
+    auto flush = [&]() {
+        if (ntile == 0) return;
+        float top = mx;
+        for (int u = 0; u < ntile; ++u) top = fmaxf(top, sc[u]);
+        if (top > mx) {
+            const float rs = mx == -INFINITY ? 0.0f : expf(mx - top);
+            sum *= rs;
+            for (int d = 0; d < kNaHalf; ++d) acc[d] *= rs;
+            mx = top;
+        }
+        for (int u = 0; u < ntile; ++u) {
+            const float w = mx == -INFINITY ? 0.0f : expf(sc[u] - mx);
+            sum += w;
+            const size_t vb = (size_t)(vk[u] * v_ld + col0);
+            for (int d = 0; d < kNaHalf; ++d) acc[d] = fmaf(w, ldx(v, vb + d, vbf), acc[d]);
+        }
+        ntile = 0;
+    };
+    for (int a1 = t0; a1 < t0 + nt; ++a1)
+        for (int b1 = i0; b1 < i0 + nh; ++b1) {
+            const long long base = ((long long)a1 * H + b1) * W;
+            for (int c1 = j0; c1 < j0 + nw; ++c1) {
+                const long long key = base + c1;
+                const size_t kb = (size_t)(key * k_ld + col0);
+                float part = 0.0f;
+                for (int d = 0; d < kNaHalf; ++d)
+                    part = __fadd_rn(part, __fmul_rn(qv[d], ldx(k, kb + d, kbf)));
+                part += __shfl_xor(part, 1, 32);
+                sc[ntile] = part * scale;
+                vk[ntile] = key;
+                if (++ntile == kNaTile) flush();
+            }
+        }
+    flush();
+    const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    for (int d = 0; d < kNaHalf; ++d) stx(o, (size_t)(r * o_ld + col0 + d), acc[d] * inv, obf);
+}
+
+__global__ __launch_bounds__(kT) void attn_na3d_bf16_h128_kernel(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int* __restrict__ geom, uint16_t* __restrict__ o, long long rows, int kt, int kh, int kw,
+    float scale, long long q_ld, long long k_ld, long long v_ld, long long o_ld) {
+    const int h = blockIdx.y;
+    const int half = threadIdx.x & 1;
+    const long long r = (long long)blockIdx.x * kNaRows128 + (threadIdx.x >> 1);
+    const int T = geom[0], H = geom[1], W = geom[2];
+    if (T <= 0 || H <= 0 || W <= 0 || T > rows || H > rows || W > rows) return;
+    const long long hw = (long long)H * W;
+    if (hw > rows || T > rows / hw) return;
+    const long long vol = (long long)T * hw;
+    if (r >= vol) return;
+    const int nt = min(kt, T), nh = min(kh, H), nw = min(kw, W);
+    const int t = (int)(r / hw), i = (int)((r / W) % H), j = (int)(r % W);
+    const int t0 = min(max(t - nt / 2, 0), T - nt), i0 = min(max(i - nh / 2, 0), H - nh);
+    const int j0 = min(max(j - nw / 2, 0), W - nw);
+    const int hd = 2 * kNaHalf, col0 = h * hd + half * kNaHalf;
+    float qv[kNaHalf], acc[kNaHalf];
+    for (int d = 0; d < kNaHalf; d += 8) bf16x8(q + r * q_ld + col0 + d, qv + d);
+    for (int d = 0; d < kNaHalf; ++d) acc[d] = 0.0f;
+    float mx = -INFINITY, sum = 0.0f;
+    float sc[kNaTile];
+    long long vk[kNaTile];
+    int ntile = 0;
+    auto flush = [&]() {
+        if (ntile == 0) return;
+        float top = mx;
+        for (int u = 0; u < ntile; ++u) top = fmaxf(top, sc[u]);
+        if (top > mx) {
+            const float rs = mx == -INFINITY ? 0.0f : expf(mx - top);
+            sum *= rs;
+            for (int d = 0; d < kNaHalf; ++d) acc[d] *= rs;
+            mx = top;
+        }
+        for (int u = 0; u < ntile; ++u) {
+            const float w = mx == -INFINITY ? 0.0f : expf(sc[u] - mx);
+            sum += w;
+            const uint16_t* vr = v + vk[u] * v_ld + col0;
+            for (int d = 0; d < kNaHalf; d += 8) {
+                float vv[8];
+                bf16x8(vr + d, vv);
+                for (int e = 0; e < 8; ++e) acc[d + e] = fmaf(w, vv[e], acc[d + e]);
+            }
+        }
+        ntile = 0;
+    };
+    for (int a1 = t0; a1 < t0 + nt; ++a1)
+        for (int b1 = i0; b1 < i0 + nh; ++b1) {
+            const long long base = ((long long)a1 * H + b1) * W;
+            for (int c1 = j0; c1 < j0 + nw; ++c1) {
+                const long long key = base + c1;
+                const uint16_t* kr = k + key * k_ld + col0;
+                float part = 0.0f;
+                for (int d = 0; d < kNaHalf; d += 8) {
+                    float kk[8];
+                    bf16x8(kr + d, kk);
+                    for (int e = 0; e < 8; ++e) part = fmaf(qv[d + e], kk[e], part);
+                }
+                part += __shfl_xor(part, 1, 32);
+                sc[ntile] = part * scale;
+                vk[ntile] = key;
+                if (++ntile == kNaTile) flush();
+            }
+        }
+    flush();
+    const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    for (int d = 0; d < kNaHalf; ++d) o[r * o_ld + col0 + d] = f32_to_bf16(acc[d] * inv);
+}
+
 // ---------------------------------------------------------------------------- vol_index
 // A thread a voxel's three coordinates.
 __global__ __launch_bounds__(kT) void vol_index_kernel(const int* __restrict__ geom,
@@ -901,8 +1045,8 @@ extern "C" int gen_rad_attn_na3d(const RadArgs* a, RadStream s) {
         return GEN_NO(RAD_E_DTYPE);
     const long long hd = gen_geti_or(a, "head_dim", 0), kt = gen_geti_or(a, "kt", 0);
     const long long kh = gen_geti_or(a, "kh", 0), kw = gen_geti_or(a, "kw", 0);
-    if (hd != 64 || kt <= 0 || kh <= 0 || kw <= 0 || gen_numel(g) < 3 || !gen_contig(g) ||
-        q->rank != 2 || q->shape[1] % hd)
+    if ((hd != 64 && hd != 128) || kt <= 0 || kh <= 0 || kw <= 0 || gen_numel(g) < 3 ||
+        !gen_contig(g) || q->rank != 2 || q->shape[1] % hd)
         return GEN_NO(RAD_E_SHAPE);
     const long long heads = q->shape[1] / hd, D = heads * hd;
     long long rq = 0, rk = 0, rv = 0, ro = 0;
@@ -911,9 +1055,26 @@ extern "C" int gen_rad_attn_na3d(const RadArgs* a, RadStream s) {
     if (ql < 0 || kl < 0 || vl < 0 || ol < 0) return GEN_NO(RAD_E_STRIDE);
     if (rq <= 0 || rk < rq || rv < rq || ro < rq) return GEN_NO(RAD_E_SHAPE);
     const float scale = (float)gen_getf(a, "scale", 1.0 / std::sqrt((double)hd));
+    const bool fast_bf16 = is_bf16(q) && is_bf16(k) && is_bf16(v) && is_bf16(o) && ql % 8 == 0 &&
+                           kl % 8 == 0 && vl % 8 == 0 &&
+                           ((uintptr_t)q->data | (uintptr_t)k->data | (uintptr_t)v->data) % 16 == 0;
+    if (hd == 128) {
+        const dim3 grid((unsigned)((rq + kNaRows128 - 1) / kNaRows128), (unsigned)heads);
+        if (fast_bf16) {
+            hipLaunchKernelGGL(attn_na3d_bf16_h128_kernel, grid, dim3(kT), 0, (hipStream_t)s,
+                               (const uint16_t*)q->data, (const uint16_t*)k->data,
+                               (const uint16_t*)v->data, (const int*)g->data, (uint16_t*)o->data,
+                               rq, (int)kt, (int)kh, (int)kw, scale, ql, kl, vl, ol);
+            return st_of(hipGetLastError());
+        }
+        hipLaunchKernelGGL(attn_na3d_h128_kernel, grid, dim3(kT), 0, (hipStream_t)s, q->data,
+                           k->data, v->data, (const int*)g->data, o->data, rq, (int)kt, (int)kh,
+                           (int)kw, scale, ql, kl, vl, ol, is_bf16(q), is_bf16(k), is_bf16(v),
+                           is_bf16(o));
+        return st_of(hipGetLastError());
+    }
     const dim3 grid((unsigned)((rq + kT - 1) / kT), (unsigned)heads);
-    if (is_bf16(q) && is_bf16(k) && is_bf16(v) && is_bf16(o) && ql % 8 == 0 && kl % 8 == 0 &&
-        vl % 8 == 0 && ((uintptr_t)q->data | (uintptr_t)k->data | (uintptr_t)v->data) % 16 == 0) {
+    if (fast_bf16) {
         hipLaunchKernelGGL(attn_na3d_bf16_kernel<64>, grid, dim3(kT), 0, (hipStream_t)s,
                            (const uint16_t*)q->data, (const uint16_t*)k->data,
                            (const uint16_t*)v->data, (const int*)g->data, (uint16_t*)o->data, rq,

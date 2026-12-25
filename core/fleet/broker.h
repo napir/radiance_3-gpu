@@ -53,6 +53,12 @@ public:
     /* Host memory this engine must leave free beside what it pins: the host's floor and what other
      * loads have counted on and not pinned yet. */
     virtual int64_t host_margin() { return 0; }
+    /* Reclaim host memory from caches, kept copies and parked/idle models so this serving engine
+     * has `bytes` available above `margin`, without adding to the fleet's load reservation. Used for
+     * pageable copies such as LoRA snapshots read while serving. False when room could not be made. */
+    virtual bool reclaim_host_room(int64_t bytes, int64_t margin) {
+        (void)bytes; (void)margin; return false;
+    }
 
     /* ---- flex (docs/MULTIMODEL.md §6). A granted engine's cache may grow past its claim into
      * memory no model holds, and gives it back when the fleet needs it. */

@@ -22,7 +22,7 @@ struct SchedMetricsCommon {
     /* --preempt-wait-ms fallback: waits that ended by evicting cache blocks and forcing a running
      * victim, not just by the pool freeing itself. */
     int64_t preempt_forced = 0;
-    /* --sched-policy throughput, as of the last step: waiting requests aged (past
+    /* throughput admission, as of the last step: waiting requests aged (past
      * --sched-max-wait-ms, or an overdue preempted prefill), and how long the longest-waiting
      * request has waited (its arrival or its last preemption), in ms. */
     int64_t aged_waiting = 0;
@@ -46,7 +46,7 @@ struct SchedMetricsCommon {
     /* Prefill chunks capped to leave room for other work in the same step, by the fixed busy
      * policy or the adaptive mixed-step target. */
     int64_t prefill_chunks_capped = 0;
-    /* --mixed-step-target-ms: mixed steps observed, those over their target, and the current
+    /* the scheduler mixed-step target: mixed steps observed, those over their target, and the current
      * seeded or learned aggregate prefill-row cap (0 when the policy is disabled). */
     int64_t mixed_step_target_steps = 0;
     int64_t mixed_step_target_misses = 0;

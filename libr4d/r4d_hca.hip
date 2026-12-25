@@ -466,7 +466,10 @@ struct HcaAttnMeta {
     long q_r, q_h, o_r, o_h, comp_p, raw_p, raw_t;
     long cbt_r, cbt_c, rbt_r, rbt_c, pos_s, sink_s, used_s;
     float scale;
+    uint32_t pad_ = 0;
 };
+static_assert(sizeof(HcaAttnMeta) == 11 * 8 + 10 * 4 + 16 * 8 + 2 * 4,
+              "HcaAttnMeta carries no padding");
 
 __device__ __forceinline__ void load16_bf16(const uint16_t* p, float out[16]) {
     if (((uintptr_t)p & 15u) == 0u) {
@@ -644,8 +647,11 @@ struct HcaSrc {
         const int32_t*   pos;
         const int32_t*   cu;
         int  rows, ratio, window, bs, seqs, comp_blocks, raw_blocks;
+        int  pad_ = 0;
         long comp_pages, raw_pages, comp_p, raw_p, raw_t, cbt_r, cbt_c, rbt_r, rbt_c, pos_s, used_s;
     };
+    static_assert(sizeof(Meta) == sizeof(r4d_lmqa::Common) + 7 * 8 + 8 * 4 + 11 * 8,
+                  "HcaSrc::Meta carries no padding");
     int s = 0, n_c = 0, w_lo = 0, first = 0;
     __device__ int init(const Meta& m, int r) {
         while (s + 1 < m.seqs && m.cu[s + 1] <= r) ++s;

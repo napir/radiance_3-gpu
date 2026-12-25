@@ -1732,6 +1732,7 @@ int Engine::load_weights() {
     int64_t n_out = 0;      /* destination overruns reported, capped */
 
     /* ============================================================== the walk */
+    std::unordered_map<std::string, std::pair<const void*, const void*>> shared_towers;
     for (auto& r : ranks_) {
         LogRank lr(r->index);
         /* Bind before allocating for this rank (as in plan()). */
@@ -1748,6 +1749,8 @@ int Engine::load_weights() {
         /* Copyless-resident experts: keep a host copy of every movable expert for life, so a
          * demotion is a copyless drop (no D2H). --copyless-residents. */
         mc.copyless_residents = cfg_.copyless_residents;
+        mc.shared_towers = &shared_towers;
+        mc.rank = r->index;
         RAD_TRY(r->mover.init(r->program, r->plan, mc, &r->pools));
         /* What the mover took, before the first copy. Its slabs are allocated in init, so the pool
          * is as full as it will get; a load stopping with zero free is a placement failure, not
@@ -1779,6 +1782,14 @@ int Engine::load_weights() {
             return false;
         };
 
+        std::vector<uint8_t> shared_tower_w(r->program.weights.size(), 0);
+        if (r->index > 0) {
+            for (const MoveUnit& mu : r->plan.units) {
+                if (!mu.shared_tower) continue;
+                for (rad_weight wi : mu.weights)
+                    if (wi > 0 && (size_t)wi < shared_tower_w.size()) shared_tower_w[(size_t)wi] = 1;
+            }
+        }
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
             WeightInfo& w = r->program.weights[i];
             if (w.alias_of > 0) continue;
@@ -1966,6 +1977,10 @@ int Engine::load_weights() {
              * (core/runtime/issue.cpp). `generation` is not bumped, since bind_weights first runs
              * after this, in Ctx::init. */
             w.ptr = slot->ptr;
+
+            /* Replicated encoder-tower units on rank > 0 reuse rank 0's pinned host copy, which
+             * rank 0 already loaded above; skip reading and overwriting it. */
+            if (shared_tower_w[i]) continue;
 
             /* Host-pool destinations stay a memcpy. The pool is pinned and device-mapped
              * (core/mem/pools.cpp), but an async host-to-host copy on this stack is the same memcpy
@@ -2287,7 +2302,11 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
 
 int64_t Engine::fill_host(int64_t max_bytes) {
     EngineScope es(owner_, cfg_.served_model_name.c_str());
-    int64_t n = dev_page_fill_host(owner_, max_bytes);
+    int64_t n = 0;
+    {
+        TpCardPause pause(rank_devices());
+        n = dev_page_fill_host(owner_, max_bytes);
+    }
     if (n < 0 || n >= max_bytes || !file_) return n;
     std::vector<PageSpan> pend = dev_page_refill_chunks(owner_);
     if (pend.empty()) return n;
@@ -2316,11 +2335,15 @@ int64_t Engine::fill_host(int64_t max_bytes) {
     }
     bool mapped = false;
     const int rc = refill_weights(spans, "host fill", [&] {
+        TpCardPause pause(rank_devices());
         const int status = dev_page_fill_begin(owner_, chosen);
         mapped = status >= 0;
         return status;
     }, RefillDestination::Host);
-    if (mapped) dev_page_fill_end(owner_, chosen, rc == RAD_OK);
+    if (mapped) {
+        TpCardPause pause(rank_devices());
+        dev_page_fill_end(owner_, chosen, rc == RAD_OK);
+    }
     return rc < 0 ? rc : n + got;
 }
 

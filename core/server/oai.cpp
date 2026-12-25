@@ -1716,6 +1716,73 @@ static bool spells_media_marker(const json& v, bool allow_content_markers = fals
     return false;
 }
 
+// A screenshot can accompany a quoted log or source snippet anywhere in
+// the history. Separate the opening bracket in text only. In particular,
+// never rewrite a media_marker part inserted by lower_content_parts.
+static void quote_media_literals(json& messages) {
+    auto quote_string = [](json& v) {
+        auto& s = v.get_ref<std::string&>();
+        size_t pos = s.find(RAD_MEDIA_MARKER);
+        if (pos == std::string::npos) return;
+        std::string out;
+        size_t start = 0;
+        do {
+            out.append(s, start, pos - start + 1);
+            out.push_back(' ');
+            start = pos + 1;
+            pos = s.find(RAD_MEDIA_MARKER, start);
+        } while (pos != std::string::npos);
+        out.append(s, start);
+        s.swap(out);
+    };
+    auto quote = [&](json& obj, const char* key) {
+        auto it = obj.find(key);
+        if (it != obj.end() && it->is_string()) quote_string(*it);
+    };
+    // Both the standard and the flat call format can carry arguments as
+    // serialized JSON or as an object. Only quote values, never field names.
+    auto arguments = [&](json& call) {
+        auto it = call.find("arguments");
+        if (it == call.end()) return;
+        if (it->is_string()) return quote_string(*it);
+        std::vector<json*> pending{&*it};
+        while (!pending.empty()) {
+            json& value = *pending.back();
+            pending.pop_back();
+            if (value.is_string()) quote_string(value);
+            else if (value.is_array() || value.is_object())
+                for (auto& child : value) pending.push_back(&child);
+        }
+    };
+    for (auto& msg : messages) {
+        quote(msg, "content");
+        quote(msg, "reasoning_content");
+        quote(msg, "reasoning");
+        auto content = msg.find("content");
+        if (content != msg.end() && content->is_array()) {
+            for (auto& part : *content) {
+                const auto type = str_or(part, "type");
+                if (type == "text" || type == "thinking" || type == "reasoning" ||
+                    type == "reasoning_text") {
+                    quote(part, "text");
+                    quote(part, "thinking");
+                    quote(part, "reasoning");
+                    quote(part, "reasoning_content");
+                    quote(part, "summary");
+                }
+            }
+        }
+        auto calls = msg.find("tool_calls");
+        if (calls != msg.end() && calls->is_array()) {
+            for (auto& call : *calls) {
+                auto fn = call.find("function");
+                arguments(call);
+                if (fn != call.end()) arguments(*fn);
+            }
+        }
+    }
+}
+
 /* Rewrite content parts in place: text stays, media becomes the marker and its bytes go to
  * `media` as (kind, bytes) in the order the markers appear in the rendered prompt. */
 static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits& lim,
@@ -1831,9 +1898,9 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
             *cit = std::move(spliced);
         }
     }
-    /* Beside media, text that spells the marker would be taken for a media part's place in the
-     * rendered prompt (tokenize_with_media); refused, as the embeddings endpoint refuses it. With
-     * no media the marker is plain text. */
+    // Only ordinary text may quote the marker. Keep the structural check
+    // below for unexpected keys, fields and forged marker objects.
+    if (!media->empty()) quote_media_literals(messages);
     if (!media->empty() && spells_media_marker(messages, /*allow_content_markers=*/true)) {
         *err = err_bad("messages", std::string("a message contains \"") + RAD_MEDIA_MARKER +
                                        "\", which this server reserves for the place of a media "
@@ -1917,11 +1984,36 @@ int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
         ++mi;
         pos = at + marker.size();
     }
-    if (mi != media.size()) {
-        *err = err_bad("messages",
-                       "the chat template dropped a media part: the request carried more media "
-                       "than the rendered prompt has markers for");
-        return RAD_E_INVAL;
+    /* A media part the template rendered no marker for. Normally that is the template dropping
+     * something it should not have, and it is refused. But a model whose clip is not in the token
+     * stream at all (RadEncoderDecl::cross) has an item that expands to NO tokens, so there is no
+     * marker for it to take and the item rides beside the prompt exactly as the transcription route
+     * places it. The test is the item's own expansion rather than the model's name: an item that
+     * expands to tokens and finds no marker has lost them, and one that expands to nothing has not. */
+    while (mi < media.size()) {
+        std::shared_ptr<mm::Item> item;
+        std::string why;
+        const int s = d.mm->prepare(media[mi].first, media[mi].second, opts_for(media[mi].first),
+                                    &item, &why);
+        if (s < 0 || !item) {
+            *err = err_bad("messages[].content[]",
+                           "the media could not be used: " +
+                               (why.empty() ? std::string(rad_strerror(s)) : why));
+            return s < 0 ? s : RAD_E_INVAL;
+        }
+        if (!item->expand.empty()) {
+            *err = err_bad("messages",
+                           "the chat template dropped a media part: the request carried more media "
+                           "than the rendered prompt has markers for");
+            return RAD_E_INVAL;
+        }
+        media[mi].second.clear();
+        media[mi].second.shrink_to_fit();
+        mm::Placed pl;
+        pl.item = item;
+        pl.tok  = (int32_t)out->tokens.size();
+        pm->items.push_back(std::move(pl));
+        ++mi;
     }
     pm->layout();
     out->media = std::move(pm);
@@ -2035,6 +2127,12 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
                 span.open   = o[0];
                 span.n_open = (uint8_t)o.size();
                 for (size_t i = 0; i < o.size(); ++i) span.open_seq[i] = o[i];
+                /* The parser trims leading whitespace. Muse can emit " to" instead of "to"
+                 * after the assistant header. Accept it only if the rest still matches. */
+                const auto spaced = d.tok->encode(" " + render.think_open, false, true);
+                if (spaced.size() == o.size() && spaced.front() != o.front() &&
+                    std::equal(o.begin() + 1, o.end(), spaced.begin() + 1))
+                    span.open_alt_first = spaced.front();
                 const std::vector<int32_t> o_nl = d.tok->encode(render.think_open + "\n", false, true);
                 if (o_nl.size() == o.size() &&
                     std::equal(o.begin(), o.end() - 1, o_nl.begin()) &&

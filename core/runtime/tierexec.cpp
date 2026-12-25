@@ -84,13 +84,18 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
     for (GroupInfo& gi : gi_)
         if (!gi.replicated && !gi.zero) { gi.off = off; off += gi.n_layers * gi.frag; }
     own_bytes_ = off - rep_bytes_;
-    /* Every cached group is zero on this rank, so its entry would be empty. One rank that cannot
-     * take part turns the tiers off for all. */
+    /* Only a follower with an explicit zero declaration for every block can
+     * take part without a local shard. The leader still owns the logical ids.
+     * Do not treat omitted, streamed or invalid groups as zero declarations. */
     if (off == 0) {
-        RAD_WARN("kv tiers: this rank keeps no cache for any group the prefix cache holds "
-                 "(rad_kv_group_zero), so it has no part of an entry to move. The tiers are off.");
-        close();
-        return RAD_E_UNSUPPORTED;
+        if (leader_ || slot_bytes_ <= 0 || gi_.size() != groups.size() ||
+            !std::all_of(gi_.begin(), gi_.end(), [](const GroupInfo& g) { return g.zero; })) {
+            close();
+            return RAD_E_UNSUPPORTED;
+        }
+        enabled_ = true;
+        report_ = "kv tier transfer: no local cache blocks on this follower";
+        return RAD_OK;
     }
     entry_bytes_ = off;
 
@@ -560,6 +565,9 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
 int TierExec::issue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into,
                          const P2PPush* p2p_out, RadEvent compute_ev) {
     if (!enabled_ || jobs.empty()) return RAD_OK;
+    // A normal prefix writeback has nothing to gather here. Parcel and
+    // peer transfers require a real payload and keep their own checks.
+    if (entry_bytes_ == 0) return (p2p_out || into) ? RAD_E_UNSUPPORTED : RAD_OK;
     if (p2p_out) {
         if (p2p_out->targets.empty()) return RAD_E_INVAL;
         for (const P2PPush::Target& t : p2p_out->targets)
@@ -727,6 +735,14 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
                             const P2PParcelArena* p2p_in, int p2p_rank) {
     ok->assign(jobs.size(), 0);
     if (!enabled_ || jobs.empty()) return RAD_OK;
+    if (entry_bytes_ == 0) {
+        if (p2p_in || from || slice) return RAD_E_UNSUPPORTED;
+        // Mirror the contiguous chain reserved by the leader, including
+        // a short reservation. No events, staging buffers or stream waits.
+        for (size_t i = 0; i < jobs.size() && jobs[i].blocks.size() == gi_.size(); ++i)
+            (*ok)[i] = 1;
+        return RAD_OK;
+    }
     if (p2p_in) {
         if (!p2p_in->enabled() || p2p_rank < 0 || p2p_rank >= p2p_in->tp() ||
             p2p_in->rank_entry_bytes(p2p_rank) != entry_bytes_)

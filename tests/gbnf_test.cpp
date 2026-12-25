@@ -928,6 +928,7 @@ TEST(gbnf_a_property_no_value_satisfies_is_a_key_never_written) {
     for (const char* schema : {
              R"({"type":"object","properties":{"model":{"not":{}}},"required":["model"]})",
              R"({"not":{}})",
+             R"({"type":"null","not":{"type":"null"}})",
              R"({"anyOf":[{"not":{}},false]})" }) {
         std::string gbnf, err;
         CHECK(grammar_from_json_schema(schema, "root", &gbnf, &err) < 0);
@@ -967,7 +968,7 @@ TEST(gbnf_a_property_no_value_satisfies_is_a_key_never_written) {
 
 /* The `not` of a schema every value satisfies is also `never`, however the universal schema is
  * spelled; oh-my-pi 18.6.0 sends its `task` tool's optional `model` as `not` of a union of all six
- * JSON types. A `not` of anything narrower is a real complement and stays refused. */
+ * JSON types. The narrower examples below require general complementation and stay refused. */
 TEST(gbnf_a_not_of_every_json_type_is_never_too) {
     auto bv = bpe_like(29, 1500);
     auto whole = [&](const std::string& gbnf, const std::string& text) {
@@ -1008,7 +1009,10 @@ TEST(gbnf_a_not_of_every_json_type_is_never_too) {
              R"({"type":"boolean"},{"type":"object"},{"type":"array"},{"type":"null"}]}})",
              /* a keyword beside the type narrows it */
              R"({"not":{"type":["string","number","boolean","object","array","null"],"minimum":0}})",
-             R"({"not":{"type":"string"}})" }) {
+             R"({"not":{"type":"string"}})",
+             R"({"not":{"type":"null","const":1}})",
+             R"({"not":{"type":"null"},"enum":[null,1]})",
+             R"({"not":{"type":"null"},"type":["integer","unknown"]})" }) {
         std::string gbnf, err;
         CHECK(grammar_from_json_schema(optional_model(complement), "root", &gbnf, &err) < 0);
         CHECK(err.find("not") != std::string::npos);
@@ -1748,6 +1752,12 @@ TEST(json_schema_grammars_admit_exactly_their_instances) {
         { R"({"enum":["a",1,null]})", { R"("a")", "1", "null", R"("a" )" }, { R"("b")", "2", "true" } },
         { R"({"const":"abc"})", { R"("abc")" }, { R"("abd")", R"("ab")", "1" } },
         { R"({"type":["integer","null"]})", { "12", "-3", "null", "0" }, { "1.5", R"("x")", "true" } },
+        { R"({"not":{"type":"null"},"description":"Any non-null value"})",
+          { R"("null")", "1", "1.5", "false", "[null]", R"({"a":null})" }, { "null" } },
+        { R"({"type":["integer","null"],"not":{"type":["null"],"title":"Null"}})",
+          { "12", "-3", "0" }, { "null", "1.5", R"("x")" } },
+        { R"({"type":"object","properties":{"ids":{"not":{"type":"null"}}},"required":["ids"]})",
+          { R"({"ids":[123,456]})" }, { R"({"ids":null})", "{}" } },
         { R"({"type":"integer","minimum":-5,"maximum":120})",
           { "-5", "-1", "0", "7", "99", "100", "120" }, { "-6", "-10", "121", "130", "1000", "1.0" } },
         { R"({"type":"integer","exclusiveMinimum":0})", { "1", "57", "1000" }, { "0", "-1" } },

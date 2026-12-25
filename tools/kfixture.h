@@ -42,10 +42,10 @@ constexpr int64_t KF_REDUCE_BLOCK = 1 << 18;
  * of sqrt(2/32), about 25%. Fixed because it is baked into every recorded file. */
 constexpr int KF_SKETCH = 32;
 
-/* The format version this tree writes. Versions 4 and 5 still load: version 4 lacks the sketch, the
+/* The format version this tree writes. Versions 4 to 6 still load: version 4 lacks the sketch, the
  * prefix fill law and drawn weight tables (KfOperand::undrawn), version 5 the sampler laws (the
- * request-row fill and the token history). */
-constexpr uint32_t KF_VERSION = 6;
+ * request-row fill and the token history), version 6 the cache-scale law (KF_FILL_KV_SCALES). */
+constexpr uint32_t KF_VERSION = 7;
 
 /* The fill laws, mirroring OpdShape::Fill. Separate because these values are on disk and must not
  * be renumbered. */
@@ -56,6 +56,7 @@ enum {
     KF_FILL_TRI_LOWER = 3,
     KF_FILL_UNIT_ROW = 4,
     KF_FILL_SAMPLE_PARAMS = 5,
+    KF_FILL_KV_SCALES = 6,      /* RAD_FILL_KV_SCALES: codes, then each row's two f16 scales */
 };
 
 /* A geometry key/value, stored typed, so loading needs no type-guessing parser of

@@ -346,7 +346,8 @@ TEST(glm_router_and_index_head_split_columns_over_ranks_from_the_row_threshold) 
             REQUIRE_EQ(router.declare(&b, nm, g, 3, "blk.3.router", cfg, w, src), RAD_OK);
             const bool split = world > 1;
             const int64_t cols = 288 / world;
-            CHECK_EQ(count_op(b, "all_gather"), split ? 1 : 0);
+            /* 1 column-split logit gather + 2 row-split (ids, weights) gathers at world > 1. */
+            CHECK_EQ(count_op(b, "all_gather"), split ? 3 : 0);
             CHECK_EQ(count_op(b, "gemm_nt_f32"), split ? 2 : 1);
             // The weight stays whole and replicated: decode keeps the unsplit projection.
             CHECK_EQ(b.weights[0].d.shape[0], 288);

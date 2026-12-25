@@ -779,6 +779,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.pad_token = (int32_t)rad_meta_geti(meta, "pad_token_id",
                                             rad_meta_geti(meta, "text_config.pad_token_id", 151643));
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+        RAD_ARCH_TRY(rad_gen_recommend(b, 12, 12, 1.0, 1.0));
     }
     rad_note(b, "rank %d/%d: Ideogram 4.6 -- text encoder %d of %lld layers, DiT %zu blocks "
                 "(%lld heads a rank, ff %lld), %s linears",

@@ -244,6 +244,9 @@ struct Qwen35 {
      * trained model's slow heads keep their state for hundreds (a_log -1, dt_bias -4 does). */
     float    a_log = 1.0f, dt_bias = 1.0f;
     uint64_t seed = 1;
+    /* At 0 or more, Matilda Quokka 1's form (`quokka`): the bare text model's names
+     * (`model.layers.*`) and an f32 relay W x + b on the residual stream after this layer. */
+    int64_t relay_after = -1;
 };
 
 inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
@@ -252,8 +255,10 @@ inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
     for (int64_t l = 0; l < s.layers; ++l)
         types.push_back((l + 1) % s.interval == 0 ? "full_attention" : "linear_attention");
     Json c;
-    c["architectures"] = { "Qwen3_5ForConditionalGeneration" };
-    c["model_type"] = "qwen3_5";
+    const bool quokka = s.relay_after >= 0;
+    c["architectures"] = { quokka ? "QuokkaForCausalLM" : "Qwen3_5ForConditionalGeneration" };
+    c["model_type"] = quokka ? "quokka" : "qwen3_5";
+    if (quokka) c["relay_after_layer"] = s.relay_after;
     c["vocab_size"] = s.vocab;
     c["hidden_size"] = s.hidden;
     c["intermediate_size"] = s.ffn;
@@ -278,7 +283,7 @@ inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
     const int64_t H = s.hidden, q = s.heads * s.head_dim, kv = s.kv_heads * s.head_dim;
     const int64_t kdim = s.lin_k_heads * s.lin_k_dim, vdim = s.lin_v_heads * s.lin_v_dim;
     const int64_t conv_dim = 2 * kdim + vdim;
-    const std::string m = "model.language_model.";
+    const std::string m = quokka ? "model." : "model.language_model.";
     std::vector<Tensor> ts;
     ts.push_back(noise(m + "embed_tokens.weight", { s.vocab, H }, r, 1.0f));
     for (int64_t l = 0; l < s.layers; ++l) {
@@ -315,6 +320,11 @@ inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
     }
     ts.push_back(noise(m + "norm.weight", { H }, r, 0.1f));
     ts.push_back(linear("lm_head.weight", s.vocab, H, r, s.head));
+    if (quokka) {
+        ts.push_back(noise(m + "relay.weight", { H, H }, r, std::sqrt(3.0f / (float)H), 0.0f,
+                           "F32"));
+        ts.push_back(noise(m + "relay.bias", { H }, r, 0.5f, 0.0f, "F32"));
+    }
     return write_checkpoint(dir, c, ts);
 }
 

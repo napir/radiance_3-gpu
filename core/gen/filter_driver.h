@@ -12,6 +12,9 @@
  * resizes the output to the request's factor when that is not the network's (Lanczos), and
  * finishes. The alpha channel, when the picture has one, is resized the same way rather than
  * filtered.
+ *
+ * A RESIZE filter runs one pass on the whole picture resized to its tile, and its result is resized
+ * back to the picture's size. A mask comes back as a grey picture, opaque.
  */
 #pragma once
 #include "filter.h"
@@ -64,6 +67,7 @@ private:
         bool     finished = false;
         std::vector<uint8_t> out;        /* CROP: [h * scale, w * scale, 3] */
         std::vector<float>   acc, wsum;  /* HANN: [ph * scale, pw * scale, 3] and [.., ..] */
+        std::vector<float>   whole;      /* RESIZE: the pass's result, [tile, tile, channels] */
     };
 
     void fail_locked(Job& j, int status, const std::string& why);

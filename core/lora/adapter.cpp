@@ -255,6 +255,8 @@ const Suffix kSuffix[] = {
     { ".lora_B.default.weight", FileModule::LORA, 1, nullptr },
     { ".lora_A.weight", FileModule::LORA, 0, nullptr },
     { ".lora_B.weight", FileModule::LORA, 1, nullptr },
+    { ".lora_A", FileModule::LORA, 0, nullptr },
+    { ".lora_B", FileModule::LORA, 1, nullptr },
     { ".lora_linear_layer.down.weight", FileModule::LORA, 0, nullptr },
     { ".lora_linear_layer.up.weight", FileModule::LORA, 1, nullptr },
     { ".lora.down.weight", FileModule::LORA, 0, nullptr },
@@ -397,6 +399,29 @@ const char* AdapterFile::kind_name() const {
 }
 
 /* ================================================================== deltas */
+int64_t rank_bound(const FileModule& m) {
+    /* A tensor as the matrix as_matrix reads: its first axis by the rest. */
+    auto rows = [](const StTensor* t) { return t && !t->shape.empty() ? t->shape[0] : (int64_t)0; };
+    auto cols = [](const StTensor* t) {
+        if (!t || t->shape.size() < 2) return (int64_t)0;
+        int64_t n = 1;
+        for (size_t i = 1; i < t->shape.size(); ++i) n *= t->shape[i];
+        return n;
+    };
+    switch (m.kind) {
+    case FileModule::LORA: return rows(m.t[0]);
+    case FileModule::LOHA: return cols(m.t[0]) * cols(m.t[2]);
+    case FileModule::LOKR: {
+        const int64_t a = m.t[0] ? rows(m.t[0]) : rows(m.t[1]), b = m.t[0] ? cols(m.t[0]) : cols(m.t[2]);
+        const int64_t c = m.t[3] ? rows(m.t[3]) : rows(m.t[4]), e = m.t[3] ? cols(m.t[3]) : cols(m.t[5]);
+        const int64_t r2 = m.t[3] ? 0 : cols(m.t[4]);
+        return std::min(a, b) * (r2 ? r2 : std::min(c, e));
+    }
+    case FileModule::FULL: return std::min(rows(m.t[0]), cols(m.t[0]));
+    }
+    return 0;
+}
+
 int module_delta(const FileModule& m, double w, Delta* out, std::string* err) {
     *out = Delta{};
     double alpha = 0.0;
@@ -862,6 +887,12 @@ struct PartRef {
     int16_t            adapter_idx = 0;
 };
 
+/* A module split over row ranges of one base module (H3's `mlp.fc1` over both SwiGLU halves)
+ * lands as adjacent refs that share its down matrix: one block of ranks, each slice's up rows. */
+bool shares_down(const std::vector<PartRef>& refs, size_t k) {
+    return k > 0 && refs[k].fm == refs[k - 1].fm && refs[k].adapter_idx == refs[k - 1].adapter_idx;
+}
+
 struct Part {
     std::shared_ptr<Delta> d;
     int64_t from_lo = 0, n = 0, to_lo = 0;
@@ -936,8 +967,10 @@ bool can_separate_scales(const KeyMap& km, const std::vector<Strength>& ads, int
             const int64_t r = fm.t[0]->shape[0];
             if (r <= 0) return false;
             any_placed = true;
-            for (const Target& t : ts) {
-                int64_t& sum = rank_sum[t.module];
+            std::set<std::string> mods;
+            for (const Target& t : ts) mods.insert(t.module);
+            for (const std::string& mod : mods) {
+                int64_t& sum = rank_sum[mod];
                 sum += r;
                 if (sum > max_rank) return false;
             }
@@ -1027,7 +1060,7 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                         break;
                     }
                     lm[k] = { r, K_fm, N_fm, pn, pr.weight * (has_alpha && r > 0 ? alpha / (double)r : 1.0) };
-                    R_sum += r;
+                    if (!shares_down(refs, k)) R_sum += r;
                     extent = std::max(extent, pr.to_lo + pn);
                 }
                 if (!ok_meta) continue;
@@ -1062,7 +1095,7 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                         c.rank_adapter.assign((size_t)R_sum, (int16_t)-1);
                         separable[i] = 1;
                     }
-                    int64_t o = 0;
+                    int64_t o = 0, next = 0;
                     bool finite_ok = true;
                     for (size_t k = 0; k < refs.size() && finite_ok; ++k) {
                         const PartRef& pr = refs[k];
@@ -1070,8 +1103,10 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                         const StTensor& up = *pr.fm->t[1];
                         const int64_t r = lm[k].r, pn = lm[k].n;
                         const double sc = lm[k].scale;
+                        const bool shared = shares_down(refs, k);
+                        if (!shared) { o = next; next += r; }
                         float* dstA = &c.A[(size_t)(o * K)];
-                        for (int64_t idx = 0; idx < r * K; ++idx) {
+                        for (int64_t idx = 0; idx < r * K && !shared; ++idx) {
                             const float v = elem(down, idx);
                             if (!std::isfinite(v)) {
                                 err_codes[i] = RAD_E_FORMAT;
@@ -1102,7 +1137,6 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                         if (separable[i])
                             std::fill(c.rank_adapter.begin() + o, c.rank_adapter.begin() + o + r,
                                       pr.adapter_idx);
-                        o += r;
                     }
                     continue;
                 }
@@ -1112,10 +1146,12 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
             std::vector<Part> ps;
             ps.reserve(refs.size());
             bool decode_ok = true;
-            for (const PartRef& pr : refs) {
-                auto d = std::make_shared<Delta>();
+            for (size_t k = 0; k < refs.size(); ++k) {
+                const PartRef& pr = refs[k];
+                const bool shared = shares_down(refs, k);
+                std::shared_ptr<Delta> d = shared ? ps.back().d : std::make_shared<Delta>();
                 std::string e;
-                if (module_delta(*pr.fm, pr.weight, d.get(), &e) < 0) {
+                if (!shared && module_delta(*pr.fm, pr.weight, d.get(), &e) < 0) {
                     err_codes[i] = RAD_E_FORMAT;
                     errs[i] = *pr.ad_name + ": " + e;
                     decode_ok = false;
@@ -1147,7 +1183,8 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
             if (K < 0) K = ps[0].d->K;
             bool lr = true;
             int64_t R = 0, bound = 0;
-            for (const Part& p : ps) {
+            for (size_t k = 0; k < ps.size(); ++k) {
+                const Part& p = ps[k];
                 if (p.d->K != K) {
                     err_codes[i] = RAD_E_SHAPE;
                     errs[i] = fmt("%s: an adapter's delta has %lld input columns, the base's module "
@@ -1161,26 +1198,34 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                     break;
                 }
                 lr = lr && p.d->low_rank;
+                if (k > 0 && ps[k - 1].d == p.d) continue;
                 R += p.d->low_rank ? p.d->r : 0;
                 bound += p.d->rank_bound;
             }
             if (!errs[i].empty()) continue;
             exceeds_rank[i] = std::min({rows, K, bound}) > max_rank;
+            /* Every delta its own block of ranks; slices of one delta share its block. */
+            const auto side_by_side = [&](float* B, float* A) {
+                int64_t o = 0, next = 0;
+                for (size_t k = 0; k < ps.size(); ++k) {
+                    const Part& p = ps[k];
+                    const Delta& d = *p.d;
+                    if (k == 0 || ps[k - 1].d != p.d) {
+                        o = next;
+                        next += d.r;
+                        std::memcpy(&A[(size_t)(o * K)], d.A.data(), (size_t)(d.r * K) * 4);
+                    }
+                    for (int64_t row = 0; row < p.n; ++row)
+                        std::memcpy(&B[(size_t)((p.to_lo + row) * R + o)],
+                                    &d.B[(size_t)((p.from_lo + row) * d.r)], (size_t)d.r * 4);
+                }
+            };
             c.rows = rows; c.K = K;
             if (lr && R <= max_rank) {
-                /* Side by side: every delta its own block of ranks. */
                 c.r = R;
                 c.B.assign((size_t)(rows * R), 0.0f);
                 c.A.assign((size_t)(R * K), 0.0f);
-                int64_t o = 0;
-                for (const Part& p : ps) {
-                    const Delta& d = *p.d;
-                    for (int64_t row = 0; row < p.n; ++row)
-                        std::memcpy(&c.B[(size_t)((p.to_lo + row) * R + o)],
-                                    &d.B[(size_t)((p.from_lo + row) * d.r)], (size_t)d.r * 4);
-                    std::memcpy(&c.A[(size_t)(o * K)], d.A.data(), (size_t)(d.r * K) * 4);
-                    o += d.r;
-                }
+                side_by_side(c.B.data(), c.A.data());
                 continue;
             }
             /* The sum, as one operator over the module's rows, truncated to the slot's rank. */
@@ -1232,15 +1277,7 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
             /* Kept energy is exact when the sum is low-rank: ||B A||^2 of the parts side by side. */
             if (lr) {
                 std::vector<float> Bc((size_t)(rows * R), 0.0f), Ac((size_t)(R * K), 0.0f);
-                int64_t o = 0;
-                for (const Part& p : ps) {
-                    const Delta& d = *p.d;
-                    for (int64_t row = 0; row < p.n; ++row)
-                        std::memcpy(&Bc[(size_t)((p.to_lo + row) * R + o)],
-                                    &d.B[(size_t)((p.from_lo + row) * d.r)], (size_t)d.r * 4);
-                    std::memcpy(&Ac[(size_t)(o * K)], d.A.data(), (size_t)(d.r * K) * 4);
-                    o += d.r;
-                }
+                side_by_side(Bc.data(), Ac.data());
                 const double tot = lowrank_energy(Bc, Ac, rows, R, K);
                 const double got = lowrank_energy(c.B, c.A, rows, c.r, K);
                 kept[i] = tot > 0.0 ? std::min(1.0, got / tot) : 1.0;

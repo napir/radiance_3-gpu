@@ -934,6 +934,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mc.n_expert = mc.n_expert_all = s.experts;
     mc.top_k = s.top_k;
     mc.sigmoid_router = 1;
+    mc.router_fuse = 1;
     mc.route_scale = s.route_scale;
     mc.norm_topk = cfg(meta, "norm_topk_prob", 1) != 0;
     mc.n_group = s.groups;

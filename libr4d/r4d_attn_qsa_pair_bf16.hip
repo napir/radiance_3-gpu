@@ -85,10 +85,12 @@ __device__ __forceinline__ uint16_t qsa_gq_gate(uint16_t gb, uint16_t xb) {
 
 /* Load one 16-key step (4 physical pages in blk_id[0..3], per-query validity mask my_mask)
  * and accumulate QK -> lazy online softmax -> PV into acc[16], m_ref, l_i.
- * No LDS, no barriers, native bf16 WMMA with direct global_load_tr_b128 for V. */
+ * No LDS, no barriers, native bf16 WMMA with direct global_load_tr_b128 for V masked by
+ * stored_values to avoid reading unwritten attention values. */
+template<bool TAIL>
 __device__ __forceinline__ void qsa_step_16keys_bf16(
     const uint16_t* __restrict__ kv_head, long kv_block_stride, int n_blocks,
-    const int (&blk_id)[4], uint32_t my_mask,
+    const int (&blk_id)[4], uint32_t my_mask, uint32_t stored_values,
     float mul,
     const v8bf (&qf)[16], v8f (&acc)[16], float& m_ref, float& l_i,
     int c, int h)
@@ -103,6 +105,18 @@ __device__ __forceinline__ void qsa_step_16keys_bf16(
         if (ok) valid_blks |= (0xFu << (4 * b));
     }
     my_mask &= valid_blks;
+    /* This is a known value that has been written in this block and is finite */
+    int v_stored;
+    if constexpr (TAIL) {
+        /* Find a token's value location that has been stored to. */
+        stored_values &= valid_blks;
+        if (stored_values == 0u) return;
+        v_stored = __builtin_ctz(stored_values);
+    } else {
+        /* All values in this block have been written to and are finite. Initialize v_stored to
+         * first value as a fallback in case it is ever used in the future. */
+        v_stored = 0;
+    }
 
     /* Key pointer for QK: lane (c, h) reads key c, dims 16*t + 8*h .. +7 (bf16). */
     const uint16_t* kptr = kv_head + (size_t)safe_blk[c >> 2] * kv_block_stride
@@ -174,8 +188,19 @@ __device__ __forceinline__ void qsa_step_16keys_bf16(
     /* PV: 16x load_tr_b128 directly from global bf16 V cache into bf16 WMMA A-fragments.
      * Group (h, c>=8) loads keys (8*h + 0..7) at V offset (16*dt + (c>=8 ? 8 : 0)).
      * load_tr_b128 transposes 8x8 16-bit elements across each 8-lane group so lane (c, h)
-     * directly receives dim (16*dt + c) across keys (8*h + 0..7) = exact v8bf A-fragment. */
-    const int v_key = 8 * h + (c & 7);
+     * directly receives dim (16*dt + c) across keys (8*h + 0..7) = exact v8bf A-fragment.
+     * This ensures all values have been previously written to by only loading values that
+     * will be attended to. Otherwise it's possible the value read is left over from a different
+     * use of the block and is not finite. The masking used for values assumes 0*value remains
+     * finite which could be violated if the previous content of this block represented
+     * a non-finite float value. */
+    const int v_raw = 8 * h + (c & 7);
+    int v_key;
+    if constexpr (TAIL) {
+        v_key = ((stored_values >> v_raw) & 1u) ? v_raw : v_stored;
+    } else {
+        v_key = v_raw;
+    }
     const uint16_t* vptr = kv_head + (size_t)safe_blk[v_key >> 2] * kv_block_stride
                          + (size_t)(v_key & 3) * kRowElems
                          + kHeadDim + ((c & 8) ? 8 : 0);
@@ -447,8 +472,8 @@ void r4d_attn_qsa_pair_ghq_bf16_kernel(const QsaAttnBf16Args a) {
                 }
             }
             const uint32_t my_mask = (qi == 0) ? m0 : m1;
-            qsa_step_16keys_bf16(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
-                                 mul, qf, acc, m_ref, l_i, c, h);
+            qsa_step_16keys_bf16<false>(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
+                                        m0 | m1, mul, qf, acc, m_ref, l_i, c, h);
         }
 
         if (tail0 > 0 || tail1 > 0) {
@@ -476,8 +501,8 @@ void r4d_attn_qsa_pair_ghq_bf16_kernel(const QsaAttnBf16Args a) {
                 m1 = (1u << tail1) - 1u;
             }
             const uint32_t my_mask = (qi == 0) ? m0 : m1;
-            qsa_step_16keys_bf16(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
-                                 mul, qf, acc, m_ref, l_i, c, h);
+            qsa_step_16keys_bf16<true>(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
+                                       m0 | m1, mul, qf, acc, m_ref, l_i, c, h);
         }
     }
 
@@ -653,8 +678,8 @@ void r4d_attn_qsa_quad_ghq_bf16_kernel(const QsaAttnBf16Args a) {
             const int blk_id[4] = { b0, b1, b2, b3 };
 
             const uint32_t my_mask = (qi == 0) ? m0 : (qi == 1) ? m1 : (qi == 2) ? m2 : m3;
-            qsa_step_16keys_bf16(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
-                                 mul, qf, acc, m_ref, l_i, c, h);
+            qsa_step_16keys_bf16<false>(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
+                                        m0 | m1 | m2 | m3, mul, qf, acc, m_ref, l_i, c, h);
         }
 
         if (tail0 > 0 || tail1 > 0 || tail2 > 0 || tail3 > 0) {
@@ -689,8 +714,8 @@ void r4d_attn_qsa_quad_ghq_bf16_kernel(const QsaAttnBf16Args a) {
                 (u_cnt > 3) ? b3 : b0,
             };
             const uint32_t my_mask = (qi == 0) ? m0 : (qi == 1) ? m1 : (qi == 2) ? m2 : m3;
-            qsa_step_16keys_bf16(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
-                                 mul, qf, acc, m_ref, l_i, c, h);
+            qsa_step_16keys_bf16<true>(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
+                                       m0 | m1 | m2 | m3, mul, qf, acc, m_ref, l_i, c, h);
         }
     }
 

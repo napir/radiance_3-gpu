@@ -17,6 +17,7 @@
 #include "r4d_ar_wide.h"
 #include "r4d_ar_shards.h"
 #include "r4d_chain.h"
+#include "r4d_ar_wres.h"
 
 namespace r4d_coded4 {
 
@@ -57,9 +58,10 @@ __device__ __forceinline__ int4 pack_bf16_f32(const float* v) {
 }
 
 __device__ __forceinline__ unsigned pack_wave_bases(unsigned base) {
-  // Zero-LDS DPP16 + permlanex16 gather: lane 0 receives b0 | (b1<<8) | (b2<<16) | (b3<<24).
-  const unsigned b01 = base | (r4d_xor_lane_u32<8>(base) << 8);
-  return b01 | (r4d_xor_lane_u32<16>(b01) << 16);
+  // Use __shfl_xor rather than DPP/permlanex16: only lane 0 consumes the packed word, and the
+  // compiler may sink a pure DPP chain under the lane-0 branch where partner lanes are inactive.
+  const unsigned b01 = base | (__shfl_xor(base, 8, 32) << 8);
+  return b01 | (__shfl_xor(b01, 16, 32) << 16);
 }
 
 // Zero-LDS DPP16 lossless 12-bit BF16 ARC encoder (bit-identical to r4d_arc_enc in r4d_ar_arc.h,
@@ -130,13 +132,32 @@ __device__ __forceinline__ int4 r4d_arc_dec_fast(unsigned w0, unsigned w1, unsig
   return v;
 }
 
-template <bool PIECED, class CH = R4dUnchained>
+struct Wres4Args {
+  const int4*     u2_4;
+  unsigned short* s_buf;
+  const void*     wl;
+  const void*     rl;
+  long            sld;
+  long            wst;
+  long            rst;
+  int             n;
+  int             n8;
+  uint32_t        inv_n8;
+  int             ns;
+  int             wbf16;
+  int             rbf16;
+  float           mf;
+  int             pad_;
+};
+static_assert(sizeof(Wres4Args) == 88, "Wres4Args layout padding");
+
+template <bool PIECED, class CH = R4dUnchained, bool WRES = false>
 __global__ void twoshot_4rank_coded_u4_kernel(
     const int4* __restrict__ in4, R4DArWidePeers<char, 3> peers, const char* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, int4* __restrict__ out4,
     unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
     long base_off_bytes, long shad_off_bytes, long b_off_bytes, int rank, int drain, int acq,
-    int pub, long long* gate, unsigned int* gate_ctr, int pieces_arg) {
+    int pub, long long* gate, unsigned int* gate_ctr, int pieces_arg, Wres4Args wres = {}) {
   if constexpr (CH::on) r4d_chain_wait();
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
@@ -171,6 +192,23 @@ __global__ void twoshot_4rank_coded_u4_kernel(
   const int4* my_in  = in4  + (size_t)sh.off[rank] * kLpg;
   int4*       my_out = out4 + (size_t)sh.off[rank] * kLpg;
 
+  R4dArWresCoeff wcoef;
+  if constexpr (WRES) {
+    r4d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
+                            wres.rbf16, wres.rst, wres.mf, wcoef);
+  }
+  auto wres_store = [&](size_t idx, int4 val) {
+    if constexpr (WRES) {
+      const uint32_t u = (uint32_t)idx;
+      const uint32_t n8 = (uint32_t)wres.n8;
+      uint32_t row = __umulhi(u, wres.inv_n8);
+      if (row * n8 > u) --row;
+      while ((row + 1u) * n8 <= u) ++row;
+      const int col = (int)((u - row * n8) << 3);
+      r4d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, val, wcoef);
+    }
+  };
+
   // ---- Phase 1: streaming lossless 12.125b ARC encode + coalesced uint4 push into Region A
   auto push1 = [&](int j) {
     const int pA = PIECED ? (cA + j * pc) : cA;
@@ -191,7 +229,10 @@ __global__ void twoshot_4rank_coded_u4_kernel(
         auto enc_t = [&](int t, unsigned& b32) -> R4dArcEnc {
           const int g = c * kCg + t * kGpw + gw;
           const bool live = (g < g_len);
-          const int4 v = live ? src[(size_t)g * kLpg + lig] : make_int4(0, 0, 0, 0);
+          const int4 v = live
+              ? (WRES ? r4d_ar_wres_u_word(in4, wres.u2_4, (int)((size_t)(sh.off[owner] + g) * kLpg + lig))
+                      : src[(size_t)g * kLpg + lig])
+              : make_int4(0, 0, 0, 0);
           R4dArcEnc e = r4d_arc_enc_dpp(v, live);
           b32 = pack_wave_bases(e.base);
           if (live && e.base == 0xFFu) {
@@ -258,7 +299,8 @@ __global__ void twoshot_4rank_coded_u4_kernel(
           for (int r = 0; r < WS; ++r) {
             int4 v;
             if (r == rank) {
-              v = my_in[(size_t)g * kLpg + lig];
+              v = WRES ? r4d_ar_wres_u_word(in4, wres.u2_4, (int)((size_t)(sh.off[rank] + g) * kLpg + lig))
+                       : my_in[(size_t)g * kLpg + lig];
             } else {
               const int pi = (r < rank) ? r : (r - 1);
               const unsigned bw = (t == 0) ? pbase[pi].x :
@@ -275,7 +317,10 @@ __global__ void twoshot_4rank_coded_u4_kernel(
           }
         }
         const int4 o = live ? pack_bf16_f32(acc) : make_int4(0, 0, 0, 0);
-        if (live) my_out[(size_t)g * kLpg + lig] = o;
+        if (live) {
+          if constexpr (WRES) wres_store((size_t)(sh.off[rank] + g) * kLpg + lig, o);
+          else                my_out[(size_t)g * kLpg + lig] = o;
+        }
         R4dArcEnc e = r4d_arc_enc_dpp(o, live);
         b32_out = pack_wave_bases(e.base);
         if (live && e.base == 0xFFu) {
@@ -351,7 +396,8 @@ __global__ void twoshot_4rank_coded_u4_kernel(
             } else {
               v = r4d_arc_dec_fast(w0, w1, w2, base);
             }
-            dst[(size_t)g * kLpg + lig] = v;
+            if constexpr (WRES) wres_store((size_t)(sh.off[owner] + g) * kLpg + lig, v);
+            else                dst[(size_t)g * kLpg + lig] = v;
           }
         };
         const uint4 q0 = src_pay[cbase + 0 * kWave];
@@ -410,7 +456,8 @@ static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_fla
                                   long dtype, long rank, long stream_i, long nblocks,
                                   long nthreads, long drain, long acq, long pub, long gate,
                                   long gate_ctr, const int* shard_weights, long pieces,
-                                  bool chain = false) {
+                                  bool chain = false, bool use_wres = false,
+                                  Wres4Args wres = {}) {
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
   if (rank < 0 || rank >= WS) throw std::runtime_error("coded_u4 ar: rank out of range");
@@ -471,15 +518,22 @@ static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_fla
   }
 
   RadStream st = (RadStream)stream_i;
-#define R4D_CODED4_EMIT(PIECED_, CH_, NP_)                                                         \
-  R4D_EMIT(st, (twoshot_4rank_coded_u4_kernel<PIECED_, CH_>), dim3((unsigned)nb),                  \
+#define R4D_CODED4_EMIT(PIECED_, CH_, WRES_, NP_)                                                  \
+  R4D_EMIT(st, (twoshot_4rank_coded_u4_kernel<PIECED_, CH_, WRES_>), dim3((unsigned)nb),           \
            dim3((unsigned)nt), 0, (const int4*)inp, peers, (const char*)my_scratch,                \
            (unsigned int*)my_flags, (int4*)out, (unsigned int*)seq_ctrs, sh, slot_stride_bytes,    \
            base_off, shad_off, b_off, (int)rank, (int)drain, (int)acq, (int)pub,                   \
-           (long long*)gate, (unsigned int*)gate_ctr, (int)(NP_))
-  const int rc = (np > 1)
-      ? (chain ? R4D_CODED4_EMIT(true, r4dchain, np) : R4D_CODED4_EMIT(true, R4dUnchained, np))
-      : (chain ? R4D_CODED4_EMIT(false, r4dchain, 1) : R4D_CODED4_EMIT(false, R4dUnchained, 1));
+           (long long*)gate, (unsigned int*)gate_ctr, (int)(NP_), wres)
+  int rc = 0;
+  if (use_wres) {
+    rc = (np > 1)
+        ? (chain ? R4D_CODED4_EMIT(true, r4dchain, true, np) : R4D_CODED4_EMIT(true, R4dUnchained, true, np))
+        : (chain ? R4D_CODED4_EMIT(false, r4dchain, true, 1) : R4D_CODED4_EMIT(false, R4dUnchained, true, 1));
+  } else {
+    rc = (np > 1)
+        ? (chain ? R4D_CODED4_EMIT(true, r4dchain, false, np) : R4D_CODED4_EMIT(true, R4dUnchained, false, np))
+        : (chain ? R4D_CODED4_EMIT(false, r4dchain, false, 1) : R4D_CODED4_EMIT(false, R4dUnchained, false, 1));
+  }
 #undef R4D_CODED4_EMIT
   if (rc != RAD_OK) throw std::runtime_error("coded_u4 ar: R4D_EMIT failed");
 }

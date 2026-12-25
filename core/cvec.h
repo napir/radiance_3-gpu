@@ -269,10 +269,14 @@ struct ControlVector {
 
 /* Read and validate `path` against a model of `n_embd` and `n_model_layers`. `path`'s own
  * `<stem>.json` supplies `layer_range` and `scale`; one that is not JSON or names a mode other than
- * `project` is refused. Without it, every layer the file carries steers at scale 1. */
+ * `project` is refused. Without it, every layer the file carries steers at scale 1. With `glp`
+ * (RadArchProbe::control_vector_glp) only a GLP file for the `hc_fold_pre_engram` site loads, its
+ * directions kept as stored and every layer's scale its alpha (core/cvec.cpp, read_glp); `model`,
+ * the loaded model's name, is compared with the file's glp.base_model and a mismatch warns. */
 int control_vector_load(const std::string& path, const std::string& arch, int64_t n_embd,
                         int64_t n_model_layers, ControlVector* out, std::string* err,
-                        const CvecTune& tune = {});
+                        const CvecTune& tune = {}, const char* glp = nullptr,
+                        const char* model = nullptr);
 
 /* The same checks over a file's bytes, which have no JSON beside them: `tune` states the range and
  * strength, else every direction carried at strength 1. This and the path upload below also refuse

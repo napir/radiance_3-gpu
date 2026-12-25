@@ -474,6 +474,7 @@ static int qk_body(const RadArgs* args, RadStream stream, const QkKvStore& kvs) 
   // `k`. The kernel needs nothing for it: `isk` is `h >= nq`, so at nq 0 every block takes the k
   // path and the absent operands (null via r2d_p / r2d_wp) are never dereferenced.
   if (!k || !cs || !po || !wk || !ko) return R2D_NO(RAD_E_INVAL);
+  if (r2d_geti_or(args, "no_norm", 0) != 0) return R2D_NO(RAD_E_UNSUPPORTED);
   if (!r2d_contig(cs) || !r2d_contig(po) || !r2d_contig(wk)) return R2D_NO(RAD_E_STRIDE);
   if (!r2d_contig(ko)) return R2D_NO(RAD_E_STRIDE);
   if (go && !r2d_contig(go)) return R2D_NO(RAD_E_STRIDE);

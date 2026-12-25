@@ -99,10 +99,18 @@ int table_file_open(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
     if (!out || !filled || !why || !src || n <= 0 || path.empty()) return RAD_E_INVAL;
     *out = TableCopy{};
     *filled = false;
-    struct stat st;
-    if (::stat(path.c_str(), &st) != 0 || st.st_size != n) {
-        const std::string tmp = path + ".part";
-        const int fd = ::open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != n) {
+        static std::atomic<uint64_t> g_part_seq{0};
+        std::string tmp;
+        int fd = -1;
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            tmp = path + ".part." + std::to_string((long long)::getpid()) + "." +
+                  std::to_string((unsigned long long)rad_mono_ns()) + "." +
+                  std::to_string((unsigned long long)g_part_seq.fetch_add(1, std::memory_order_relaxed));
+            fd = ::open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd >= 0 || errno != EEXIST) break;
+        }
         if (fd < 0) {
             *why = fmt("creating %s: %s", tmp.c_str(), std::strerror(errno));
             return RAD_E_IO;
@@ -133,9 +141,15 @@ int table_file_open(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
         }
         *filled = true;
     }
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         *why = fmt("opening %s: %s", path.c_str(), std::strerror(errno));
+        return RAD_E_IO;
+    }
+    struct stat fst{};
+    if (::fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size < n) {
+        ::close(fd);
+        *why = fmt("verifying %s: not a regular file of at least %s", path.c_str(), humanb(n).c_str());
         return RAD_E_IO;
     }
     void* m = ::mmap(nullptr, (size_t)n, PROT_READ, MAP_SHARED, fd, 0);

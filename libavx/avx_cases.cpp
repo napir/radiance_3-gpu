@@ -32,6 +32,16 @@ std::vector<Case> build_cases() {
         const double w = std::strcmp(dt, "f32") == 0 ? 4.0 : 2.0;
         add("rmsnorm",     { HI("M", 7), HI("n", 640), HF("eps", 1e-6), HS("dtype", dt),
                              HF("wadd", 0) }, EB(7, 640, w, 2));
+        /* A conformer's final norm is 1280 wide, wider than any case here, and a norm whose gain
+         * does not reach the whole row is invisible at these widths. */
+        add("rmsnorm",     { HI("M", 4), HI("n", 1280), HF("eps", 2.44140625e-10),
+                             HS("dtype", dt), HF("wadd", 0.0) });
+        /* The conformer's batch norm is folded into a per-channel affine over 1280 channels, and
+         * every chan_stats case here is 645 wide. */
+        add("chan_stats",  { HI("M", 8), HI("n", 1280), HS("mode", "norm"), HI("var", 0),
+                             HF("eps", 0.0), HS("dtype", dt) });
+        add("chan_stats",  { HI("M", 8), HI("n", 1280), HS("mode", "norm"), HI("var", 1),
+                             HF("eps", 0.0), HS("dtype", dt) });
         add("rmsnorm",     { HI("M", 3), HI("n", 645), HF("eps", 1e-5), HS("dtype", dt),
                               HF("wadd", 1) }, EB(3, 645, w, 2));
         add("rmsnorm_p",   { HI("M", 7), HI("n", 640), HF("eps", 1e-6), HS("dtype", dt) },
@@ -99,9 +109,26 @@ std::vector<Case> build_cases() {
                                    HI("kw", 3), HI("stride", 2), HI("pad", 1),
                                    HI("cu_div", 2), HI("valid_stride", 2), HI("t_last", tl),
                                    HS("dtype", dt) });
+        /* Cohere Transcribe 2's subsampler: a depthwise 3 x 3 stride-2 convolution over 256
+         * channels, and a grouped one whose groups are not the whole width. */
+        add("conv2d", { HI("M", 24), HI("width", 16), HI("cin", 8), HI("cout", 8), HI("kh", 3),
+                        HI("kw", 3), HI("stride", 2), HI("pad", 1), HI("groups", 8),
+                        HS("dtype", dt) });
+        add("conv2d", { HI("M", 24), HI("width", 16), HI("cin", 6), HI("cout", 12), HI("kh", 3),
+                        HI("kw", 3), HI("stride", 2), HI("pad", 1), HI("groups", 3),
+                        HS("dtype", dt) });
         add("conv1d_dw", { HI("M", 26), HI("n", 645), HI("k", 5), HS("dtype", dt) });
+        add("conv1d_dw", { HI("M", 24), HI("n", 8), HI("k", 9), HI("causal", 0), HI("pad", 4),
+                           HI("cu_div", 8), HS("dtype", dt) });
+        /* A conformer's depthwise convolution is 1280 channels wide, and every case above is narrow
+         * enough that a fault in the wide path -- a lane group past the first, say -- is invisible.
+         * This is that width. */
+        add("conv1d_dw", { HI("M", 128), HI("n", 1280), HI("k", 9), HI("causal", 0), HI("pad", 4),
+                           HI("cu_div", 8), HS("dtype", dt) });
+        add("subframe_expand", { HI("M", 7), HI("n", 16), HI("mult", 8), HS("dtype", dt) });
         add("conv1d_dw", { HI("M", 24), HI("n", 64), HI("k", 5), HI("cu_div", 4),
                            HS("dtype", dt) });
+        add("conv1d_dw", { HI("M", 26), HI("n", 64), HI("k", 7), HI("dil", 3), HS("dtype", dt) });
         add("rel_sinusoid", { HI("M", 13), HI("n", 1024), HF("max_timescale", 10000.0),
                               HS("dtype", dt) });
         add("pool_rows",   { HI("M", 27), HI("n", 645), HI("k", 9), HF("mult", 27.712812921102035),
@@ -223,7 +250,13 @@ std::vector<Case> build_cases() {
                                            HF("eps", 1e-5), HS("dtype", "bf16") });
             add("wide_res_write", { HI("M", 5), HI("n", 64), HI("streams", 3),
                                     HF("max_forget", 0.1), HS("dtype", "bf16") });
+            /* NemoChonk's sparse attention: the indexer's plain FP8 rows, the FP8 K|V row. */
+            add("dsa_quant", { HI("M", 7), HI("n", 128), HS("dtype", "bf16") });
+            add("kv_store_fp8ds", { HI("M", 5), HI("head_dim", 256), HI("block_size", 4) });
         }
+        /* Its sparse MQA in both dtypes, a head width with a vector tail (259 % 16 == 3). */
+        add("mqa_attn_sparse", { HI("M", 4), HI("heads", 3), HI("head_dim", 259),
+                                 HI("block_size", 4), HF("scale", 0.0625), HS("dtype", dt) });
         for (int norm : { 0, 1 })
             add("router_sigmoid_group_topk",
                 { HI("M", 5), HI("n_expert", 512), HI("top_k", 8), HI("n_group", 8),
@@ -245,6 +278,24 @@ std::vector<Case> build_cases() {
                                 HF("lower_bound", -5), HF("scale", 0.1767766952966369),
                                 HF("l2_eps", 1e-6), HS("mode", mode), HS("dtype", dt),
                                 HI("state_fp16", 1) });
+        /* NemoChonk's gated DeltaProduct: three Householder steps a token, head_v != head_k. The
+         * chunked form at 30 tokens is 90 steps, so a 64-step chunk edge falls inside a token. */
+        for (const char* mode : { "prefill", "verify" })
+            add("gdp_update", { HI("M", 3), HI("heads", 2), HI("head_k", 32), HI("head_v", 16),
+                                HI("householder", 3), HF("scale", 0.1767766952966369),
+                                HF("l2_eps", 1e-6), HS("mode", mode), HS("dtype", dt) });
+        /* The anchor form (state_form anchor), verify only: a committed state in column 0 and a
+         * window of three tokens' records in column 3's block (a head's block holds three of these
+         * head_k 32, head_v 16 records; the window is that many). */
+        add("gdp_update", { HI("M", 3), HI("heads", 2), HI("head_k", 32), HI("head_v", 16),
+                            HI("householder", 3), HF("scale", 0.1767766952966369),
+                            HF("l2_eps", 1e-6), HS("mode", "verify"), HS("state_form", "anchor"),
+                            HS("dtype", dt) });
+        for (int chunk : { 64, 7 })
+            add("gdp_chunk", { HI("M", 30), HI("heads", 2), HI("head_k", 32), HI("head_v", 16),
+                               HI("householder", 3), HI("chunk", chunk),
+                               HF("scale", 0.1767766952966369), HF("l2_eps", 1e-6),
+                               HS("dtype", dt) });
         /* Nemotron-H's per-rank shape at four ranks is 32 heads x 64 over 2 groups of 128. */
         for (const char* mode : { "prefill", "verify" })
             add("ssd_update", { HI("M", 3), HI("heads", 4), HI("head_dim", 16), HI("d_state", 32),
@@ -277,6 +328,16 @@ std::vector<Case> build_cases() {
                                 HF("eps", 1e-5), HF("post_factor", 2.0) });
         add("raon_mhc_agg",   { HI("M", 5), HI("n", 8), HI("streams", 4), HS("dtype", dt) });
         add("raon_mhc_mix",   { HI("M", 5), HI("n", 8), HI("streams", 4), HS("dtype", dt) });
+        /* NemoChonk's wide residual (ref_wres.cpp): three streams, a ragged row, and the model's
+         * own width. */
+        add("wres_read",  { HI("M", 5), HI("n", 645), HI("streams", 3), HS("dtype", dt) },
+            EB(5, 4 * 645, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
+        add("wres_write", { HI("M", 5), HI("n", 645), HI("streams", 3), HF("max_forget", 0.1),
+                            HS("dtype", dt) }, EB(5, 8 * 645, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
+        add("wres_read",  { HI("M", 4), HI("n", 3072), HI("streams", 3), HS("dtype", dt) },
+            EB(4, 4 * 3072, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
+        add("wres_write", { HI("M", 4), HI("n", 3072), HI("streams", 3), HF("max_forget", 0.1),
+                            HS("dtype", dt) }, EB(4, 8 * 3072, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
         /* The model's own geometry: n 2560, four streams, the packed row 10240 wide. */
         add("raon_mhc_route", { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16"),
                                 HF("eps", 1e-5), HF("post_factor", 2.0) },
@@ -356,6 +417,22 @@ std::vector<Case> build_cases() {
                                HS("dtype", "f32"), HF("wadd", 1) });
     add("gated_quant_fp8",   { HI("M", 5), HI("n", 260), HI("group", 64), HS("dtype", "f32"),
                                HS("act", "sigmoid") });
+    add("relu2_clamped_quant_fp8", { HI("M", 5), HI("n", 256), HF("limit", 16.0), HI("round", 0),
+                                     HI("group", 128), HI("ue8m0", 0), HS("dtype", "bf16") });
+    add("relu2_clamped_quant_fp8", { HI("M", 5), HI("n", 260), HF("limit", 16.0), HI("round", 1),
+                                     HI("group", 32), HI("ue8m0", 1), HS("dtype", "bf16") });
+    add("relu2_clamped_had_quant_i8g", { HI("M", 5), HI("n", 256), HF("limit", 16.0),
+                                         HI("round", 0), HI("group", 128), HS("dtype", "bf16") });
+    add("relu2_clamped_had_quant_i8g", { HI("M", 5), HI("n", 512), HF("limit", 16.0),
+                                         HI("round", 1), HI("group", 256), HS("dtype", "bf16") });
+    add("wres_read_had_quant_i8g", { HI("M", 5), HI("n", 256), HI("streams", 3), HF("eps", 1e-6),
+                                     HF("wadd", 0.0), HI("group", 128), HS("dtype", "bf16") });
+    add("wres_read_had_quant_i8g", { HI("M", 5), HI("n", 512), HI("streams", 4), HF("eps", 1e-6),
+                                     HF("wadd", 1.0), HI("group", 256), HS("dtype", "bf16") });
+    add("gdp_gate_norm_had_quant_i8g", { HI("M", 5), HI("n", 256), HI("head_dim", 64),
+                                         HF("eps", 1e-5), HI("group", 128), HS("dtype", "bf16") });
+    add("gdp_gate_norm_had_quant_i8g", { HI("M", 5), HI("n", 512), HI("head_dim", 128),
+                                         HF("eps", 1e-5), HI("group", 256), HS("dtype", "bf16") });
     add("gram_accum", { HI("M", 5), HI("n", 128), HI("group", 128), HS("dtype", "fp8_e4m3") },
         0, 2.0 * 5 * 128 * 128);
     /* The plain bf16 activation, with no scale. */
@@ -466,6 +543,17 @@ std::vector<Case> build_cases() {
                 2.0 * M * 192 * 256);
     add("gemm_nt_q_gated", { HI("M", 7), HI("N", 512), HI("K", 256), HI("group", 128),
                              HS("dtype", "fp8a8"), HS("act", "silu") }, 0, 2.0 * 7 * 512 * 256);
+    for (int M : { 1, 7 })
+        for (int ue : { 0, 1 })
+            add("gemm_nt_q_quant_fp8", { HI("M", M), HI("N", 128), HI("K", 256), HI("group", 128),
+                                         HI("out_group", 32), HI("ue8m0", ue), HS("dtype", "i8a8h") },
+                0, 2.0 * M * 128 * 256);
+    for (int M : { 1, 7 })
+        for (int rd : { 0, 1 })
+            add("gemm_nt_q_relu2_had_i8g", { HI("M", M), HI("N", 256), HI("K", 256),
+                                             HI("group", 128), HF("limit", 16.0), HI("round", rd),
+                                             HS("dtype", "i8a8h") },
+                0, 2.0 * M * 256 * 256);
     /* Runtime LoRA. libref's description draws `slot` in [0, S], so S itself, a base row, comes
      * up in every case of more than one row (a single row draws an adapter, or the case would
      * compare nothing). M = 1 takes the shrink's team-over-columns arm and 9 and 65 its
@@ -594,6 +682,8 @@ std::vector<Case> build_cases() {
         for (int kw : { 3, 4 })
             add("attn_na3d", { HI("M", 64), HI("head_dim", 64), HI("kt", 3), HI("kh", 3),
                                HI("kw", kw), HS("dtype", dt) });
+        add("attn_na3d", { HI("M", 64), HI("head_dim", 128), HI("kt", 1), HI("kh", 5),
+                           HI("kw", 5), HS("dtype", dt) });
     }
     /* Unlimited-OCR's SAM tower: windowed (padded, partial, exact, window 7) and global forms. */
     struct SamCase { int M, hd, nh, gh, gw, win, nseq; double sc; };
@@ -810,6 +900,15 @@ std::vector<Case> build_cases() {
                                  HI("n", 72), HS("dtype", dt) });
     }
 
+    /* The tanh-clamped squared ReLU at NemoChonk's limit, both rounding forms, and a small limit
+     * that the drawn values saturate. */
+    for (const char* dt : { "f32", "bf16" }) {
+        add("relu2_clamped", { HI("M", 6), HI("n", 645), HF("limit", 16.0), HS("dtype", dt) });
+        add("relu2_clamped", { HI("M", 5), HI("n", 259), HF("limit", 16.0), HI("round", 1),
+                               HS("dtype", dt) });
+        add("relu2_clamped", { HI("M", 3), HI("n", 33), HF("limit", 0.5), HS("dtype", dt) });
+    }
+
     /* SiTU at the model's caps, uncapped on one side, and at a width past the vector body. */
     for (const char* dt : { "f32", "bf16" }) {
         add("situ_mul", { HI("M", 6), HI("n", 645), HS("dtype", dt), HF("gate_cap", 4.0),
@@ -866,6 +965,13 @@ std::vector<Case> build_cases() {
         add("router_gemm_topk_scatter", { HI("M", 9), HI("K", 128), HI("n_expert", 8),
                                           HI("n_local", 4), HI("top_k", 2), HI("norm", 1),
                                           HI("expert_base", 2), HS("dtype", dt) });
+        add("router_sigmoid_gemm_topk_scatter", { HI("M", 9), HI("K", 128), HI("n_expert", 8),
+                                                  HI("top_k", 2), HI("norm", 1),
+                                                  HF("route_scale", 2.5), HS("dtype", dt) });
+        add("router_sigmoid_gemm_topk_scatter", { HI("M", 9), HI("K", 128), HI("n_expert", 8),
+                                                  HI("n_local", 4), HI("top_k", 2), HI("norm", 0),
+                                                  HF("route_scale", 1.0), HI("expert_base", 2),
+                                                  HS("dtype", dt) });
         add("moe_gather",  { HI("M", 9), HI("n", 128), HI("top_k", 2), HS("dtype", dt) });
         /* The shared-expert fold: `shared`/`shared_gate` are always described, so always
          * present; this case uses sigmoid, the one above "none". */
@@ -917,6 +1023,13 @@ std::vector<Case> build_cases() {
                                     HI("skip_mod6", 0), HS("a_order", "sorted"),
                                     HS("dtype", "fp8a8") });
     }
+    for (int rd : { 0, 1 })
+        for (int ue : { 0, 1 })
+            add("moe_gemm_q_relu2_fp8",
+                { HI("M", 9), HI("N", 128), HI("K", 128), HI("n_expert", 8), HI("top_k", 2),
+                  HI("group", 128), HI("a_group", 32), HI("parts", 1), HF("limit", 16.0),
+                  HI("round", rd), HI("out_group", 32), HI("ue8m0", ue), HS("a_order", "token"),
+                  HS("dtype", "mxfp4a8") });
     add("moe_scatter", { HI("M", 9), HI("n_expert", 8), HI("top_k", 2), HI("expert_base", 0) });
     /* The draft head's rerank: f32 and bf16 activations over an f32 head, the whole vocabulary on
      * this rank and a shard of it (candidates below vocab_off become pads). */
@@ -1129,6 +1242,11 @@ std::vector<Case> build_cases() {
                                  HI("stride", v.stride), HS("pad", v.pad), HI("up", v.up),
                                  HS("dtype", dt) });
         }
+        /* U^2-Net's pools: 2 x 2 at stride 2, at its channel counts. */
+        for (int64_t cin : { 16, 64 })
+            for (int64_t M : { 1, 40, 400 })
+                add("max_pool_nhwc", { HI("M", M), HI("cin", cin), HI("k", 2), HI("stride", 2),
+                                       HS("dtype", dt) });
         for (int ft : { 1, 2 }) {
             add("d2s_add",     { HI("M", 64), HI("cin", 24), HI("cout", 24), HI("ft", ft),
                                  HS("dtype", dt) });
@@ -1400,6 +1518,17 @@ std::vector<Case> build_cases() {
                 add("conv1d", { HI("M", 24), HI("cin", 20), HI("cout", 13), HI("k", 2 * s),
                                 HI("dil", 1), HI("stride", s), HI("pad", (s + 1) / 2),
                                 HS("dtype", dt) });
+        /* The zero-padded form at a stride of one: a symmetric temporal kernel, which is what an
+         * encoder's projection over the mel bins is. Same padding arithmetic as the strided form
+         * above, with the stride that makes it a whole window per row. bf16 only, as that is.
+         *
+         * At M = 24 the reference's description draws these over TWO segments, which is what an
+         * audio processor cutting a clip in two hands the encoder pass: each segment's taps clamp
+         * to its own bounds, so the seam reads zero rather than the neighbouring clip's rows. */
+        if (std::strcmp(dt, "bf16") == 0)
+            for (int k : { 3, 5 })
+                add("conv1d", { HI("M", 24), HI("cin", 20), HI("cout", 13), HI("k", k),
+                                HI("dil", 1), HI("pad", k / 2), HS("dtype", dt) });
         /* Strided, causal: Fish Audio's codec encoder downsamples with kernels of two strides
          * (2, 4, 8) and its quantiser with a kernel of one (k 2, stride 2). */
         for (int s : { 2, 4, 8 })
@@ -1442,6 +1571,8 @@ std::vector<Case> build_cases() {
         add("chan_split", { HI("M", 9), HI("n", 645), HI("parts", 2), HS("dtype", dt) });
         add("chan_split", { HI("M", 5), HI("n", 64), HI("parts", 3), HS("dtype", dt) });
         add("interleave2", { HI("M", 645), HS("dtype", dt) });
+        add("fsq_tanh_round", { HI("M", 6), HI("n", 512), HF("scale", 9.0), HS("dtype", dt) });
+        add("cfg_zero_euler", { HI("M", 4), HI("n", 256), HS("dtype", dt) });
     }
     for (int rep : { 1, 2 })
         for (int ck : { 0, 40 })
@@ -1557,7 +1688,7 @@ std::vector<Case> build_cases() {
         add("mhc_mix", { HI("M", 3), HI("n", 129), HI("hc", 4), HI("iterations", 20),
                          HF("eps", 1e-5), HF("hc_eps", 1e-6), HS("dtype", dt) });
         add("mhc_collapse", { HI("M", 3), HI("n", 129), HI("hc", 4), HS("dtype", dt) });
-        for (const char* score : { "sigmoid", "sqrtsoftplus", "softmax" })
+        for (const char* score : { "sigmoid", "sigmoid_logit", "sqrtsoftplus", "softmax" })
             add("router_scored_topk",
                 { HI("M", 5), HI("n_expert", 256), HI("top_k", 6), HI("norm", 1),
                   HF("route_scale", 1.5), HS("score", score), HS("dtype", dt) });

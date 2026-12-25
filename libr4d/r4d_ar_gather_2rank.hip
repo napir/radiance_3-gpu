@@ -41,19 +41,74 @@ __device__ __forceinline__ unsigned int r4d_g_load_acq(const unsigned int* p) {
 // row stride, which the concatenated form cannot express. Interleaving costs one division per word
 // and saves a transpose launch. `dp16` is the output's row pitch in words: 2 * row16 for a tight
 // [rows][2][row16], more when the gathered rows are the leading columns of a wider buffer.
-__device__ __forceinline__ int r4d_g_dst(int k, int row16, int n16, int who, int dp16) {
+__device__ __forceinline__ int r4d_g_dst(int k, int row16, int rsh, int rmsk, int n16, int who,
+                                         int dp16) {
   if (row16 <= 0) return who * (dp16 > 0 ? dp16 : n16) + k;
   if (row16 >= n16) return who * n16 + k;
-  const int m = k / row16, c = k - m * row16;
+  const int m = (rsh >= 0) ? (k >> rsh) : (k / row16);
+  const int c = (rsh >= 0) ? (k & rmsk) : (k - m * row16);
   return m * dp16 + who * row16 + c;
 }
 
 // Where word k of this rank's contribution is read: `sp16` is the input's row pitch in words,
 // row16 when its rows are tight, more when they are a window of a wider row.
-__device__ __forceinline__ int r4d_g_src(int k, int row16, int n16, int sp16) {
+__device__ __forceinline__ int r4d_g_src(int k, int row16, int rsh, int rmsk, int n16, int sp16) {
   if (row16 <= 0 || row16 >= n16 || sp16 == row16) return k;
-  const int m = k / row16, c = k - m * row16;
+  const int m = (rsh >= 0) ? (k >> rsh) : (k / row16);
+  const int c = (rsh >= 0) ? (k & rmsk) : (k - m * row16);
   return m * sp16 + c;
+}
+
+// Single-block register-cached small-message all-gather (n16 <= 512, <= 8 KiB): one flag handshake,
+// LDS-only barriers, power-of-two row indexing, and single-pass peer receive from registers.
+__global__ __launch_bounds__(128) void r4d_ar_gather_2rank_reg_kernel(
+    const int4* __restrict__ in4, int4* peer_base, const int4* my_base, int4* __restrict__ out4,
+    unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
+    int n16, int slot_stride16, int rank, int row16, int rsh, int rmsk, int dp16, int sp16,
+    int drain, unsigned int nbw, long stage) {
+  const int tid = threadIdx.x, nt = blockDim.x;
+  r4d_ar_link_wake(peer_flags, nbw);
+  __shared__ unsigned int s_seq, s_slot;
+  r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
+  const unsigned int s = s_seq;
+  const int slot = (int)s_slot;
+  int4* ps = peer_base + (size_t)slot * slot_stride16;
+  const int4* ms = my_base + (size_t)slot * slot_stride16;
+  const long md = r4d_archk_md(stage, my_base);
+
+  int4 p[4];
+  r4d_ar_word_handshake(
+      peer_flags, my_flags, nbw, (unsigned)slot, 0u, s, drain,
+      [&](unsigned int& hck) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const int k = tid + u * nt;
+          if (k < n16) {
+            const int4 v = in4[r4d_g_src(k, row16, rsh, rmsk, n16, sp16)];
+            ps[k] = v;
+            hck += r4d_archk_u4(v, 4u * (unsigned)k);
+            out4[r4d_g_dst(k, row16, rsh, rmsk, n16, rank, dp16)] = v;
+          }
+        }
+      },
+      [&](unsigned int& h) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const int k = tid + u * nt;
+          if (k < n16) {
+            const int4 pv = r4d_archk_keep(&ms[k], md);
+            p[u] = pv;
+            h += r4d_archk_u4(pv, 4u * (unsigned)k);
+          }
+        }
+      });
+
+  const int who = 1 - rank;
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    const int k = tid + u * nt;
+    if (k < n16) out4[r4d_g_dst(k, row16, rsh, rmsk, n16, who, dp16)] = p[u];
+  }
 }
 
 // Block b owns words [start,end) of the 16B-word space and drives its own flag handshake; no
@@ -61,9 +116,10 @@ __device__ __forceinline__ int r4d_g_src(int k, int row16, int n16, int sp16) {
 __global__ void r4d_ar_gather_2rank_kernel(
     const int4* __restrict__ in4, int4* peer_base, const int4* my_base, int4* __restrict__ out4,
     unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
-    int n16, int slot_stride16, int rank, int row16, int dp16, int sp16, int drain, int acq,
-    unsigned int nbw, long stage) {
+    int n16, int slot_stride16, int rank, int row16, int rsh, int rmsk, int dp16, int sp16,
+    int drain, int acq, unsigned int nbw, long stage) {
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  r4d_ar_link_wake(peer_flags, nbw);
   __shared__ unsigned int s_seq, s_slot;
   r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);   // device-resident, replay-safe
   const unsigned int s = s_seq;
@@ -75,53 +131,38 @@ __global__ void r4d_ar_gather_2rank_kernel(
   const int w = (n16 + nb - 1) / nb;
   const int start = b * w;
   int end = start + w; if (end > n16) end = n16;
-  unsigned int hck = 0u;   // the push check (r4d_ar_seq.h)
 
-  // Push the chunk to the peer slot and place this rank's own slice (a local store, no handshake)
-  // while the push is in flight.
-  {
-    int k = start + tid;
-    for (; k + 3 * nt < end; k += 4 * nt) {
-      int4 v0 = in4[r4d_g_src(k, row16, n16, sp16)], v1 = in4[r4d_g_src(k + nt, row16, n16, sp16)],
-           v2 = in4[r4d_g_src(k + 2 * nt, row16, n16, sp16)],
-           v3 = in4[r4d_g_src(k + 3 * nt, row16, n16, sp16)];
-      ps[k] = v0; ps[k + nt] = v1; ps[k + 2 * nt] = v2; ps[k + 3 * nt] = v3;
-      hck += r4d_archk_u4(v0, 4u * (unsigned)k) + r4d_archk_u4(v1, 4u * (unsigned)(k + nt)) +
-             r4d_archk_u4(v2, 4u * (unsigned)(k + 2 * nt)) + r4d_archk_u4(v3, 4u * (unsigned)(k + 3 * nt));
-      out4[r4d_g_dst(k,          row16, n16, rank, dp16)] = v0;
-      out4[r4d_g_dst(k + nt,     row16, n16, rank, dp16)] = v1;
-      out4[r4d_g_dst(k + 2 * nt, row16, n16, rank, dp16)] = v2;
-      out4[r4d_g_dst(k + 3 * nt, row16, n16, rank, dp16)] = v3;
-    }
-    for (; k < end; k += nt) {
-      int4 v = in4[r4d_g_src(k, row16, n16, sp16)];
-      ps[k] = v;
-      hck += r4d_archk_u4(v, 4u * (unsigned)k);
-      out4[r4d_g_dst(k, row16, n16, rank, dp16)] = v;
-    }
-  }
-  // Drain modes, as in the all-reduce: order the pushes before the release flag so the peer cannot
-  // see the flag before the data.
-  r4d_archk_put(hck, peer_flags, nbw, (unsigned)slot, (unsigned)b, s);
-  if (drain == 1) __threadfence_system();
-  else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
-  __syncthreads();
-  if (tid == 0) {
-    if (drain == 2) __threadfence_system();
-    r4d_g_store_rel(&peer_flags[b], s);
-    unsigned long long z = 0;
-    // A handshake that cannot complete is a lockstep violation; trap rather than pass on stale
-    // bytes as the peer's.
-    while (r4d_ar_seq_behind(r4d_g_load_acq(&my_flags[b]), s)) {
-      if (++z > R4D_AR_GATHER_SPIN_MAX) __builtin_trap();
-    }
-  }
-  __syncthreads();
+  r4d_ar_word_handshake(
+      peer_flags, my_flags, nbw, (unsigned)slot, (unsigned)b, s, drain,
+      [&](unsigned int& hck) {
+        int k = start + tid;
+        for (; k + 3 * nt < end; k += 4 * nt) {
+          int4 v0 = in4[r4d_g_src(k,          row16, rsh, rmsk, n16, sp16)],
+               v1 = in4[r4d_g_src(k + nt,     row16, rsh, rmsk, n16, sp16)],
+               v2 = in4[r4d_g_src(k + 2 * nt, row16, rsh, rmsk, n16, sp16)],
+               v3 = in4[r4d_g_src(k + 3 * nt, row16, rsh, rmsk, n16, sp16)];
+          ps[k] = v0; ps[k + nt] = v1; ps[k + 2 * nt] = v2; ps[k + 3 * nt] = v3;
+          hck += r4d_archk_u4(v0, 4u * (unsigned)k) +
+                 r4d_archk_u4(v1, 4u * (unsigned)(k + nt)) +
+                 r4d_archk_u4(v2, 4u * (unsigned)(k + 2 * nt)) +
+                 r4d_archk_u4(v3, 4u * (unsigned)(k + 3 * nt));
+          out4[r4d_g_dst(k,          row16, rsh, rmsk, n16, rank, dp16)] = v0;
+          out4[r4d_g_dst(k + nt,     row16, rsh, rmsk, n16, rank, dp16)] = v1;
+          out4[r4d_g_dst(k + 2 * nt, row16, rsh, rmsk, n16, rank, dp16)] = v2;
+          out4[r4d_g_dst(k + 3 * nt, row16, rsh, rmsk, n16, rank, dp16)] = v3;
+        }
+        for (; k < end; k += nt) {
+          int4 v = in4[r4d_g_src(k, row16, rsh, rmsk, n16, sp16)];
+          ps[k] = v;
+          hck += r4d_archk_u4(v, 4u * (unsigned)k);
+          out4[r4d_g_dst(k, row16, rsh, rmsk, n16, rank, dp16)] = v;
+        }
+      },
+      [&](unsigned int& h) {
+        for (int k = start + tid; k < end; k += nt)
+          h += r4d_archk_u4(r4d_archk_keep(&ms[k], md), 4u * (unsigned)k);
+      });
   if (acq) __threadfence_system();
-  r4d_archk_wait(my_flags, nbw, (unsigned)slot, (unsigned)b, s, [&](unsigned int& h) {
-    for (int k = start + tid; k < end; k += nt)
-      h += r4d_archk_u4(r4d_archk_keep(&ms[k], md), 4u * (unsigned)k);
-  });
   ms = r4d_archk_moved(ms, md);
 
   // Place the peer's slice, now staged in this rank's scratch.
@@ -129,12 +170,12 @@ __global__ void r4d_ar_gather_2rank_kernel(
     const int who = 1 - rank;
     int k = start + tid;
     for (; k + 3 * nt < end; k += 4 * nt) {
-      out4[r4d_g_dst(k,          row16, n16, who, dp16)] = ms[k];
-      out4[r4d_g_dst(k + nt,     row16, n16, who, dp16)] = ms[k + nt];
-      out4[r4d_g_dst(k + 2 * nt, row16, n16, who, dp16)] = ms[k + 2 * nt];
-      out4[r4d_g_dst(k + 3 * nt, row16, n16, who, dp16)] = ms[k + 3 * nt];
+      out4[r4d_g_dst(k,          row16, rsh, rmsk, n16, who, dp16)] = ms[k];
+      out4[r4d_g_dst(k + nt,     row16, rsh, rmsk, n16, who, dp16)] = ms[k + nt];
+      out4[r4d_g_dst(k + 2 * nt, row16, rsh, rmsk, n16, who, dp16)] = ms[k + 2 * nt];
+      out4[r4d_g_dst(k + 3 * nt, row16, rsh, rmsk, n16, who, dp16)] = ms[k + 3 * nt];
     }
-    for (; k < end; k += nt) out4[r4d_g_dst(k, row16, n16, who, dp16)] = ms[k];
+    for (; k < end; k += nt) out4[r4d_g_dst(k, row16, rsh, rmsk, n16, who, dp16)] = ms[k];
   }
 }
 
@@ -156,6 +197,8 @@ void r4d_ar_gather_2rank(long peer_scratch, long my_scratch, long peer_flags, lo
   if (row_elems > 0 && (rowb % 16 != 0 || nbytes % rowb != 0))
     throw std::runtime_error("all_gather: row is not a whole number of 16B words");
   const int row16 = row_elems > 0 ? (int)(rowb / 16) : 0;
+  const int rsh = (row16 > 0 && (row16 & (row16 - 1)) == 0) ? __builtin_ctz((unsigned)row16) : -1;
+  const int rmsk = row16 - 1;
   // The output's row pitch in elements, 0 for a tight [rows][2][row]: whole words, at least the
   // two ranks' row.
   const long dpb = (long)dpitch * esize;
@@ -169,12 +212,22 @@ void r4d_ar_gather_2rank(long peer_scratch, long my_scratch, long peer_flags, lo
     throw std::runtime_error("all_gather: the input pitch is not a whole number of 16B words "
                              "at least a row wide");
   const int sp16 = spitch > 0 ? (int)(spb / 16) : row16;
+  // Block capacity of the counter allocation shared with the all-reduce (r4d_ar_seq.h).
+  const unsigned nbw = (unsigned)r4d_ar_max_blocks();
+  if (n16 > 0 && n16 <= 512) {
+    const unsigned reg_nt = (n16 <= 256) ? 64u : 128u;
+    const int rc = R4D_EMIT((RadStream)st, r4d_ar_gather_2rank_reg_kernel, dim3(1u), dim3(reg_nt),
+                            0, (const int4*)inp, (int4*)peer_scratch, (const int4*)my_scratch,
+                            (int4*)out, (unsigned*)peer_flags, (unsigned*)my_flags,
+                            (unsigned*)seq_ctrs, n16, (int)slot_stride16, (int)rank, row16, rsh,
+                            rmsk, dp16, sp16, (int)drain, nbw, stage);
+    if (rc != RAD_OK) throw std::runtime_error("all_gather: hipLaunchKernel failed");
+    return;
+  }
   int nb = (int)nblocks;
   if (nb < 1) nb = 1;
   if (nb > n16) nb = n16;
   if (nb > R4D_AR_GATHER_MAX_BLOCKS) nb = R4D_AR_GATHER_MAX_BLOCKS;
-  // Block capacity of the counter allocation shared with the all-reduce (r4d_ar_seq.h).
-  const unsigned nbw = (unsigned)r4d_ar_max_blocks();
   if ((unsigned)nb > nbw) nb = (int)nbw;
   int nt = (int)nthreads;
   if (nt < 64) nt = 64;
@@ -184,6 +237,7 @@ void r4d_ar_gather_2rank(long peer_scratch, long my_scratch, long peer_flags, lo
                           dim3((unsigned)nt), 0, (const int4*)inp, (int4*)peer_scratch,
                           (const int4*)my_scratch, (int4*)out, (unsigned*)peer_flags,
                           (unsigned*)my_flags, (unsigned*)seq_ctrs, n16, (int)slot_stride16,
-                          (int)rank, row16, dp16, sp16, (int)drain, (int)acq, nbw, stage);
+                          (int)rank, row16, rsh, rmsk, dp16, sp16, (int)drain, (int)acq, nbw,
+                          stage);
   if (rc != RAD_OK) throw std::runtime_error("all_gather: hipLaunchKernel failed");
 }

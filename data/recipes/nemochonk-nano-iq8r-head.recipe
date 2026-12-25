@@ -1,0 +1,45 @@
+# nemochonk-nano-iq8r-head.recipe -- NemoChonk-Nano-95B-A7B-Preview with an IQ8R-RTN trunk,
+# MTP draft trunk, and int8 lm_head; all routed experts (trunk + MTP) stay Mistral's native MXFP4.
+#
+#   rad-convert <NemoChonk-Nano-95B-A7B-Preview release> \
+#       --recipe data/recipes/nemochonk-nano-iq8r-head.recipe \
+#       --tokenizer <tokenizer.json> --chat-template deploy/chat-templates/mistrallarge5.jinja \
+#       --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128 \
+#       -o nemochonk-nano-iq8r-head.rad
+#
+# Every trunk and MTP linear becomes int8 codes in -127..127 with a bf16 scale per (row, 128 of K),
+# each 128 of K rotated by the unnormalised Hadamard before rounding (transform=fwht128), round to
+# nearest with a scale search (no calibration data read). Using group=128 with bf16 scales gives
+# finer scale granularity than 256-col u8 scales and keeps gdp_out (K=384 at TP4) divisible across
+# TP1, TP2, and TP4.
+#
+# The output head (output.weight, untied from token_embd) is int8 unrotated with a bf16 scale per
+# (row, 128 of K), served through logits_gemm_i8 and shared by the MTP draft head.
+#
+# Kept as the checkpoint holds them: all routed experts (native MXFP4), routers, norms and wide
+# residual scalars, the indexer's attn_idx_wkw (bf16 LinearQ), the Pixtral vision tower, the
+# embedding (token_embd), and gdp_ab / gdp_conv1d.
+
+blk.*.gdp_in.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.gdp_out.weight                rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_qkv.weight               rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_idx_wq_b.weight          rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_up.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down.weight               rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_latent_in.weight          rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_latent_out.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_up_shexp.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+mtp.eh_proj.weight                  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+mtp.blk.*.attn_qkv.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+mtp.blk.*.attn_output.weight        rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+mtp.blk.*.attn_idx_wq_b.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+mtp.blk.*.ffn_latent_in.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+mtp.blk.*.ffn_latent_out.weight     rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+mtp.blk.*.ffn_up_shexp.weight       rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+mtp.blk.*.ffn_down_shexp.weight     rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+output.weight                       rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+mtp.draft_head.weight               rtn  codes=u2 zero=u8 group=128 scale=f16 rule=search

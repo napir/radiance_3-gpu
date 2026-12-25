@@ -28,6 +28,44 @@ int r2d_shape_gemm_nt_bias(const RadParam*, int, int, RadOpdDesc*);
 /* --- the grouped GEMM over one unquantised weight table (r2d_moe_gemm.hip) --- */
 int r2d_rad_moe_gemm_bf16(const RadArgs*, RadStream);
 
+/* --- the same GEMM at int8 codes, over two tables by parity (r2d_moe_i8.hip) --- */
+int r2d_rad_moe_gemm_q_i8(const RadArgs*, RadStream);
+int r2d_shape_moe_gemm_q_i8(const RadParam*, int, int, RadOpdDesc*);
+
+/* --- the same GEMM at an IQR computed trellis (r2d_moe_iqr.hip, r2d_iqr_layout.cpp). The weight
+ * declares dtype `i8a8h` like the int8 row's, so the two are separated by the LAYOUT HOOK and not
+ * by a constraint: a trellis expert selects five planes and an int8 one two, and weight_refusal
+ * refuses each row at the other's form by name (a hookless device row reads one plane as stored,
+ * core/plugin/select.cpp's weight_refusal). --- */
+int r2d_rad_moe_gemm_iqr(const RadArgs*, RadStream);
+int r2d_rad_layout_moe_iqr(const RadParam*, int, int, const RadEncoding*, const int*,
+                           const RadTensor*, int, RadLayout*);
+int r2d_rad_relayout_moe_iqr(const RadParam*, int, int, const RadEncoding*, const int*,
+                             const RadTensor*, int, void*, int64_t);
+int r2d_rad_unrelayout_moe_iqr(const RadParam*, int, int, const RadEncoding*, const int*,
+                               const void*, int64_t, const RadTensor*, int);
+
+/* --- the same GEMM at the w4nl codebook (r2d_moe_w4nl.hip, r2d_w4nl_layout.cpp), which is a
+ * distinct dtype string (`w4nl64a8i8h`), so a constraint alone routes it. --- */
+int r2d_rad_moe_gemm_w4nl64i8(const RadArgs*, RadStream);
+int r2d_rad_layout_moe_w4nl(const RadParam*, int, int, const RadEncoding*, const int*,
+                            const RadTensor*, int, RadLayout*);
+int r2d_rad_relayout_moe_w4nl(const RadParam*, int, int, const RadEncoding*, const int*,
+                              const RadTensor*, int, void*, int64_t);
+int r2d_rad_unrelayout_moe_w4nl(const RadParam*, int, int, const RadEncoding*, const int*,
+                                const void*, int64_t, const RadTensor*, int);
+
+/* --- the grouped GEMM over llama.cpp's native GGUF blocks (r2d_moe_ggml.hip, r2d_ggml_layout.cpp)
+ * for DeepSeek-V4.1 routed experts (iq1_s, iq2_xxs, iq3_xxs, iq4_nl, q5_K, q6_K, q8_0). --- */
+int r2d_rad_moe_gemm_ggml(const RadArgs*, RadStream);
+int r2d_shape_moe_gemm_ggml(const RadParam*, int, int, RadOpdDesc*);
+int r2d_rad_layout_ggml(const RadParam*, int, int, const RadEncoding*, const int*,
+                        const RadTensor*, int, RadLayout*);
+int r2d_rad_relayout_ggml(const RadParam*, int, int, const RadEncoding*, const int*,
+                          const RadTensor*, int, void*, int64_t);
+int r2d_rad_unrelayout_ggml(const RadParam*, int, int, const RadEncoding*, const int*,
+                            const void*, int64_t, const RadTensor*, int);
+
 /* --- paged attention (r2d_attn_paged.hip) --- */
 int r2d_rad_attn_paged(const RadArgs*, RadStream);
 int r2d_rad_attn_paged_i8(const RadArgs*, RadStream);

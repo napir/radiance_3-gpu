@@ -113,6 +113,12 @@ const RadAudioFormat* rad_tools_audio_format(const LoadedPlugins& plugins, const
 int rad_tools_text_prepare(const LoadedPlugins& plugins, int field, const std::string& in,
                            std::string* out);   /* on a refusal, `out` is its reason or "" */
 
+/* How the architecture plugin cuts a transcript into the words its alignment heads time
+ * (rad_arch_align_words): RAD_ALIGN_WORDS_SPACE when it exports none, so a core that times words
+ * always has an answer. */
+int rad_tools_align_words(const LoadedPlugins& plugins, const std::string& lang,
+                          const std::string& text);
+
 /* The architecture plugin's video positions (rad_arch_video_positions), or null when it exports
  * none. */
 using VideoPositionsFn = int64_t (*)(int, const RadVideoGeom*, float*, int64_t);

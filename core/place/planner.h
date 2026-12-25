@@ -50,7 +50,7 @@ struct Budgets {
     int64_t host_pool = 0;       /* bytes; the pinned host tier. 0 = no host tier */
     bool    ssd = false;         /* --weights-disk-tier was given */
 
-    static Budgets from(const Config& c);
+    static Budgets from(const Config& c, int rank = 0);
 };
 
 /* ------------------------------------------------------------------ the movement unit */
@@ -85,6 +85,8 @@ struct MoveUnit {
     bool    pinned = false;      /* a decode-hot resident --expert-pin-top kept: heat never demotes it */
     bool    host_forced = false; /* a placement flag put it in the pinned pool: the embedding's,
                                   * the encoder tower's or the draft head's experts' */
+    bool    shared_tower = false; /* replicated read-only encoder tower unit pinned once on rank 0
+                                   * and shared across all TP ranks in device-mapped host memory */
 
     /* Placed before any strategy runs, so every assignment pass skips it and no VRAM total counts
      * it: the mapped tier, --embedding-placement ram and --vision-tower-placement ram. */
@@ -129,6 +131,9 @@ int access_strength(int access);
  */
 struct SlabClass {
     std::string name;            /* "expert", "layer", "model" plus the byte size */
+    int         kind = 0;        /* 2 expert, 1 layer, 0 model (build_classes) */
+    bool        pooled = false;  /* served from the kind's two-frontier arena on 2-width
+                                  * RAM-tiered MoE models */
     int64_t     stride = 0;      /* bytes per slot, aligned */
     int64_t     n_units = 0;     /* units of this class in the model */
     int64_t     n_slots = 0;     /* resident slots the planner bought in VRAM */
@@ -336,7 +341,7 @@ private:
     void build_units(const Program& prog, Plan* p);
     int  pin_mapped(const Program& prog, Plan* p);
     int  pin_embedding(const Program& prog, const Config& cfg, Plan* p) const;
-    int  pin_towers(const Config& cfg, Plan* p) const;
+    int  pin_towers(const Program& prog, const Config& cfg, Plan* p) const;
     int  pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) const;
     void pin_hot(const Config& cfg, Plan* p) const;
     void build_classes(Plan* p);

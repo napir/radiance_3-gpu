@@ -5,6 +5,7 @@
 #include "../arch/breeze/breeze.cpp"
 
 extern "C" int rad_declare_audio_generator(RadBuilder*, const RadAudioGenDecl*) { return RAD_OK; }
+extern "C" int rad_audio_kind(RadBuilder*, int32_t) { return RAD_OK; }
 
 namespace {
 struct Fixture {

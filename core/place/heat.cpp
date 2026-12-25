@@ -35,7 +35,17 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
      * candidate) until the mover admits one and marks it evictable. */
     cls_.assign(n, -1);
     {
+        /* Pooled classes of the same kind share ONE two-frontier VRAM arena, so map them to ONE
+         * unified heat class: HeatEngine compares both sizes directly by heat(u) (= exact PCIe
+         * bytes saved per VRAM byte) and proposes cross-class swaps. Non-pooled classes keep
+         * their distinct slab_class index untouched. */
         std::vector<int32_t> dense;
+        auto key_of = [&plan](int32_t sc_idx) -> int32_t {
+            if (sc_idx >= 0 && (size_t)sc_idx < plan.classes.size() &&
+                plan.classes[(size_t)sc_idx].pooled)
+                return -(plan.classes[(size_t)sc_idx].kind + 1);
+            return sc_idx;
+        };
         auto dense_of = [&dense](int32_t k) {
             auto it = std::find(dense.begin(), dense.end(), k);
             if (it == dense.end()) { dense.push_back(k); it = dense.end() - 1; }
@@ -43,8 +53,8 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         };
         for (size_t u = 0; u < n; ++u) {
             const MoveUnit& mu = plan.units[u];
-            if (mu.movable) cls_[u] = dense_of(mu.slab_class);
-            else if (mu.tier == Tier::SSD && mu.slab_class >= 0) cls_[u] = dense_of(mu.slab_class);
+            if (mu.movable) cls_[u] = dense_of(key_of(mu.slab_class));
+            else if (mu.tier == Tier::SSD && mu.slab_class >= 0) cls_[u] = dense_of(key_of(mu.slab_class));
         }
         n_cls_ = dense.empty() ? 1 : (int32_t)dense.size();
     }
@@ -68,8 +78,10 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     std::vector<std::vector<int32_t>> by_expert((size_t)n_layer_);
     std::vector<std::vector<int32_t>> other((size_t)n_layer_ + 1);
     int64_t movable = 0;
+    has_ssd_ = false;
     for (size_t u = 0; u < n; ++u) {
         const MoveUnit& mu = plan.units[u];
+        if (mu.tier == Tier::SSD) has_ssd_ = true;
         tier_[u] = mu.tier;
         tier_pub_.set(u, (uint8_t)mu.tier);
         layer_of_[u] = mu.layer;
@@ -208,7 +220,8 @@ void HeatEngine::observe_ids(int32_t layer, const int32_t* experts, const int32_
  * usually a crowd (every resident unit not routed to lately sits at zero). When the last is
  * credited the layer is rebuilt from its positions. Ties created by decay are not counted, which
  * can only cause an unneeded rebuild. */
-void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert, float weight) {
+void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert, float weight,
+                         bool prefill) {
     if (!enabled_ || layer < 0 || layer >= n_layer_ || !counts) return;
     if (!(weight > 0.0f)) weight = 1.0f;
     /* Routing passes this histogram stands for (see heat.h: observe); at least one. */
@@ -218,12 +231,29 @@ void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert,
     const int32_t lo = slot_lo_[l], len = slot_lo_[l + 1] - lo;
     /* Positions past the histogram's or the layer's last expert get no credit. */
     const int32_t n = std::max(0, std::min(n_expert, n_ex_[l]));
-    const float d = params_.decay;
 
     /* The histogram arrives by DMA and is not in cache. Prefetching every line at once overlaps
      * the misses with each other and with the decay; a caller sweeping layers may prefetch
      * earlier still. */
     prefetch(counts, n);
+
+    if (prefill && has_ssd_) {
+        int32_t routed = 0, resident = 0;
+        int64_t miss = 0;
+        for (int32_t j = 0; j < n; ++j) {
+            if (counts[j] <= 0) continue;
+            const size_t q = (size_t)(lo + j);
+            routed += routed_as_[q] != 0;
+            resident += routed_as_[q] == 2;
+            miss += miss_bytes_[q];
+        }
+        stats_.routed += (uint64_t)routed * passes;
+        stats_.routed_resident += (uint64_t)resident * passes;
+        stats_.stream_bytes += (uint64_t)miss * passes;
+        return;
+    }
+
+    const float d = params_.decay;
 
     /* The credit cap (HeatParams::credit_cap) scales the whole histogram, preserving order.
      * Pricing ignores the cap. */
@@ -382,6 +412,14 @@ void HeatEngine::end_rebuild(size_t slot) {
 void HeatEngine::abandon(const Swap& s) {
     set_busy(s.promote, false);
     set_busy(s.demote, false);
+}
+
+bool HeatEngine::can_demote_unit(int32_t unit) const {
+    if (!enabled_ || unit < 0 || (size_t)unit >= tier_.size()) return false;
+    const size_t i = (size_t)unit;
+    if (tier_[i] != Tier::VRAM || busy_[i] || pinned_[i]) return false;
+    if (!movable_[i] && !evictable_[i]) return false;
+    return layer_can_demote(cls_[i], layer_of_[i]);
 }
 
 /* The one-pair pick, kept as the reference definition of the ranking: the hottest movable unit

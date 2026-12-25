@@ -84,6 +84,34 @@ constexpr const char* kFormats =
     "jpeg_pipe,jpegls_pipe,jpegxl_pipe,webp_pipe,bmp_pipe,tiff_pipe,qoi_pipe,pgm_pipe,ppm_pipe,"
     "pbm_pipe,pam_pipe,gif_pipe,avif,heif";
 
+/* Image-only subset (no mpegts, avi, flv, ogg, matroska, webm): keeps valid JPEGs with
+ * incidental 0x47 bytes at 188-byte intervals from being misprobed as MPEG-TS. */
+constexpr const char* kImageFormats =
+    "mov,mp4,m4a,3gp,3g2,mj2,gif,apng,image2pipe,png_pipe,jpeg_pipe,jpegls_pipe,jpegxl_pipe,"
+    "webp_pipe,bmp_pipe,tiff_pipe,qoi_pipe,pgm_pipe,ppm_pipe,pbm_pipe,pam_pipe,gif_pipe,avif,heif";
+
+/* Explicit demuxer hint for JPEG / JPEG-LS streams starting with SOI (FF D8) so DQT-first JPEGs
+ * bypass container probing; walks markers to distinguish SOF55 (FF F7, JPEG-LS) from JPEG. */
+const AVInputFormat* jpeg_format_hint(const uint8_t* p, size_t n) {
+    if (n < 4 || p[0] != 0xff || p[1] != 0xd8) return nullptr;
+    size_t at = 2;
+    while (at + 2 <= n) {
+        if (p[at] != 0xff) break;
+        const uint8_t m = p[at + 1];
+        if (m == 0xff) { ++at; continue; }
+        if (m == 0x01 || (m >= 0xd0 && m <= 0xd7)) { at += 2; continue; }
+        if (m == 0xf7) return av_find_input_format("jpegls_pipe");
+        if (m == 0xd9 || m == 0xda) break;
+        if (m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc)
+            return av_find_input_format("jpeg_pipe");
+        if (at + 4 > n) break;
+        const uint32_t len = ((uint32_t)p[at + 2] << 8) | p[at + 3];
+        if (len < 2 || at + 2 + len > n) break;
+        at += 2 + len;
+    }
+    return av_find_input_format("jpeg_pipe");
+}
+
 /* The size a PNG or JPEG states in its header, read from the bytes: such a picture needs no
  * stream probe. avformat_find_stream_info decodes the whole picture once to learn its size and the
  * decode then runs it again (a 1024x1024 PNG 8.8 -> 19.9 ms). False for any other format, or a
@@ -196,7 +224,7 @@ struct Input {
 
     /* `max_pixels` > 0 makes the decoder refuse a larger picture itself. */
     int open(const uint8_t* data, size_t n, bool want_decoder, std::string* why,
-             int64_t max_pixels = 0) {
+             int64_t max_pixels = 0, bool image_only = false) {
         io.p = data; io.n = n; io.at = 0;
         constexpr int kBuf = 64 * 1024;
         uint8_t* buf = static_cast<uint8_t*>(av_malloc(kBuf));
@@ -208,9 +236,10 @@ struct Input {
         fmt->pb = avio;
         fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
         AVDictionary* opts = nullptr;
-        av_dict_set(&opts, "format_whitelist", kFormats, 0);
+        av_dict_set(&opts, "format_whitelist", image_only ? kImageFormats : kFormats, 0);
         av_dict_set(&opts, "protocol_whitelist", "", 0);
-        int e = avformat_open_input(&fmt, nullptr, nullptr, &opts);
+        const AVInputFormat* hint = image_only ? jpeg_format_hint(data, n) : nullptr;
+        int e = avformat_open_input(&fmt, nullptr, hint, &opts);
         av_dict_free(&opts);
         if (e < 0) {
             fmt = nullptr;   /* freed by a failed open */
@@ -460,7 +489,7 @@ int decode_image_impl(const uint8_t* data, size_t n, int64_t max_pixels, Out* ou
     if (!why) why = &w;
     if (!data || n == 0) { *why = "empty"; return RAD_E_INVAL; }
     Input in;
-    RAD_TRY(in.open(data, n, true, why, max_pixels));
+    RAD_TRY(in.open(data, n, true, why, max_pixels, /*image_only=*/true));
     const AVCodecParameters* cp = in.fmt->streams[in.stream]->codecpar;
     const int hw = in.still ? in.still_w : cp->width, hh = in.still ? in.still_h : cp->height;
     if (hw <= 0 || hh <= 0) { *why = "the image has no size"; return RAD_E_INVAL; }
@@ -513,7 +542,7 @@ int encode_image(const uint8_t* px, int32_t w, int32_t h, int32_t ch, const std:
                  int32_t quality, std::vector<uint8_t>* out, std::string* why) {
     std::string wy;
     if (!why) why = &wy;
-    if (!px || w <= 0 || h <= 0 || (ch != 3 && ch != 4) || !out) {
+    if (!px || w <= 0 || h <= 0 || (ch != 1 && ch != 3 && ch != 4) || !out) {
         *why = "no picture to encode";
         return RAD_E_INVAL;
     }
@@ -521,7 +550,7 @@ int encode_image(const uint8_t* px, int32_t w, int32_t h, int32_t ch, const std:
     AVPixelFormat pf = AV_PIX_FMT_NONE;
     if (format == "png") {
         codec = avcodec_find_encoder(AV_CODEC_ID_PNG);
-        pf = ch == 4 ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
+        pf = ch == 4 ? AV_PIX_FMT_RGBA : ch == 1 ? AV_PIX_FMT_GRAY8 : AV_PIX_FMT_RGB24;
     } else if (format == "jpeg") {
         if (ch == 4) { *why = "jpeg carries no alpha"; return RAD_E_INVAL; }
         codec = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
@@ -574,7 +603,8 @@ int encode_image(const uint8_t* px, int32_t w, int32_t h, int32_t ch, const std:
         fr->width = w;
         fr->height = h;
         if (av_frame_get_buffer(fr, 0) < 0) { fail("out of memory", RAD_E_NOMEM); break; }
-        const AVPixelFormat src = ch == 4 ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
+        const AVPixelFormat src = ch == 4 ? AV_PIX_FMT_RGBA : ch == 1 ? AV_PIX_FMT_GRAY8
+                                                                        : AV_PIX_FMT_RGB24;
         sws = sws_getContext(w, h, src, w, h, pf, SWS_BILINEAR | SWS_ACCURATE_RND, nullptr,
                              nullptr, nullptr);
         if (!sws) { fail("no colour conversion to the encoder's format", RAD_E_UNSUPPORTED); break; }

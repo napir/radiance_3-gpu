@@ -671,7 +671,7 @@ extern "C" int gen_shape_row_topk(const RadParam* p, int n_p, int operand, RadOp
     const int64_t M = PI("M"), N = PI("N"), R = PI("R");
     if (R > 32) return RAD_E_UNSUPPORTED;
     const uint32_t D = DT("dtype");
-    GEN_RET(opd(D, M, N), opd(kI32, M, R), opd(kF32, M, R), opd(kF32, M, R, 2));
+    GEN_RET(opd(D, M, N), opd(kI32, M, R), opd(kF32, M, R), opd(kF32, M, R, 2), opd_none());
 }
 
 extern "C" int gen_shape_row_topk_merge(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
@@ -805,9 +805,11 @@ extern "C" int gen_shape_qk_norm_rope_gate(const RadParam* p, int n_p, int opera
                                            RadOpdDesc* out) {
     const int64_t M = PI("M"), hd = PI("head_dim"), nq = PI("n_head");
     const int64_t nkv = PI("n_head_kv"), rot = PI("rot");
+    const bool no_norm = PID("no_norm", 0) != 0;
     const uint32_t Q = DT("q_dtype"), CS = PI("cs_f32") ? kF32 : kBF16;
     GEN_RET(nq ? opd(Q, M, nq * 2 * hd) : opd_none(), opd(Q, M, nkv * hd), opd(CS, M, rot),
-            opd_idx(M, 0, M), nq ? opd(kF32, hd) : opd_none(), opd(kF32, hd),
+            opd_idx(M, 0, M), (!no_norm && nq) ? opd(kF32, hd) : opd_none(),
+            no_norm ? opd_none() : opd(kF32, hd),
             nq ? opd(Q, M, nq * hd) : opd_none(), opd(Q, M, nkv * hd), opd_none());
 }
 
@@ -893,6 +895,16 @@ extern "C" int gen_shape_router_sigmoid_topk_scatter(const RadParam* p, int n_p,
     const uint32_t D = DT("dtype");
     GEN_RET(opd(D, M, ne), opd(kF32, ne), opd_idx(M, k, ne), opd(D, M, k), opd(kI32, M * k),
             opd(kI32, nl + 1), opd(kI32, nl), opd(kBF16, M, 1), opd(kI32, M * k));
+}
+
+extern "C" int gen_shape_router_sigmoid_group_topk_scatter(const RadParam* p, int n_p, int operand,
+                                                           RadOpdDesc* out) {
+    const int64_t ne = PI("n_expert"), k = PI("top_k");
+    const int64_t ng = PI("n_group"), kg = PI("topk_group");
+    if (ne <= 0 || ne > 512 || k <= 0 || ng <= 0 || ng > 32 || ne % ng || ne / ng < 2 || kg <= 0 ||
+        kg > ng || k > kg * (ne / ng))
+        return RAD_E_UNSUPPORTED;
+    return gen_shape_router_sigmoid_topk_scatter(p, n_p, operand, out);
 }
 
 extern "C" int gen_shape_router_ernie_topk_scatter(const RadParam* p, int n_p, int operand,

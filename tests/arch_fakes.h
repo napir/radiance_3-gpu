@@ -93,6 +93,7 @@ struct RecJoin  { size_t at = 0; int from = 0, to = 0; };
 using namespace rad_fake;
 
 struct RadBuilder {
+    bool (*same_bf16)(const char*, const char*, int64_t, int64_t) = nullptr;
     rad_buf    score_hidden = 0;   /* rad_declare_scores */
     rad_weight score_table = 0;
     std::vector<RecWeight> weights;
@@ -154,6 +155,12 @@ struct RadBuilder {
     /* The image generator's declaration (rad_declare_generator), if any. */
     RadGeneratorDecl generator{};
     std::string      generator_name;
+    /* The image filter's declaration (rad_declare_image_filter), if any. */
+    RadImageFilterDecl filter{};
+    std::string        filter_name;
+    /* rad_gen_recommend's steps and guidance; steps 0 when not called. */
+    int64_t rec_steps[2] = { 0, 0 };
+    double  rec_cfg[2] = { -1.0, -1.0 };
 
     /* Adapter key names (rad_lora_root, rad_lora_alias): (native, spellings), and each alias as
      * (native, from, to, from_lo, from_hi, to_lo). Runtime targets (rad_lora_source_targeted):
@@ -166,6 +173,8 @@ struct RadBuilder {
     /* What rad_weight_encoding answers: the first entry whose key the source name contains. Empty
      * means no model, so every weight is plain in its declared dtype. */
     std::vector<std::pair<std::string, RadEncoding>> encs;
+    /* As rad-convert: rad_weight_encoding answers RAD_E_NOTFOUND for a name with no map yet. */
+    bool encs_after_map = false;
     std::map<std::string, std::vector<int64_t>> shapes;  /* optional unsharded shapes by exact name */
 
     const RecOp* op_of(rad_op h) const { return h ? &ops[h - 1] : nullptr; }
@@ -184,6 +193,7 @@ struct StageRec {
 struct RadCtx {
     RadBuilder*     b     = nullptr;
     const RadBatch* batch = nullptr;
+    const RadVideoGenCont* vgen_cont = nullptr;   /* what rad_video_gen_cont answers */
     int             rank  = 0;
     int             world = 1;
     int             slot_base = 0;   /* the engine's RadBuildCtx::slot_base: slot_base + rank is its
@@ -216,8 +226,18 @@ extern "C" rad_weight rad_decl_weight(RadBuilder* b, const char* name, const Rad
     return (rad_weight)b->weights.size();
 }
 
+extern "C" int rad_same_bf16_matrix(RadBuilder* b, const char* lhs, const char* rhs,
+                                    int64_t rows, int64_t cols) {
+    return b->same_bf16 && b->same_bf16(lhs, rhs, rows, cols);
+}
+
 extern "C" int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape,
                                    uint32_t* rank) {
+    if (b->encs_after_map && source) {
+        bool mapped = false;
+        for (const RecMap& mp : b->maps) mapped = mapped || mp.declared == source;
+        if (!mapped) return RAD_E_NOTFOUND;
+    }
     for (const auto& [key, e] : b->encs) {
         if (!source || !std::strstr(source, key.c_str())) continue;
         *out = e;
@@ -399,6 +419,25 @@ extern "C" int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d) {
     if (!b || !d || !d->image_out || b->logits || b->pooled) return RAD_E_INVAL;
     b->generator = *d;
     b->generator_name = d->name ? d->name : "";
+    return RAD_OK;
+}
+
+/* An image filter's declaration, recorded whole; it too excludes logits. */
+extern "C" int rad_declare_image_filter(RadBuilder* b, const RadImageFilterDecl* d) {
+    if (!b || !d || !d->image_out || b->logits || b->pooled) return RAD_E_INVAL;
+    b->filter = *d;
+    b->filter_name = d->name ? d->name : "";
+    return RAD_OK;
+}
+
+/* Recorded: a generator's recommended ranges. */
+extern "C" int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps,
+                                 double min_cfg, double max_cfg) {
+    if (!b || min_steps < 1 || max_steps < min_steps || max_cfg < min_cfg) return RAD_E_INVAL;
+    b->rec_steps[0] = min_steps;
+    b->rec_steps[1] = max_steps;
+    b->rec_cfg[0] = min_cfg;
+    b->rec_cfg[1] = max_cfg;
     return RAD_OK;
 }
 
@@ -686,6 +725,7 @@ extern "C" int rad_step_fail(RadCtx* c, const char* what) {
     return RAD_E_SHAPE;
 }
 extern "C" const RadBatch* rad_batch(RadCtx* c)      { return c->batch; }
+extern "C" const RadVideoGenCont* rad_video_gen_cont(RadCtx* c) { return c->vgen_cont; }
 extern "C" int             rad_rank(RadCtx* c)       { return c->rank; }
 /* slot_base + rank, the engine's own rad_slot: a second engine in this process addresses its
  * Model slot. Every other test leaves slot_base zero, so its slot is its rank. */
@@ -1182,6 +1222,46 @@ std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const 
             }
             for (rad_buf h : wr) last_write[h] = pos;
         }
+    }
+    return bad;
+}
+
+/* The declared transients no issue of these passes writes, by name.
+ *
+ * lint_step cannot carry this: its cases look at what the issues DO, and most tests here hand-write
+ * a step that issues a subset of what the plugin declares, so "never written" is the normal case
+ * rather than a fault. A plugin whose real step() is under test is different -- there every declared
+ * transient should be written, and one that is not means the declaration and the issue disagree.
+ * That is how a boundary head's chain plane survived: the declaration named it, step() issued an
+ * older chain that wrote a different buffer, and the add then read the convolution's output where
+ * the reference's reads the block's input.
+ *
+ * An input buffer the caller fills and anything live over the whole program are excluded, as they
+ * are meant to have no write here. */
+std::vector<std::string> lint_unissued(const RadBuilder& b,
+                                       const std::vector<const RadCtx*>& passes) {
+    std::vector<std::string> bad;
+    const std::vector<Live> L = liveness(b);
+    std::vector<char> written(b.bufs.size() + 1, 0);
+    for (const RadCtx* c : passes) {
+        for (const RecIssue& is : c->issues) {
+            /* The operands THIS issue passed, not the op's declared ones: an issue that hands a
+             * different buffer than the declaration names is exactly the fault being looked for. */
+            for (const RadOperand& od : is.opd) {
+                if (od.kind != RAD_OPK_BUF) continue;
+                if (od.handle >= 1 && od.handle < (rad_buf)written.size()) {
+                    const RadBufDecl& d = b.bufs[od.handle - 1].d;
+                    if (d.kind == RAD_BUF_TRANSIENT || d.kind == 0) written[od.handle] = 1;
+                }
+            }
+        }
+        for (const auto& cp : c->copies)
+            if (cp.second >= 1 && cp.second < (rad_buf)written.size()) written[cp.second] = 1;
+    }
+    for (size_t i = 1; i <= b.bufs.size(); ++i) {
+        const rad_buf h = (rad_buf)i;
+        if (!L[h].transient || !L[h].planned || written[h]) continue;
+        bad.push_back(b.bufs[i - 1].name);
     }
     return bad;
 }

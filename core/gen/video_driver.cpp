@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 
 namespace rad {
 namespace gen {
@@ -142,11 +143,35 @@ VideoSchedule video_schedule(const RadVideoGenDecl& d, int32_t steps, int64_t vi
 /* ================================================================== sizing */
 namespace {
 
-/* The segment boundaries a step with references may have: text, keyframes, a segment or two a
- * reference at nine pictures, three videos and three soundtracks, the two latents, the end. */
-constexpr int64_t kSegCap = 64;
+/* The segment boundaries a step with references may have: text (split by picture and 2 fps video
+ * vision blocks), keyframes, references, the two latents, and the end. */
+constexpr int64_t kSegCap = 128;
 /* An encode pass's geometry, rad_arch_encode_geom's int32s at most. */
 constexpr int64_t kEncGeomCap = 32;
+/* Continuation blend weight table capacity in f32s: {0.0, 2.0} plus (w, 1-w) pairs for video
+ * overlap frames and audio overlap segments. */
+constexpr int64_t kContWeightsCap = 256;
+constexpr double kPi = 3.14159265358979323846;
+
+/* Round-half-to-even integer division (num / den), matching video_shape's exact audio rounding. */
+int64_t round_half_even_ratio(int64_t num, int64_t den) {
+    int64_t q = num / den;
+    const int64_t r2 = 2 * (num % den);
+    if (r2 > den || (r2 == den && (q & 1))) ++q;
+    return q;
+}
+
+int32_t audio_latents_of(const RadVideoGenDecl& d, int64_t frames) {
+    if (d.audio_channels <= 0 || d.fps_num <= 0) return 0;
+    return (int32_t)round_half_even_ratio(frames * d.fps_den * d.audio_rate, d.fps_num);
+}
+
+int64_t exact_audio_samples(const RadVideoGenDecl& d, int64_t frames) {
+    if (d.audio_channels <= 0 || d.fps_num <= 0 || d.fps_den <= 0 || frames <= 0 ||
+        d.sample_rate <= 0)
+        return 0;
+    return round_half_even_ratio(frames * d.fps_den * d.sample_rate, d.fps_num);
+}
 
 /* Region offsets and sizes, in the enum's order (video_driver.h), and the total; shared by the
  * allocation and the VRAM budget. `ep` and `pd` are the vision tower's patches a pass and patch
@@ -183,6 +208,7 @@ int64_t carve_video(const RadVideoGenDecl& d, int64_t max_tok, int64_t ep, int64
         kEncGeomCap * 4,         /* R_ENCG */
         d.image_cond ? d.max_area * 3 * 2 : 0,   /* R_IMG: a first frame, bf16 */
         8 * 4,                   /* R_GUIDE */
+        kContWeightsCap * 4,     /* R_CONTW: rolling-window overlap blend weights */
     };
     return carve_regions(want, bytes, n);
 }
@@ -219,6 +245,7 @@ int VideoDriver::init(const Program& prog, PositionsFn positions,
     fini();
     if (!prog.is_video_generator()) return RAD_E_STATE;
     decl_  = prog.video_gen;
+    long_  = prog.video_long;
     rungs_ = prog.vgen_str.rungs;
     decl_.rungs = rungs_.empty() ? nullptr : rungs_.data();
     name_  = prog.vgen_str.name;
@@ -261,7 +288,7 @@ int VideoDriver::init(const Program& prog, PositionsFn positions,
                 (long long)frames_bytes_, (long long)audio_bytes_);
         return RAD_E_NOMEM;
     }
-    vout_.assign(ranks_.size(), RadVideoGenBatch{});
+    vout_.assign(ranks_.size(), VideoGenPass{});
     init_lanes(decl_.max_lanes);
     return RAD_OK;
 }
@@ -310,21 +337,32 @@ int32_t VideoDriver::predicted_chunks(double log_seconds, std::string* note) con
     return (int32_t)n;
 }
 
-/* The encode passes and the reference table (RadVideoGenBatch::ref_tab) of a request's media, in
- * the order of `refs`. A video's soundtrack is in the video's row and encoded under its number.
- * The latent counts are rad_arch_encode_geom's, which refuses here the media an encode pass would
- * fail the engine on. */
-int VideoDriver::plan_refs(Job& j, const VideoRequest& r, int32_t frames, std::string* why) const {
+/* The encode passes and the reference table (RadVideoGenBatch::ref_tab) of window `win_idx`'s
+ * media, in the order of `refs`. For multi-window rolling continuation:
+ *   - reference media (IMAGE / VIDEO / VIDEO_AUDIO / AUDIO) stay in ref_tab on every window and
+ *     are encoded once before window 0;
+ *   - first_frame is pinned on window 0 only; last_frame is pinned on the final window only;
+ *   - windows > 0 prepend a frame-0 continuation keyframe carrying the previous window's tail
+ *     latents directly in latent space (read from the lane's continuation buffers, not encoded);
+ *   - guide_audio is sliced onto each window's frame range and encoded per window. */
+int VideoDriver::plan_refs(Job& j, const VideoRequest& r, int32_t frames, int32_t win_idx,
+                           std::string* why) const {
     const RadVideoGenDecl& d = decl_;
     auto no = [&](const std::string& w) {
         if (why) *why = w;
         return RAD_E_INVAL;
     };
+    const bool multi = j.windows.size() > 1;
+    const bool is_first_win = win_idx == 0;
+    const bool is_last_win = !multi || win_idx + 1 == (int32_t)j.windows.size();
     j.ref_tab.clear();
     j.enc_q.clear();
     j.enc_pre = 0;
-    if (r.refs.empty()) return RAD_OK;
-    if (!pack_ || !enc_geom_)
+    j.win_guide_samples.clear();
+    j.win_guide_n = 0;
+    j.win_guide_ch = 0;
+    if (r.refs.empty() && is_first_win) return RAD_OK;
+    if (!pack_ || (!r.refs.empty() && !enc_geom_))
         return no("this model conditions on no reference media");
     int32_t eg[kEncGeomCap];
     auto is_audio = [](const VideoRefMedia& m) {
@@ -332,6 +370,12 @@ int VideoDriver::plan_refs(Job& j, const VideoRequest& r, int32_t frames, std::s
                m.kind == VideoRefMedia::GUIDE_AUDIO;
     };
     /* A picture's or video's latent frames or a soundtrack's latents, -1 for media refused. */
+    auto latents_for_audio = [&](int64_t n_samples, int32_t ch) -> int64_t {
+        if (d.max_enc_samples <= 0 || n_samples < 1) return -1;
+        const int64_t in[4] = { n_samples, 0, 0, ch };
+        if (enc_geom_(RAD_GEN_PASS_AENCODE, in, eg, kEncGeomCap) < 0) return -1;
+        return eg[12];
+    };
     auto latents = [&](const VideoRefMedia& m) -> int64_t {
         const bool audio = is_audio(m);
         if (audio ? d.max_enc_samples <= 0 : d.max_enc_side <= 0) return -1;
@@ -357,30 +401,90 @@ int VideoDriver::plan_refs(Job& j, const VideoRequest& r, int32_t frames, std::s
     };
     std::vector<int32_t> keys, guide;
     j.ref_tab.assign(2, 0);
+
+    /* Rolling-window continuation keyframe at frame 0 for windows > 0. */
+    int32_t cont_ov_frames = 0;
+    if (!is_first_win) {
+        const int32_t ov_c = j.windows[(size_t)win_idx].overlap_chunks;
+        const int32_t ov_lat = (int32_t)(d.latents_per_chunk * ov_c + d.latents_tail);
+        cont_ov_frames = (int32_t)(d.frames_per_chunk * ov_c + d.frames_tail);
+        const VideoShape prev_s =
+            video_shape(d, r.width, r.height, j.windows[(size_t)win_idx - 1].n_chunks);
+        const int64_t prev_step_f =
+            (int64_t)j.windows[(size_t)win_idx - 1].emit_chunks * d.frames_per_chunk;
+        const int32_t ov_aud = d.audio_channels > 0
+            ? std::max<int32_t>(0, prev_s.n_audio - audio_latents_of(d, prev_step_f)) : 0;
+        keys.insert(keys.end(), { 0, ov_lat, ov_aud });
+    }
+
+    const int32_t win_f0 = multi ? j.windows[(size_t)win_idx].start_chunk * (int32_t)d.frames_per_chunk
+                                 : 0;
+    const int32_t total_f = multi ? j.total_frames : frames;
+    bool seen_guide = false;
+    int32_t user_kf_slot = 0;
     for (size_t i = 0; i < r.refs.size(); ++i) {
         const VideoRefMedia& m = r.refs[i];
         if (m.kind == VideoRefMedia::VIDEO_AUDIO) continue;
+        if (m.kind == VideoRefMedia::GUIDE_AUDIO) {
+            if (seen_guide) return no("a request carries one song guide");
+            seen_guide = true;
+            if (d.max_enc_samples <= 0 || m.enc_samples.empty()) return refused(m);
+            const double per_frame = (double)d.audio_rate * (double)d.fps_den / (double)d.fps_num;
+            if (m.frame < 0 || m.frame >= total_f)
+                return no("'" + m.name + "' starts at frame " + std::to_string(m.frame) +
+                          ", outside the video's " + std::to_string(total_f) + " frames");
+            if (!multi) {
+                const int64_t t = latents(m);
+                if (t < 1) return refused(m);
+                const double room = std::floor((double)j.geom.n_audio - per_frame * m.frame);
+                if (room < 1.0)
+                    return no("'" + m.name + "' starts at frame " + std::to_string(m.frame) +
+                              ", outside the video's " + std::to_string(frames) + " frames");
+                j.enc_q.push_back({ RAD_ENC_GUIDE, 1, (int32_t)i });
+                guide = { m.frame, 0, (int32_t)std::min<double>((double)t, room) };
+                continue;
+            }
+            /* Multi-window: slice the song guide onto [win_f0, win_f0 + frames). */
+            const int32_t win_f1 = win_f0 + frames;
+            if (m.frame >= win_f1) continue;
+            const double spf = (double)d.sample_rate * (double)d.fps_den / (double)d.fps_num;
+            const int32_t local_f = m.frame >= win_f0 ? (m.frame - win_f0) : 0;
+            const int64_t src_off = m.frame >= win_f0
+                ? 0 : (int64_t)std::llround((double)(win_f0 - m.frame) * spf);
+            if (src_off >= m.enc_n) continue;
+            const int64_t need = (int64_t)std::ceil((double)(frames - local_f) * spf);
+            const int64_t slice_n =
+                std::min<int64_t>({ m.enc_n - src_off, std::max<int64_t>(1, need),
+                                    d.max_enc_samples });
+            const int64_t t = latents_for_audio(slice_n, m.enc_channels);
+            if (t < 1) return refused(m);
+            const double room = std::floor((double)j.geom.n_audio - per_frame * local_f);
+            if (room < 1.0) continue;
+            j.win_guide_ch = m.enc_channels;
+            j.win_guide_n = slice_n;
+            j.win_guide_samples.resize((size_t)(slice_n * m.enc_channels));
+            for (int32_t c = 0; c < m.enc_channels; ++c)
+                std::memcpy(j.win_guide_samples.data() + (size_t)c * (size_t)slice_n,
+                            m.enc_samples.data() + (size_t)c * (size_t)m.enc_n + (size_t)src_off,
+                            (size_t)slice_n * sizeof(float));
+            j.enc_q.push_back({ RAD_ENC_GUIDE, 1, (int32_t)i });
+            guide = { local_f, 0, (int32_t)std::min<double>((double)t, room) };
+            /* Avoid overlapping continuation audio and guide_audio on the same timestamps. */
+            if (!is_first_win && !keys.empty() && local_f < cont_ov_frames) {
+                const int32_t keep_a = local_f == 0 ? 0 : (int32_t)std::floor(per_frame * local_f);
+                keys[2] = std::min(keys[2], keep_a);
+            }
+            continue;
+        }
         const int64_t t = latents(m);
         int32_t lh = 0, lw = 0;
         if (t < 1 || (!is_audio(m) && !grid(m, &lh, &lw))) return refused(m);
-        if (m.kind == VideoRefMedia::GUIDE_AUDIO) {
-            /* ComfyUI's MiniMaxH3AddGuide: the song's latents from its frame on, cut where the
-             * video's soundtrack ends. The streams share one clock, audio_rate / fps soundtrack
-             * latents a frame, in ComfyUI's double arithmetic. */
-            const double per_frame = (double)d.audio_rate * (double)d.fps_den / (double)d.fps_num;
-            const double room = std::floor((double)j.geom.n_audio - per_frame * m.frame);
-            if (m.frame < 0 || m.frame >= frames || room < 1.0)
-                return no("'" + m.name + "' starts at frame " + std::to_string(m.frame) +
-                          ", outside the video's " + std::to_string(frames) + " frames");
-            if (!guide.empty()) return no("a request carries one song guide");
-            j.enc_q.push_back({ RAD_ENC_GUIDE, 1, (int32_t)i });
-            guide = { m.frame, 0, (int32_t)std::min<double>((double)t, room) };
-            continue;
-        }
         if (m.kind == VideoRefMedia::FIRST_FRAME || m.kind == VideoRefMedia::LAST_FRAME) {
             if (lh != j.geom.lat_h || lw != j.geom.lat_w)
                 return no("'" + m.name + "' is not the video's size");
-            const int32_t n = (int32_t)keys.size() / 3 + 1;
+            const bool active = m.kind == VideoRefMedia::FIRST_FRAME ? is_first_win : is_last_win;
+            if (!active) continue;
+            const int32_t n = ++user_kf_slot;
             j.enc_q.push_back({ RAD_ENC_KEYFRAME, n, (int32_t)i });
             keys.insert(keys.end(), { m.kind == VideoRefMedia::FIRST_FRAME ? 0 : frames - 1,
                                       (int32_t)t, 0 });
@@ -402,13 +506,13 @@ int VideoDriver::plan_refs(Job& j, const VideoRequest& r, int32_t frames, std::s
                 const int64_t at = latents(a);
                 if (at < 1) return refused(a);
                 sound = (int32_t)at;
-                j.enc_q.push_back({ RAD_ENC_VAUDIO, m.index, (int32_t)k });
+                if (is_first_win) j.enc_q.push_back({ RAD_ENC_VAUDIO, m.index, (int32_t)k });
             }
         }
         if (m.index < 1 || m.index > cap)
             return no("'" + m.name + "' is reference " + std::to_string(m.index) + " of its kind "
                       "and this model takes " + std::to_string(cap));
-        j.enc_q.push_back({ enc, m.index, (int32_t)i });
+        if (is_first_win) j.enc_q.push_back({ enc, m.index, (int32_t)i });
         ++j.ref_tab[0];
         j.ref_tab.insert(j.ref_tab.end(),
                          { kind, m.index, lh, lw, kind == RAD_VREF_AUDIO ? 0 : (int32_t)t,
@@ -419,16 +523,38 @@ int VideoDriver::plan_refs(Job& j, const VideoRequest& r, int32_t frames, std::s
     j.ref_tab[1] = (int32_t)keys.size() / 3;
     j.ref_tab.insert(j.ref_tab.end(), keys.begin(), keys.end());
     j.enc_pre = j.enc_q.size();
-    /* The prompt's vision pads: each picture's tokens, which ComfyUI modulates as video. */
+    /* The prompt's vision pads: each picture's tokens, and each temporal block of a video
+     * (including its flanking vision markers, leaving `<T.T seconds>` timestamp text as text),
+     * which ComfyUI modulates as video (modality 0). */
     const size_t at = j.ref_tab.size();
     j.ref_tab.push_back(0);
     if (r.media)
         for (const mm::Placed& pl : r.media->items) {
-            if (!pl.item || pl.item->kind != mm::Kind::Image) continue;
-            const int64_t n = (int64_t)pl.item->expand.size();
-            if (pl.tok < 0 || n < 1 || pl.tok + n > j.geom.n_text) continue;
-            ++j.ref_tab[at];
-            j.ref_tab.insert(j.ref_tab.end(), { pl.tok, (int32_t)n });
+            if (!pl.item) continue;
+            if (pl.item->kind == mm::Kind::Image) {
+                const int64_t n = (int64_t)pl.item->expand.size();
+                if (pl.tok < 0 || n < 1 || pl.tok + n > j.geom.n_text) continue;
+                ++j.ref_tab[at];
+                j.ref_tab.insert(j.ref_tab.end(), { pl.tok, (int32_t)n });
+            } else if (pl.item->kind == mm::Kind::Video) {
+                if (!pl.item->seg_at.empty() && pl.item->seg_rows > 0) {
+                    const int64_t esz = (int64_t)pl.item->expand.size();
+                    for (int32_t off : pl.item->seg_at) {
+                        const int64_t s0 = std::max<int64_t>(0, (int64_t)off - 1);
+                        const int64_t s1 = std::min<int64_t>(esz, (int64_t)off + pl.item->seg_rows + 1);
+                        const int64_t start = (int64_t)pl.tok + s0;
+                        const int64_t len = s1 - s0;
+                        if (start < 0 || len < 1 || start + len > j.geom.n_text) continue;
+                        ++j.ref_tab[at];
+                        j.ref_tab.insert(j.ref_tab.end(), { (int32_t)start, (int32_t)len });
+                    }
+                } else {
+                    const int64_t n = (int64_t)pl.item->expand.size();
+                    if (pl.tok < 0 || n < 1 || pl.tok + n > j.geom.n_text) continue;
+                    ++j.ref_tab[at];
+                    j.ref_tab.insert(j.ref_tab.end(), { pl.tok, (int32_t)n });
+                }
+            }
         }
     return RAD_OK;
 }
@@ -494,16 +620,15 @@ int VideoDriver::plan_small_keys(Job& j, const VideoRequest& r, std::string* why
     return RAD_OK;
 }
 
-/* The request's shape at `chunks` long: its geometry, rows and positions, its schedule, the
- * upscale's split and what its ticket says it makes. Run at submit, and again for a request whose
- * length the model predicts once its VCOND pass has written the prediction. */
-int VideoDriver::shape_job(Job& j, const VideoRequest& r, int32_t chunks, int32_t steps,
-                           std::string* why) {
+/* Window `win_idx`'s shape: geometry, rows, positions, packed refs, schedule and upscale split. */
+int VideoDriver::shape_window(Job& j, const VideoRequest& r, int32_t win_idx, int32_t steps,
+                              bool update_ticket, std::string* why) {
     const RadVideoGenDecl& d = decl_;
     auto no = [&](const std::string& w) {
         if (why) *why = w;
         return RAD_E_INVAL;
     };
+    const int32_t chunks = j.windows[(size_t)win_idx].n_chunks;
     const int64_t T = (int64_t)r.tokens.size();
     const VideoShape s = video_shape(d, r.width, r.height, chunks);
     j.geom.n_text = (int32_t)(d.step_text_rows > 0 ? d.step_text_rows : T);
@@ -525,12 +650,15 @@ int VideoDriver::shape_job(Job& j, const VideoRequest& r, int32_t chunks, int32_
     j.pos.assign((size_t)(3 * nr), 0.0f);
     if (positions_(RAD_VPOS_STEP, &j.geom, j.pos.data(), nr) != nr)
         return no("the model could not lay this video out");
-    RAD_TRY(plan_refs(j, r, s.frames, why));
+    RAD_TRY(plan_refs(j, r, s.frames, win_idx, why));
     j.pack = Pack{};
     j.pack_small = Pack{};
     if (!j.ref_tab.empty()) RAD_TRY(lay_out(j.geom, j.ref_tab, &j.pack, why));
-    /* The schedule follows the upscale's split, which needs the small size first. */
-    const bool upscaling = r.upscale > 1.0;
+    /* The schedule follows the upscale's split, which needs the small size first. A continuation
+     * window runs at the full size throughout: its small steps could only be conditioned on the
+     * previous window's small latents, which the refine moves away from the final ones the
+     * overlap holds, so its own frames would cut from the overlap's. */
+    const bool upscaling = r.upscale > 1.0 && win_idx == 0;
     const bool own_refine = upscaling && d.n_refine_rungs > 0;
     int64_t first_tokens = s.video_rows;
     if (upscaling) {
@@ -543,6 +671,8 @@ int VideoDriver::shape_job(Job& j, const VideoRequest& r, int32_t chunks, int32_
     int32_t first_w = r.width, first_h = r.height;
     int32_t tk_small_w = 0, tk_small_h = 0, tk_refine = 0;
     bool has_upscale_ticket = false;
+    j.split = 0;
+    j.factor = 0.0f;
     if (upscaling) {
         if (!(d.upscale_max > 1.0)) return no("this model has no latent upscaler");
         if (d.upscale_exact) {
@@ -606,17 +736,150 @@ int VideoDriver::shape_job(Job& j, const VideoRequest& r, int32_t chunks, int32_
                       std::to_string(first_h) + " RGB");
     }
     j.n_chunks = chunks;
+    j.emit_chunks = j.windows[(size_t)win_idx].emit_chunks;
     j.n_samples = d.audio_channels > 0 ? (int64_t)s.n_audio * (d.sample_rate / d.audio_rate) : 0;
-    VideoTicket& t = *r.ticket;
-    if (has_upscale_ticket) {
-        t.small_width.store(tk_small_w, std::memory_order_release);
-        t.small_height.store(tk_small_h, std::memory_order_release);
-        t.refine.store(tk_refine, std::memory_order_release);
+    if (update_ticket) {
+        VideoTicket& t = *r.ticket;
+        if (has_upscale_ticket) {
+            t.small_width.store(tk_small_w, std::memory_order_release);
+            t.small_height.store(tk_small_h, std::memory_order_release);
+            t.refine.store(tk_refine, std::memory_order_release);
+        }
+        t.frames.store(s.frames, std::memory_order_release);
+        t.steps.store(j.sched.steps, std::memory_order_release);
+        t.windows.store(1, std::memory_order_release);
+        t.rows.store(j.pack.rows > 0 ? j.pack.rows : j.rows, std::memory_order_release);
     }
-    t.frames.store(s.frames, std::memory_order_release);
-    t.steps.store(j.sched.steps, std::memory_order_release);
-    t.rows.store(j.pack.rows > 0 ? j.pack.rows : j.rows, std::memory_order_release);
     return RAD_OK;
+}
+
+/* Partition total_chunks > max_chunks into overlapping rolling windows of [min_chunks, win_cap],
+ * shrinking win_cap if needed so every window's packed sequence (including overlap + refs) fits
+ * max_tok_, and preferring chunk advances that land on exact integer audio-latent boundaries. */
+int VideoDriver::plan_windows(Job& j, const VideoRequest& r, int32_t total_chunks, int32_t steps,
+                              std::string* why) {
+    const RadVideoGenDecl& d = decl_;
+    auto no = [&](const std::string& w) {
+        if (why) *why = w;
+        return RAD_E_INVAL;
+    };
+    if (!pack_) return no("this model does not support rolling-window continuation");
+    const int32_t min_c = (int32_t)d.min_chunks, max_c = (int32_t)d.max_chunks;
+    const int32_t ov = long_.long_overlap_chunks > 0
+        ? long_.long_overlap_chunks : std::min<int32_t>(2, max_c - 1);
+    if (ov < 1 || ov >= max_c) return no("invalid rolling-window overlap");
+
+    int32_t align_c = 1;
+    if (d.audio_channels > 0 && d.fps_num > 0) {
+        const int64_t g = std::gcd<int64_t>(d.frames_per_chunk * d.fps_den * d.audio_rate,
+                                            d.fps_num);
+        if (g > 0) align_c = (int32_t)(d.fps_num / g);
+    }
+
+    auto round_up = [](int32_t v, int32_t a) { return v <= 0 ? 0 : ((v + a - 1) / a) * a; };
+    auto round_dn = [](int32_t v, int32_t a) { return v < 0 ? -1 : (v / a) * a; };
+
+    auto partition_for = [&](int32_t win_cap, std::vector<Job::Window>* out) -> bool {
+        out->clear();
+        const int32_t max_step = win_cap - ov;
+        if (max_step < 1) return false;
+        const int32_t k_min = std::max<int32_t>(2, (total_chunks - ov + max_step - 1) / max_step);
+        for (const int32_t a : { align_c, 1 }) {
+            const int32_t lo_s = round_up(std::max<int32_t>(1, min_c - ov), a);
+            const int32_t hi_s = round_dn(max_step, a);
+            if (lo_s <= 0 || lo_s > hi_s) continue;
+            for (int32_t K = k_min; K <= total_chunks; ++K) {
+                const int32_t lo_sum = round_up(std::max((K - 1) * lo_s, total_chunks - win_cap), a);
+                const int32_t hi_sum = round_dn(std::min((K - 1) * hi_s, total_chunks - min_c), a);
+                if (lo_sum > hi_sum) continue;
+                const int32_t ideal = ((int32_t)std::llround((double)(K - 1) *
+                                                             (total_chunks - ov) / (double)K / a)) * a;
+                const int32_t sum_s = std::max(lo_sum, std::min(ideal, hi_sum));
+                const int32_t units = sum_s / a;
+                const int32_t q = units / (K - 1), rem = units % (K - 1);
+                int32_t cur = 0;
+                for (int32_t i = 0; i < K - 1; ++i) {
+                    const int32_t st = (q + (i < rem ? 1 : 0)) * a;
+                    out->push_back({ cur, st + ov, i == 0 ? 0 : ov, st });
+                    cur += st;
+                }
+                const int32_t last_n = total_chunks - cur;
+                out->push_back({ cur, last_n, ov, last_n });
+                return true;
+            }
+        }
+        /* Constrained fallback when total_chunks + ov < 2 * min_c (tiny win_cap). */
+        if (total_chunks < 2 * min_c && min_c <= win_cap) {
+            const int32_t extra_ov = 2 * min_c - total_chunks;
+            if (extra_ov >= ov && extra_ov < min_c) {
+                const int32_t st = total_chunks - min_c;
+                out->push_back({ 0, min_c, 0, st });
+                out->push_back({ st, min_c, extra_ov, min_c });
+                return true;
+            }
+        }
+        return false;
+    };
+
+    j.total_chunks = total_chunks;
+    j.total_frames = (int32_t)(d.frames_per_chunk * total_chunks + d.frames_tail);
+    j.req_steps = steps;
+    std::string last_why;
+    const int32_t min_cap = std::max<int32_t>(min_c, ov + 1);
+    for (int32_t win_cap = max_c; win_cap >= min_cap; --win_cap) {
+        std::vector<Job::Window> cand;
+        if (!partition_for(win_cap, &cand)) continue;
+        j.windows = std::move(cand);
+        int32_t total_steps = 0;
+        int64_t peak_rows = 0;
+        bool ok = true;
+        bool row_overflow = false;
+        for (int32_t w = (int32_t)j.windows.size() - 1; w >= 0; --w) {
+            std::string w_why;
+            if (shape_window(j, r, w, steps, false, &w_why) < 0) {
+                ok = false;
+                last_why = w_why;
+                row_overflow = w_why.find("carries " + std::to_string(max_tok_)) != std::string::npos;
+                break;
+            }
+            total_steps += j.sched.steps;
+            peak_rows = std::max(peak_rows, j.pack.rows > 0 ? j.pack.rows : j.rows);
+        }
+        if (ok) {
+            /* Reverse loop ended on w == 0, so j is already shaped for window 0. */
+            j.win = 0;
+            VideoTicket& t = *r.ticket;
+            if (j.split > 0) {
+                int32_t sw = 0, sh = 0;
+                video_small_size(d, r.width, r.height, r.upscale, &sw, &sh);
+                t.small_width.store(sw, std::memory_order_release);
+                t.small_height.store(sh, std::memory_order_release);
+                t.refine.store(j.sched.steps - j.split, std::memory_order_release);
+            }
+            t.frames.store(j.total_frames, std::memory_order_release);
+            t.steps.store(total_steps, std::memory_order_release);
+            t.windows.store((int32_t)j.windows.size(), std::memory_order_release);
+            t.rows.store(peak_rows, std::memory_order_release);
+            return RAD_OK;
+        }
+        if (!row_overflow) return no(last_why);
+    }
+    return no(last_why.empty() ? "cannot partition rolling windows within pass capacity" : last_why);
+}
+
+/* The request's shape at `chunks` long: single window when chunks <= max_chunks, or rolling
+ * windows when chunks <= max_long_chunks. Run at submit, and again for a request whose length
+ * the model predicts once its VCOND pass has written the prediction. */
+int VideoDriver::shape_job(Job& j, const VideoRequest& r, int32_t chunks, int32_t steps,
+                           std::string* why) {
+    const RadVideoGenDecl& d = decl_;
+    j.req_steps = steps;
+    if (chunks > d.max_chunks) return plan_windows(j, r, chunks, steps, why);
+    j.windows = { { 0, chunks, 0, chunks } };
+    j.win = 0;
+    j.total_chunks = chunks;
+    j.total_frames = (int32_t)(d.frames_per_chunk * chunks + d.frames_tail);
+    return shape_window(j, r, 0, steps, true, why);
 }
 
 int VideoDriver::submit(std::unique_ptr<VideoRequest> r, std::string* why) {
@@ -645,9 +908,10 @@ int VideoDriver::submit(std::unique_ptr<VideoRequest> r, std::string* why) {
             return no("the pictures are " + std::to_string(n_patch) + " patches; this model "
                       "encodes at most " + std::to_string(max_enc_) + " in one pass");
     }
-    if (r->chunks != 0 && (r->chunks < d.min_chunks || r->chunks > d.max_chunks))
+    const int64_t max_chunks = std::max(d.max_chunks, long_.max_long_chunks);
+    if (r->chunks != 0 && (r->chunks < d.min_chunks || r->chunks > max_chunks))
         return no("the length must be " + std::to_string(d.min_chunks) + ".." +
-                  std::to_string(d.max_chunks) + " chunks");
+                  std::to_string(max_chunks) + " chunks");
     const int64_t W = r->width, H = r->height;
     if (W % d.size_multiple || H % d.size_multiple || W < d.min_side || H < d.min_side ||
         W * H > d.max_area || std::max(W, H) > d.max_aspect * std::min(W, H))
@@ -742,8 +1006,9 @@ void VideoDriver::stage_geom(const Job& j, const RadVideoGeom& g0, int64_t rows,
     g[RAD_VGEOM_CHUNK_FRAMES] = (int32_t)decl_.dec_latents;
     g[RAD_VGEOM_CHUNK_H] = g0.lat_h;
     g[RAD_VGEOM_CHUNK_W] = g0.lat_w;
-    g[RAD_VGEOM_CHUNK_FIRST] = chunk == 0;
-    g[RAD_VGEOM_CHUNK_LAST] = chunk == j.n_chunks - 1;
+    g[RAD_VGEOM_CHUNK_FIRST] = (j.win == 0 && chunk == 0) ? 1 : 0;
+    g[RAD_VGEOM_CHUNK_LAST] =
+        (j.win + 1 >= (int32_t)j.windows.size() && chunk == j.emit_chunks - 1) ? 1 : 0;
     g[RAD_VGEOM_PATCH_FRAMES] = (int32_t)decl_.dec_latents;
     g[RAD_VGEOM_PATCH_H] = (int32_t)(g0.lat_h / decl_.patch);
     g[RAD_VGEOM_PATCH_W] = (int32_t)(g0.lat_w / decl_.patch);
@@ -795,7 +1060,7 @@ void VideoDriver::stage_geom(const Job& j, const RadVideoGeom& g0, int64_t rows,
 void VideoDriver::base_batches(const Job& j, const RadVideoGeom& g, int64_t n_tok, int step) {
     for (size_t r = 0; r < ranks_.size(); ++r) {
         RadBatch& B = out_[r];
-        RadVideoGenBatch& V = vout_[r];
+        RadVideoGenBatch& V = vout_[r].v;
         const int ri = (int)r;
         B = RadBatch{};
         B.step = step;
@@ -808,6 +1073,7 @@ void VideoDriver::base_batches(const Job& j, const RadVideoGeom& g, int64_t n_to
         B.positions = dptr<int32_t>(ri, R_POS);
         B.cu_seqlens = dptr<int32_t>(ri, R_CU);
         V = RadVideoGenBatch{};
+        vout_[r].cont = RadVideoGenCont{};
         V.lane = j.lane;
         V.geom = g;
         V.geom_from = j.geom_small;
@@ -841,26 +1107,30 @@ void VideoDriver::base_batches(const Job& j, const RadVideoGeom& g, int64_t n_to
 
 /* ================================================================== the passes */
 const RadBatch* VideoDriver::pick_pass_locked(int step) {
-    /* 1. The decodes of a denoised lane: the soundtrack, then the chunks in order. */
+    /* 1. The decodes of a denoised window: the soundtrack, then the chunks to emit in order. */
     for (auto& jp : jobs_) {
         Job& j = *jp;
         if (!j.admitted || j.failed || j.step < j.sched.steps) continue;
         if (decl_.audio_channels > 0 && !j.audio_done) return build_audio(j, step);
-        if (j.chunk < j.n_chunks) return build_chunk(j, step);
+        if (j.chunk < j.emit_chunks) return build_chunk(j, step);
     }
-    /* 2. The encodes of an admitted request's media, before its prompt. The VAE encoders write to
-     * shared persistent slots (not per-lane), so a younger request with media waits until every
-     * older request with media has finished denoising. */
+    /* 2. The encodes of an admitted request's media, before its prompt (or before a later window
+     * that carries last_frame or a sliced song guide). The VAE encoders write to shared persistent
+     * slots (not per-lane), so a younger request with media waits until every older request with
+     * media has finished denoising its final window. */
     bool enc_busy = false;
     for (auto& jp : jobs_) {
         Job& j = *jp;
         if (!j.admitted || j.failed) continue;
+        const bool still_denoising =
+            j.step < j.sched.steps || j.win + 1 < (int32_t)j.windows.size();
         if (!j.cond_done && j.enc_next < j.enc_pre) {
             if (!enc_busy) return build_encode(j, step);
         }
-        if (!j.enc_q.empty() && j.step < j.sched.steps) enc_busy = true;
+        if ((!j.enc_q.empty() || !j.req->refs.empty()) && still_denoising) enc_busy = true;
     }
-    /* 3. A prompt (once any pre-prompt media encodes for this job are done). */
+    /* 3. A prompt (or tables-only re-conditioning for a continuation window), once pre-window
+     * media encodes are done. */
     for (auto& jp : jobs_) {
         Job& j = *jp;
         if (j.admitted && !j.failed && !j.cond_done && j.enc_next >= j.enc_pre)
@@ -928,9 +1198,11 @@ const RadBatch* VideoDriver::build_cond(Job& j, int step) {
     const RadVideoGeom& g = small_now(j) ? j.geom_small : j.geom;
     stage_geom(j, g, small_now(j) ? j.rows_small : j.rows, 0);
 
-    /* The prompt's pictures for the vision tower, and its M-RoPE in R_ROPE. */
+    /* The prompt's pictures for the vision tower, and its M-RoPE in R_ROPE (skipped on
+     * tables-only continuation VCOND passes, which reuse window 0's prompt rows). */
+    const bool tables_only = j.prompt_done;
     StagedMedia sm;
-    if (j.req->media) {
+    if (j.req->media && !tables_only) {
         const mm::PromptMedia& pm = *j.req->media;
         int32_t* rope = hptr<int32_t>(R_ROPE);
         for (int64_t i = 0; i < T; ++i) {
@@ -950,7 +1222,7 @@ const RadBatch* VideoDriver::build_cond(Job& j, int step) {
     }
     if (upload() < 0) return nullptr;
     base_batches(j, g, T + N, step);
-    if (j.req->media)
+    if (j.req->media && !tables_only)
         for (size_t r = 0; r < ranks_.size(); ++r) {
             RadBatch& B = out_[r];
             const int ri = (int)r;
@@ -971,8 +1243,10 @@ const RadBatch* VideoDriver::build_cond(Job& j, int step) {
         B.gen = RAD_GEN_PASS_VCOND;
         B.n_seq = N > 0 ? 2 : 1;
         B.max_q_len = B.max_q_len_prefill = (int32_t)std::max(T, N);
-        vout_[r].n_neg = (int32_t)N;
-        if (!img.empty()) vout_[r].image = dptr<uint16_t>((int)r, R_IMG);
+        vout_[r].v.n_neg = (int32_t)N;
+        vout_[r].cont.cond_tables_only = tables_only ? 1 : 0;
+        vout_[r].cont.cont_has_cond = j.win > 0 ? 1 : 0;
+        if (!img.empty()) vout_[r].v.image = dptr<uint16_t>((int)r, R_IMG);
     }
     if (j.auto_len) rb_.assign(1, Readback{ decl_.duration_out, 4, duration_host_ });
     pass_.kind = RAD_GEN_PASS_VCOND;
@@ -1036,11 +1310,11 @@ void VideoDriver::stage_sched(const Job& j, int32_t i, bool to_clean) {
     reg_[R_SCHED].used = 16 * 4;
 }
 
-/* The video's noise seed is the request's; the soundtrack's the same with its top bit flipped, so
- * the two streams never coincide. */
+/* The video's noise seed is the request's advanced deterministically per rolling window; the
+ * soundtrack's is the same with its top bit flipped, so the two streams never coincide. */
 void VideoDriver::stage_seed(const Job& j) {
     uint32_t* sd = hptr<uint32_t>(R_SEED);
-    const uint64_t seed = j.req->seed;
+    const uint64_t seed = j.req->seed + (uint64_t)j.win;
     sd[0] = (uint32_t)seed;
     sd[1] = (uint32_t)(seed >> 32);
     sd[2] = (uint32_t)seed;
@@ -1067,9 +1341,60 @@ const RadBatch* VideoDriver::build_step(Job& j, int step) {
     cu[1] = (int32_t)rows;
     reg_[R_CU].used = 2 * 4;
     stage_geom(j, g, plain, 0, pack);
+    /* Final step of a continuation window: stage raised-cosine blend weights for the overlap. */
+    int32_t blend_v = 0, blend_a = 0, blend_a_step = 0, blend_a_tot = 0;
+    if (j.win > 0 && j.step == j.sched.steps - 1 && !small) {
+        blend_v = j.prev_ov_lat;
+        if (decl_.audio_channels > 0 && j.prev_ov_aud > 0) {
+            blend_a_tot = j.prev_ov_aud;
+            blend_a = std::min<int32_t>(blend_a_tot, 16);
+            blend_a_step = blend_a_tot / blend_a;
+        }
+        const int64_t nw = 2 + 2 * (int64_t)blend_v + 2 * (int64_t)blend_a;
+        if (nw <= kContWeightsCap) {
+            float* cw = hptr<float>(R_CONTW);
+            cw[0] = 0.0f;
+            cw[1] = 2.0f;
+            for (int32_t f = 0; f < blend_v; ++f) {
+                const double u = blend_v > 1 ? (double)f / (double)(blend_v - 1) : 0.5;
+                const float w = (float)(0.5 * (1.0 - std::cos(kPi * u)));
+                cw[2 + 2 * f] = w;
+                cw[3 + 2 * f] = 1.0f - w;
+            }
+            for (int32_t s = 0; s < blend_a; ++s) {
+                const double u = blend_a > 1 ? (double)s / (double)(blend_a - 1) : 0.5;
+                const float w = (float)(0.5 * (1.0 - std::cos(kPi * u)));
+                cw[2 + 2 * blend_v + 2 * s] = w;
+                cw[3 + 2 * blend_v + 2 * s] = 1.0f - w;
+            }
+            reg_[R_CONTW].used = nw * 4;
+        } else {
+            blend_v = blend_a = blend_a_step = blend_a_tot = 0;
+        }
+    }
     if (upload() < 0) return nullptr;
     base_batches(j, g, rows, step);
-    for (auto& B : out_) B.gen = RAD_GEN_PASS_VSTEP;
+    const int32_t ppf = (j.geom.lat_h / (int32_t)decl_.patch) *
+                        (j.geom.lat_w / (int32_t)decl_.patch);
+    for (size_t r = 0; r < out_.size(); ++r) {
+        out_[r].gen = RAD_GEN_PASS_VSTEP;
+        RadVideoGenCont& C = vout_[r].cont;
+        C.cont_has_cond = j.win > 0 ? 1 : 0;
+        if (j.step == 0 && j.need_cont_copy) {
+            C.cont_src_v = (int32_t)(decl_.latents_per_chunk * j.prev_step_chunks) * ppf;
+            C.cont_copy_v = j.prev_ov_lat * ppf;
+            C.cont_src_a = j.prev_n_audio - j.prev_ov_aud;
+            C.cont_copy_a = j.prev_ov_aud;
+            C.cont_prev_audio = j.prev_n_audio;
+        }
+        if (blend_v > 0 || blend_a > 0) {
+            C.cont_blend_v = blend_v;
+            C.cont_blend_a = blend_a;
+            C.cont_blend_a_step = blend_a_step;
+            C.cont_blend_a_total = blend_a_tot;
+            C.cont_weights = dptr<float>((int)r, R_CONTW);
+        }
+    }
     pass_.kind = RAD_GEN_PASS_VSTEP;
     pass_.job = j.id;
     pass_.lora_slot = j.req->lora_slot;
@@ -1111,11 +1436,13 @@ const RadBatch* VideoDriver::build_chunk(Job& j, int step) {
     stage_seed(j);   /* a decoder that denoises draws from the request's seed */
     if (upload() < 0) return nullptr;
     base_batches(j, j.geom, j.dec_rows, step);
-    const bool boundary = decl_.frames_tail < 0 ? j.chunk == 0 : j.chunk == j.n_chunks - 1;
+    const bool boundary = decl_.frames_tail < 0
+        ? (j.win == 0 && j.chunk == 0)
+        : (j.win + 1 >= (int32_t)j.windows.size() && j.chunk == j.emit_chunks - 1);
     const int32_t n = (int32_t)(decl_.frames_per_chunk + (boundary ? decl_.frames_tail : 0));
     for (size_t r = 0; r < out_.size(); ++r) {
         out_[r].gen = RAD_GEN_PASS_VDECODE;
-        vout_[r].n_frames_out = n;
+        vout_[r].v.n_frames_out = n;
     }
     const int64_t bytes = (int64_t)n * j.req->height * j.req->width * 3;
     rb_.assign(1, Readback{ decl_.frames_out, bytes, frames_host_ });
@@ -1136,14 +1463,19 @@ const RadBatch* VideoDriver::build_encode(Job& j, int step) {
     /* A keyframe at an upscale's small size is the media's second picture. */
     const std::vector<float>& pix = it.small ? m.small_pixels : m.enc_pixels;
     const int32_t eh = it.small ? m.small_h : m.enc_h, ew = it.small ? m.small_w : m.enc_w;
+    const bool sliced_guide =
+        it.kind == RAD_ENC_GUIDE && j.windows.size() > 1 && j.win_guide_n > 0;
+    const int64_t a_n = sliced_guide ? j.win_guide_n : m.enc_n;
+    const int32_t a_ch = sliced_guide ? j.win_guide_ch : m.enc_channels;
+    const float* a_src = sliced_guide ? j.win_guide_samples.data() : m.enc_samples.data();
     int32_t* gd = hptr<int32_t>(R_ENCG);
-    const int64_t in[4] = { audio ? m.enc_n : m.enc_frames, audio ? 0 : eh, audio ? 0 : ew,
-                            audio ? m.enc_channels : 3 };
+    const int64_t in[4] = { audio ? a_n : m.enc_frames, audio ? 0 : eh, audio ? 0 : ew,
+                            audio ? a_ch : 3 };
     const int64_t ng = enc_geom_(audio ? RAD_GEN_PASS_AENCODE : RAD_GEN_PASS_VENCODE, in, gd,
                                  kEncGeomCap);
     int64_t stage_frames = 0, stage_samples = 0;
     if (audio) {
-        const int64_t n = m.enc_n, ch = m.enc_channels;
+        const int64_t n = a_n, ch = a_ch;
         stage_samples = ng > 0 ? gd[0] : 0;
         if (stage_samples < n || stage_samples * ch * 4 > reg_[R_ENCSM].bytes) {
             fail_locked(j, RAD_E_STATE, "'" + m.name + "' does not fit an encode pass");
@@ -1152,7 +1484,7 @@ const RadBatch* VideoDriver::build_encode(Job& j, int step) {
         float* sm = hptr<float>(R_ENCSM);
         std::memset(sm, 0, (size_t)(stage_samples * ch) * 4);
         for (int64_t c = 0; c < ch; ++c)
-            std::memcpy(sm + c * stage_samples, m.enc_samples.data() + c * n, (size_t)n * 4);
+            std::memcpy(sm + c * stage_samples, a_src + c * n, (size_t)n * 4);
         reg_[R_ENCSM].used = stage_samples * ch * 4;
     } else {
         const int64_t nf = m.enc_frames, area = (int64_t)eh * ew * 3;
@@ -1174,7 +1506,7 @@ const RadBatch* VideoDriver::build_encode(Job& j, int step) {
     base_batches(j, j.geom, 0, step);
     for (size_t r = 0; r < ranks_.size(); ++r) {
         const int ri = (int)r;
-        RadVideoGenBatch& V = vout_[(size_t)r];
+        RadVideoGenBatch& V = vout_[(size_t)r].v;
         /* The encoder mixes device kernels with host-only k=1 convolutions and snake
          * activations. Those host ops dereference their raw geometry operand directly;
          * a rank's VRAM copy segfaults on discrete GPUs. The pinned staging table is
@@ -1185,7 +1517,7 @@ const RadBatch* VideoDriver::build_encode(Job& j, int step) {
         if (audio) {
             V.enc_samples = dptr<float>(ri, R_ENCSM);
             V.enc_n_samples = stage_samples;
-            V.enc_channels = m.enc_channels;
+            V.enc_channels = a_ch;
         } else {
             V.enc_pixels = dptr<float>(ri, R_ENCPX);
             V.enc_frames = (int32_t)stage_frames;
@@ -1200,12 +1532,41 @@ const RadBatch* VideoDriver::build_encode(Job& j, int step) {
     return &out_[0];
 }
 
+int VideoDriver::advance_window_locked(Job& j) {
+    const int32_t next_win = j.win + 1;
+    const int32_t ov_c = j.windows[(size_t)next_win].overlap_chunks;
+    j.prev_lat_frames = j.geom.lat_frames;
+    j.prev_n_audio = j.geom.n_audio;
+    j.prev_step_chunks = j.emit_chunks;
+    j.prev_ov_lat = (int32_t)(decl_.latents_per_chunk * ov_c + decl_.latents_tail);
+    const int64_t step_f = (int64_t)j.emit_chunks * decl_.frames_per_chunk;
+    j.prev_ov_aud = decl_.audio_channels > 0
+        ? std::max<int32_t>(0, j.geom.n_audio - audio_latents_of(decl_, step_f)) : 0;
+    j.win = next_win;
+    j.step = 0;
+    j.upscaled = false;
+    j.audio_done = false;
+    j.chunk = 0;
+    j.cond_done = false;
+    j.enc_next = 0;
+    j.need_cont_copy = true;
+    std::string why;
+    if (shape_window(j, *j.req, next_win, j.req_steps, false, &why) < 0) {
+        fail_locked(j, RAD_E_STATE, why);
+        return RAD_E_STATE;
+    }
+    return RAD_OK;
+}
+
 void VideoDriver::finish_pass_locked(int64_t now) {
     Job* j = job_locked(pass_.job);
     switch (j ? pass_.kind : 0) {
     case RAD_GEN_PASS_VCOND:
         j->cond_done = true;
-        j->req->ticket->t_cond_ns = now;
+        if (!j->prompt_done) {
+            j->prompt_done = true;
+            j->req->ticket->t_cond_ns = now;
+        }
         if (j->auto_len) {
             j->auto_len = false;
             std::string note, why;
@@ -1232,36 +1593,87 @@ void VideoDriver::finish_pass_locked(int64_t now) {
         ++j->enc_next;
         break;
     case RAD_GEN_PASS_VSTEP: {
+        j->need_cont_copy = false;
         ++j->step;
+        ++j->steps_done_total;
         VideoEvent e;
         e.kind = VideoEvent::STEP;
-        e.steps_done = j->step;
+        e.steps_done = j->steps_done_total;
         j->req->ticket->push(std::move(e));
-        if (j->split > 0 && j->step == j->split) j->req->ticket->t_small_ns = now;
-        if (j->step >= j->sched.steps) j->req->ticket->t_denoised_ns = now;
+        if (j->win == 0 && j->split > 0 && j->step == j->split)
+            j->req->ticket->t_small_ns = now;
+        if (j->win + 1 == (int32_t)j->windows.size() && j->step >= j->sched.steps)
+            j->req->ticket->t_denoised_ns = now;
         break;
     }
     case RAD_GEN_PASS_VUPSCALE:
         j->upscaled = true;
-        j->req->ticket->t_upscaled_ns = now;
+        if (j->win == 0) j->req->ticket->t_upscaled_ns = now;
         break;
     case RAD_GEN_PASS_ADECODE: {
-        VideoEvent e;
-        e.kind = VideoEvent::AUDIO;
-        /* Trim decoded audio to the exact video duration (round(frames / fps * sample_rate),
-         * ties to even) so an audio latent rounding up past the final video frame does not append
-         * an audible edge overhang/click after the video ends. */
-        int64_t emit_samples = j->n_samples;
-        if (decl_.fps_num > 0 && decl_.fps_den > 0 && j->geom.frames > 0 && decl_.sample_rate > 0) {
-            const int64_t num = (int64_t)j->geom.frames * decl_.fps_den * decl_.sample_rate;
-            const int64_t den = decl_.fps_num;
-            int64_t q = num / den;
-            const int64_t r2 = 2 * (num % den);
-            if (r2 > den || (r2 == den && (q & 1))) ++q;
-            if (q >= 0 && q < emit_samples) emit_samples = q;
+        const int64_t ch = decl_.audio_channels;
+        const int64_t hop = decl_.audio_rate > 0 ? (decl_.sample_rate / decl_.audio_rate) : 0;
+        const bool multi = j->windows.size() > 1;
+        const bool last_win = j->win + 1 >= (int32_t)j->windows.size();
+        if (!multi) {
+            VideoEvent e;
+            e.kind = VideoEvent::AUDIO;
+            /* Trim decoded audio to the exact video duration (round(frames / fps * sample_rate),
+             * ties to even) so an audio latent rounding up past the final video frame does not
+             * append an audible edge overhang/click after the video ends. */
+            int64_t emit_samples = j->n_samples;
+            const int64_t q = exact_audio_samples(decl_, j->geom.frames);
+            if (q > 0 && q < emit_samples) emit_samples = q;
+            e.samples.assign(audio_host_, audio_host_ + emit_samples * ch);
+            j->req->ticket->push(std::move(e));
+            j->audio_done = true;
+            break;
         }
-        e.samples.assign(audio_host_, audio_host_ + emit_samples * decl_.audio_channels);
-        j->req->ticket->push(std::move(e));
+        /* Multi-window audio: crossfade the previous window's held overlap tail into the start of
+         * this window's decoded PCM over the middle half of the overlap (away from both BigVGAN
+         * edges), emit up to the next window's audio-latent boundary, and hold the new tail. */
+        std::vector<float> cur(audio_host_, audio_host_ + j->n_samples * ch);
+        if (!j->audio_tail.empty()) {
+            const int64_t tail_frames = (int64_t)j->audio_tail.size() / ch;
+            const int64_t ov_frames = std::min(tail_frames, j->n_samples);
+            const int64_t q1 = ov_frames / 4;
+            const int64_t q3 = ov_frames - q1;
+            for (int64_t i = 0; i < q1; ++i)
+                for (int64_t c = 0; c < ch; ++c)
+                    cur[(size_t)(i * ch + c)] = j->audio_tail[(size_t)(i * ch + c)];
+            const double span = (double)std::max<int64_t>(1, q3 - q1);
+            for (int64_t i = q1; i < q3; ++i) {
+                const double u = (double)(i - q1) / span;
+                const float a = (float)(0.5 * (1.0 - std::cos(kPi * u)));
+                const float oma = 1.0f - a;
+                for (int64_t c = 0; c < ch; ++c) {
+                    const size_t idx = (size_t)(i * ch + c);
+                    cur[idx] = oma * j->audio_tail[idx] + a * cur[idx];
+                }
+            }
+            j->audio_tail.clear();
+        }
+        int64_t emit_samples = j->n_samples;
+        if (!last_win) {
+            const int64_t step_f = (int64_t)j->emit_chunks * decl_.frames_per_chunk;
+            const int64_t a_off = audio_latents_of(decl_, step_f);
+            emit_samples = std::min<int64_t>(j->n_samples, a_off * hop);
+            if (emit_samples < j->n_samples)
+                j->audio_tail.assign(cur.begin() + (size_t)(emit_samples * ch), cur.end());
+        } else {
+            const int64_t total_exact = exact_audio_samples(decl_, j->total_frames);
+            if (total_exact > 0) {
+                const int64_t want = std::max<int64_t>(0, total_exact - j->samples_out);
+                if (want < emit_samples) emit_samples = want;
+            }
+        }
+        if (emit_samples > 0) {
+            VideoEvent e;
+            e.kind = VideoEvent::AUDIO;
+            e.samples.assign(cur.begin(), cur.begin() + (size_t)(emit_samples * ch));
+            j->req->ticket->push(std::move(e));
+            j->samples_out += emit_samples;
+        }
         j->audio_done = true;
         break;
     }
@@ -1274,10 +1686,14 @@ void VideoDriver::finish_pass_locked(int64_t now) {
         e.rgb.assign(frames_host_, frames_host_ + bytes);
         j->req->ticket->push(std::move(e));
         j->frames_out += pass_.n_frames;
-        if (++j->chunk == j->n_chunks) {
-            j->finished = true;
-            j->req->ticket->t_done_ns = now;
-            j->req->ticket->finish(RAD_OK);
+        if (++j->chunk == j->emit_chunks) {
+            if (j->win + 1 < (int32_t)j->windows.size()) {
+                advance_window_locked(*j);
+            } else {
+                j->finished = true;
+                j->req->ticket->t_done_ns = now;
+                j->req->ticket->finish(RAD_OK);
+            }
         }
         break;
     }

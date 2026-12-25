@@ -142,6 +142,9 @@ class CheckpointReader:
             with open(index_path, "r") as f:
                 idx = json.load(f)
             self.weight_map: Dict[str, str] = idx["weight_map"]
+            for fn in set(self.weight_map.values()):
+                if not isinstance(fn, str) or not fn or fn != os.path.basename(fn) or fn in (".", "..") or "/" in fn or "\\" in fn:
+                    raise ValueError(f"{index_path}: shard name {fn!r} is not a bare file name in {src_dir}")
         else:
             single = src_dir / "model.safetensors"
             if not single.exists():

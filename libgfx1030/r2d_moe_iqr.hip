@@ -1970,7 +1970,8 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     if (parts > 1 && N / parts < 32) return R2D_NO(RAD_E_SHAPE);
     g.inv_ft = parts > 1 ? (uint32_t)(((uint64_t)1 << 32) / (uint64_t)(N / parts / 16) + 1u) : 0u;
     const uint32_t cshift = ncls == 4 ? 2u : 1u;
-    const bool skip_tail = r2d_geti_or(a, "skip_tail", 0) != 0;
+    const bool skip_tail = r2d_geti_or(a, "no_zero_tail", 0) != 0 ||
+                           r2d_geti_or(a, "skip_tail", 0) != 0;
     g.mode = (a_sorted ? 1u : 0u) | cshift << 1 | (a_group == 2 * (long long)kBlock ? 8u : 0u) |
              (skip_tail ? 16u : 0u) | (uint32_t)parts << 8;
 

@@ -141,16 +141,18 @@ struct AttnGatedQ {
     int64_t    kv_first_rows = 0;
     NormQuant nq_h{};
 
+    bool       head_norms = true;
     rad_op     op_fused = 0;                                 /* qk_norm_rope_gate, if it resolves */
     rad_op     op_fused_kv = 0;                              /* the same with kv_store folded in */
     /* The same with the streamed store folded in, issued instead when the batch hands this group a
      * stream (its mirror and map are the batch's). */
     rad_op     op_fused_stream = 0;
     int64_t    fused_rows = 0;                               /* widest T the fused ops take */
-    rad_op     op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
+    rad_op     op_q_norm = 0, op_k_norm = 0, op_qlift = 0, op_rope_q = 0, op_rope_k = 0;
     rad_op     op_attn = 0, op_kv_store = 0, op_gq = 0;
     rad_op     op_attn_gq = 0;          /* attn_paged + gate_quant_fp8 or gate_had_quant_i8g */
     rad_op     op_attn_gq_dense = 0;    /* dense attn_paged + gate_had_quant_i8g (when supported) */
+    int64_t    attn_gq_dense_qmax = 0;  /* max q_len resolved for op_attn_gq_dense */
     /* Tree verification (rad_drafter_tree): `attn_paged_tree` over a step's decode rows, which
      * honours RadBatch::spec_parent. Declared only when `tree` is set before declare; 0 where no
      * library serves it, which the architecture reads as "no trees". */
@@ -297,6 +299,14 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                            int ar_in, bool ar_out_) {
     g = geom; w = wire; layer = l;
     ar_out = ar_out_; kv = group; n_rot = rotary_dim;
+    if ((src.q_norm != nullptr) != (src.k_norm != nullptr)) {
+        fprintf(stderr, "radiance: attn_gated_q layer %d: missing %s (attn_q_norm and attn_k_norm "
+                        "must either both be set or both null)\n",
+                l, src.q_norm ? "attn_k_norm" : "attn_q_norm");
+        return RAD_E_INVAL;
+    }
+    head_norms = (src.q_norm != nullptr);
+    if (g.w_bf16 && ar_out && ar_out_take == kArOutNorm) ar_out_take = kArOutExact;
 
     const int64_t q_dim  = g.q_dim();
     const int64_t kv_dim = g.kv_dim();
@@ -352,11 +362,13 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
             return RAD_E_UNSUPPORTED;
         }
         RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_norm.weight", l),   src.norm));
-        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_qg.weight", l),     src.qg));
-        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_k.weight", l),      src.k));
-        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_v.weight", l),      src.v));
-        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_q_norm.weight", l), src.q_norm));
-        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_k_norm.weight", l), src.k_norm));
+        if (!qg.mapped) RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_qg.weight", l), src.qg));
+        if (!kp.mapped) RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_k.weight", l),  src.k));
+        if (!vp.mapped) RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_v.weight", l),  src.v));
+        if (head_norms) {
+            RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_q_norm.weight", l), src.q_norm));
+            RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_k_norm.weight", l), src.k_norm));
+        }
         RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_output.weight", l), src.o));
         w_norm = decl_w(b, nm.f("blk.%d.attn_norm.weight", l), RAD_F32, {g.n_embd},
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
@@ -369,10 +381,12 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         qg.w = qgl.w; qg.bf16 = true; qg.N = qg_dim; qg.K = g.n_embd;
         kp.w = kpl.w; kp.bf16 = true; kp.N = kv_dim; kp.K = g.n_embd;
         vp.w = vpl.w; vp.bf16 = true; vp.N = kv_dim; vp.K = g.n_embd;
-        w_q_norm = decl_w(b, nm.f("blk.%d.attn_q_norm.weight", l), RAD_F32, {g.head_dim},
-                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
-        w_k_norm = decl_w(b, nm.f("blk.%d.attn_k_norm.weight", l), RAD_F32, {g.head_dim},
-                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+        if (head_norms) {
+            w_q_norm = decl_w(b, nm.f("blk.%d.attn_q_norm.weight", l), RAD_F32, {g.head_dim},
+                              RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+            w_k_norm = decl_w(b, nm.f("blk.%d.attn_k_norm.weight", l), RAD_F32, {g.head_dim},
+                              RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+        }
         const LinearBF16 out = decl_linear_bf16(b, g, nm.f("blk.%d.attn_output.weight", l),
                                                 {g.n_embd, q_dim}, RAD_SHARD_COL, grp_layer(l));
         o.w = out.w; o.bf16 = true; o.N = g.n_embd; o.K = q_dim;
@@ -390,16 +404,21 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", kv_dim),
                                   RAD_INT("K", g.n_embd), RAD_STR("dtype", vpl.dtype)),
                        RAD_WEIGHTS(vp.w)), {w.h.x}, {w.v});
-        op_q_norm = rw(b, RAD_OP(b, "rmsnorm",
-                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
-                                      RAD_INT("n", g.head_dim), RAD_F64("eps", g.eps),
-                                      RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype)),
-                           RAD_WEIGHTS(w_q_norm)), {w.qg}, {w.q});
-        op_k_norm = rw(b, RAD_OP(b, "rmsnorm",
-                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head_kv),
-                                      RAD_INT("n", g.head_dim), RAD_F64("eps", g.eps),
-                                      RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype)),
-                           RAD_WEIGHTS(w_k_norm)), {w.k}, {w.k});
+        if (head_norms) {
+            op_q_norm = rw(b, RAD_OP(b, "rmsnorm",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
+                                          RAD_INT("n", g.head_dim), RAD_F64("eps", g.eps),
+                                          RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype)),
+                               RAD_WEIGHTS(w_q_norm)), {w.qg}, {w.q});
+            op_k_norm = rw(b, RAD_OP(b, "rmsnorm",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head_kv),
+                                          RAD_INT("n", g.head_dim), RAD_F64("eps", g.eps),
+                                          RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype)),
+                               RAD_WEIGHTS(w_k_norm)), {w.k}, {w.k});
+        } else {
+            op_qlift = cast_op(b, g.max_tok * g.n_head, g.head_dim, g.dtype, g.dtype, w.qg, w.q);
+            if (!op_qlift) return RAD_E_INVAL;
+        }
         op_rope_q = rw(b, decl_rope(b, g, g.max_tok, g.head_dim, g.n_head, 0, n_rot, mode),
                        {w.q}, {w.q});
         op_rope_k = rw(b, decl_rope(b, g, g.max_tok, g.head_dim, g.n_head_kv, 0, n_rot, mode),
@@ -457,12 +476,14 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         w_norm = decl_w(b, nm.f("blk.%d.attn_norm.weight", l), RAD_F32, {g.n_embd},
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
     }
-    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_q_norm.weight", l), src.q_norm));
-    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_k_norm.weight", l), src.k_norm));
-    w_q_norm = decl_w(b, nm.f("blk.%d.attn_q_norm.weight", l), RAD_F32, {g.head_dim},
-                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
-    w_k_norm = decl_w(b, nm.f("blk.%d.attn_k_norm.weight", l), RAD_F32, {g.head_dim},
-                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+    if (head_norms) {
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_q_norm.weight", l), src.q_norm));
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_k_norm.weight", l), src.k_norm));
+        w_q_norm = decl_w(b, nm.f("blk.%d.attn_q_norm.weight", l), RAD_F32, {g.head_dim},
+                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+        w_k_norm = decl_w(b, nm.f("blk.%d.attn_k_norm.weight", l), RAD_F32, {g.head_dim},
+                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+    }
 
     /* One norm+quantise op feeds all three input projections (rad_linear.h: NormQuant). */
     if (!ext_in)
@@ -500,15 +521,15 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     if (!qkv_lora && w.h.q8_fed && w.h.q8_rot &&
         w.h.g8 == RAD_SCALE_GROUP && (g.n_embd % RAD_SCALE_GROUP) == 0 &&
         (qg_dim % 16) == 0 && (kv_dim % 16) == 0 &&
-        qg.i8_rot && !qg.iqr && !qg.op_q && !qg.viewed &&
-        kp.i8_rot && !kp.iqr && !kp.op_q && !kp.viewed &&
-        vp.i8_rot && !vp.iqr && !vp.op_q && !vp.viewed &&
+        qg.i8_rot && !qg.iqr && !qg.op_q &&
+        kp.i8_rot && !kp.iqr && !kp.op_q &&
+        vp.i8_rot && !vp.iqr && !vp.op_q &&
         rad_op_declared(b, "gemm_nt_q_multi")) {
         RadEncoding eq{}, ek{}, ev{};
         const bool plain_i8h =
-            weight_enc(b, nm.f("blk.%d.attn_qg.weight", l), &eq) && lora_plain_view_enc(eq) &&
-            weight_enc(b, nm.f("blk.%d.attn_k.weight", l),  &ek) && lora_plain_view_enc(ek) &&
-            weight_enc(b, nm.f("blk.%d.attn_v.weight", l),  &ev) && lora_plain_view_enc(ev);
+            weight_enc(b, nm.f("blk.%d.attn_qg.weight", l), &eq) && rotated_plain_i8_enc(eq) &&
+            weight_enc(b, nm.f("blk.%d.attn_k.weight", l),  &ek) && rotated_plain_i8_enc(ek) &&
+            weight_enc(b, nm.f("blk.%d.attn_v.weight", l),  &ev) && rotated_plain_i8_enc(ev);
         if (plain_i8h) {
             const int64_t m_hi = g.max_tok < kMultiMaxM ? g.max_tok : kMultiMaxM;
             const rad_op o = RAD_OP_OPT(
@@ -541,28 +562,43 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
      * steps. */
     const bool rope_neox = !std::strcmp(mode, "neox") || !std::strcmp(mode, "mrope") || g.rope_mc;
     fused_rows = qk_fuse_rows(g);
-    if (w.cos_sin && rope_neox && fused_rows > 0 && rad_op_declared(b, "qk_norm_rope_gate"))
-        op_fused = rw(b, RAD_OP(b, "qk_norm_rope_gate",
-                         RAD_PARAMS(RAD_RANGE("M", 1, fused_rows), RAD_INT("head_dim", g.head_dim),
-                                    RAD_INT("n_head", g.n_head),
-                                    RAD_INT("n_head_kv", g.n_head_kv), RAD_INT("rot", n_rot),
-                                    RAD_STR("q_dtype", g.dtype), RAD_F64("eps", g.eps),
-                                    RAD_F64("wadd", g.wadd_qk), RAD_INT("cs_f32", 1)),
-                         RAD_WEIGHTS(w_q_norm, w_k_norm)),
-                     {w.qg, w.k, w.cos_sin}, {w.q, w.k});
+    auto decl_qk_fused = [&](const char* name, const RadParam* p, int n_all,
+                             std::initializer_list<rad_buf> rd) -> rad_op {
+        const rad_weight w_qk[2] = { w_q_norm, w_k_norm };
+        const rad_op h = head_norms
+            ? rad_decl_op(b, name, p, n_all - 1, w_qk, 2)
+            : rad_decl_op_optional(b, name, p, n_all, RAD_NOWEIGHTS);
+        return rw(b, h, rd, {w.q, w.k});
+    };
+    if (w.cos_sin && rope_neox && fused_rows > 0 &&
+        rad_op_declared(b, "qk_norm_rope_gate")) {
+        const RadParam fp[] = {
+            RAD_RANGE("M", 1, fused_rows), RAD_INT("head_dim", g.head_dim),
+            RAD_INT("n_head", g.n_head), RAD_INT("n_head_kv", g.n_head_kv), RAD_INT("rot", n_rot),
+            RAD_STR("q_dtype", g.dtype), RAD_F64("eps", g.eps),
+            RAD_F64("wadd", g.wadd_qk), RAD_INT("cs_f32", 1), RAD_INT("no_norm", 1),
+        };
+        op_fused = decl_qk_fused("qk_norm_rope_gate", fp, (int)(sizeof fp / sizeof *fp),
+                                 {w.qg, w.k, w.cos_sin});
+    }
 
-    op_q_norm = rw(b, RAD_OP(b, "rmsnorm",
-                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
-                                  RAD_INT("n", g.head_dim),
-                                  RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype)),
-                       RAD_WEIGHTS(w_q_norm)),
-                   {w.qg}, {w.q});
-    op_k_norm = rw(b, RAD_OP(b, "rmsnorm",
-                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head_kv),
-                                  RAD_INT("n", g.head_dim),
-                                  RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype)),
-                       RAD_WEIGHTS(w_k_norm)),
-                   {w.k}, {w.k});
+    if (head_norms) {
+        op_q_norm = rw(b, RAD_OP(b, "rmsnorm",
+                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
+                                      RAD_INT("n", g.head_dim),
+                                      RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype)),
+                           RAD_WEIGHTS(w_q_norm)),
+                       {w.qg}, {w.q});
+        op_k_norm = rw(b, RAD_OP(b, "rmsnorm",
+                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head_kv),
+                                      RAD_INT("n", g.head_dim),
+                                      RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype)),
+                           RAD_WEIGHTS(w_k_norm)),
+                       {w.k}, {w.k});
+    } else {
+        op_qlift = cast_op(b, g.max_tok * g.n_head, g.head_dim, g.dtype, g.dtype, w.qg, w.q);
+        if (!op_qlift) return RAD_E_INVAL;
+    }
     op_rope_q = rw(b, decl_rope(b, g, g.max_tok, g.head_dim, g.n_head, 0, n_rot, mode),
                    {w.q}, {w.q});
     op_rope_k = rw(b, decl_rope(b, g, g.max_tok, g.head_dim, g.n_head_kv, 0, n_rot, mode),
@@ -647,31 +683,31 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
      * token's rotated k, so it also writes k and v into the cache, byte-identical to kv_store.
      * Declared here because the cache block size is read back from the attention op above.
      * Resolves for either cache. */
-    if (op_fused && rad_op_declared(b, "qk_norm_rope_gate_kv_store"))
-        op_fused_kv = rw(b, RAD_OP(b, "qk_norm_rope_gate_kv_store",
-                            RAD_PARAMS(RAD_RANGE("M", 1, fused_rows),
-                                       RAD_INT("head_dim", g.head_dim), RAD_INT("n_head", g.n_head),
-                                       RAD_INT("n_head_kv", g.n_head_kv), RAD_INT("rot", n_rot),
-                                       RAD_STR("q_dtype", g.dtype), RAD_F64("eps", g.eps),
-                                       RAD_F64("wadd", g.wadd_qk), RAD_INT("cs_f32", 1),
-                                       RAD_INT("block_size", rad_kv_block_size(b, kv)),
-                                       RAD_STR("kv_dtype", g.kv_dtype)),
-                            RAD_WEIGHTS(w_q_norm, w_k_norm)),
-                         {w.qg, w.k, w.cos_sin, w.v}, {w.q, w.k});
-
-    /* The fold for a streamed group: also writes the mirror and consults the residency map, whose
-     * operands are added at issue. */
-    if (op_fused && rad_op_declared(b, "qk_norm_rope_gate_kv_store_streamed"))
-        op_fused_stream = rw(b, RAD_OP(b, "qk_norm_rope_gate_kv_store_streamed",
-                            RAD_PARAMS(RAD_RANGE("M", 1, fused_rows),
-                                       RAD_INT("head_dim", g.head_dim), RAD_INT("n_head", g.n_head),
-                                       RAD_INT("n_head_kv", g.n_head_kv), RAD_INT("rot", n_rot),
-                                       RAD_STR("q_dtype", g.dtype), RAD_F64("eps", g.eps),
-                                       RAD_F64("wadd", g.wadd_qk), RAD_INT("cs_f32", 1),
-                                       RAD_INT("block_size", rad_kv_block_size(b, kv)),
-                                       RAD_STR("kv_dtype", g.kv_dtype)),
-                            RAD_WEIGHTS(w_q_norm, w_k_norm)),
-                         {w.qg, w.k, w.cos_sin, w.v}, {w.q, w.k});
+    /* When `!head_norms`, only libgeneric KV dtypes (`bf16`, `i8`, `fp8_e4m3`) honor `no_norm=1`;
+     * backend-specific KV tails (`i4r`, `i6r`, `fp8_v4`, `k6_v4`) leave `no_norm` unconstrained
+     * in their table rows and expect norm weights. */
+    const bool kv_no_norm_ok = head_norms || !std::strcmp(g.kv_dtype, "bf16") ||
+                               !std::strcmp(g.kv_dtype, "i8") || !std::strcmp(g.kv_dtype, "fp8_e4m3");
+    if (op_fused && kv_no_norm_ok) {
+        const RadParam fkp[] = {
+            RAD_RANGE("M", 1, fused_rows),
+            RAD_INT("head_dim", g.head_dim), RAD_INT("n_head", g.n_head),
+            RAD_INT("n_head_kv", g.n_head_kv), RAD_INT("rot", n_rot),
+            RAD_STR("q_dtype", g.dtype), RAD_F64("eps", g.eps),
+            RAD_F64("wadd", g.wadd_qk), RAD_INT("cs_f32", 1),
+            RAD_INT("block_size", rad_kv_block_size(b, kv)),
+            RAD_STR("kv_dtype", g.kv_dtype), RAD_INT("no_norm", 1),
+        };
+        const int fk_n = (int)(sizeof fkp / sizeof *fkp);
+        if (rad_op_declared(b, "qk_norm_rope_gate_kv_store"))
+            op_fused_kv = decl_qk_fused("qk_norm_rope_gate_kv_store", fkp, fk_n,
+                                        {w.qg, w.k, w.cos_sin, w.v});
+        /* The fold for a streamed group: also writes the mirror and consults the residency map,
+         * whose operands are added at issue. */
+        if (rad_op_declared(b, "qk_norm_rope_gate_kv_store_streamed"))
+            op_fused_stream = decl_qk_fused("qk_norm_rope_gate_kv_store_streamed", fkp, fk_n,
+                                            {w.qg, w.k, w.cos_sin, w.v});
+    }
 
     /* Output gate, multiply and quantiser in one pass (`gate_quant_fp8`); at decode the dispatch
      * gaps between three small ops are comparable to the work. Each row is a (token, head) pair:
@@ -757,19 +793,31 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
      * holes and fall back to op_attn + op_gq. */
     if (op_attn && !(qsa_sel && qsa_sequ) && !g.w_bf16 && w.attn.q8_rot &&
         w.attn.cg() == RAD_SCALE_GROUP && rad_op_declared(b, "attn_paged_gate_had_quant")) {
-        op_attn_gq_dense = RAD_OP_OPT(b, "attn_paged_gate_had_quant",
-                            RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
-                                       RAD_INT("head_dim", g.head_dim),
-                                       RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
-                                       RAD_INT("window", 0), RAD_INT("n_head", g.n_head),
-                                       RAD_INT("block_size", rad_kv_block_size(b, kv)),
-                                       RAD_INT("max_seqs", g.max_seqs),
-                                       RAD_INT("max_ctx", g.max_ctx),
-                                       RAD_STR("q_dtype", g.dtype),
-                                       RAD_STR("kv_dtype", g.kv_dtype),
-                                       RAD_INT("group", RAD_SCALE_GROUP),
-                                       RAD_STR("act", "sigmoid")),
-                            RAD_NOWEIGHTS);
+        auto probe_gq_dense = [&](int64_t qhi) -> rad_op {
+            return RAD_OP_OPT(b, "attn_paged_gate_had_quant",
+                              RAD_PARAMS(RAD_RANGE("q_len", 1, qhi),
+                                         RAD_INT("head_dim", g.head_dim),
+                                         RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
+                                         RAD_INT("window", 0), RAD_INT("n_head", g.n_head),
+                                         RAD_INT("block_size", rad_kv_block_size(b, kv)),
+                                         RAD_INT("max_seqs", g.max_seqs),
+                                         RAD_INT("max_ctx", g.max_ctx),
+                                         RAD_STR("q_dtype", g.dtype),
+                                         RAD_STR("kv_dtype", g.kv_dtype),
+                                         RAD_INT("group", RAD_SCALE_GROUP),
+                                         RAD_STR("act", "sigmoid")),
+                              RAD_NOWEIGHTS);
+        };
+        /* Verify/decode band ceiling: gated decode handles up to 8 query rows (`q_len * gqa` within
+         * the wave budget), falling back to op_attn + op_gq for larger prefill steps. */
+        constexpr int64_t kDecodeGqMax = 8;
+        op_attn_gq_dense = probe_gq_dense(g.max_tok);
+        if (op_attn_gq_dense) {
+            attn_gq_dense_qmax = g.max_tok;
+        } else if (g.max_tok > kDecodeGqMax) {
+            op_attn_gq_dense = probe_gq_dense(kDecodeGqMax);
+            if (op_attn_gq_dense) attn_gq_dense_qmax = kDecodeGqMax;
+        }
         if (op_attn_gq_dense) {
             const rad_buf rd[2] = { w.q, w.qg };
             const rad_buf wr[3] = { w.attn.x, w.attn.cq(), w.attn.cs() };
@@ -778,13 +826,9 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         }
     }
 
-    /* qwen4exp_lora: self_attn.o_proj is a LoRA module kind. Over a rotated int8 container
-     * it runs as a plain bf16 GEMM over the kernel-relaid weight view (LinearQ::plain_bf16_view)
-     * only when a runtime adapter targets this source. With none it keeps gemm_nt_q i8a8h: the
-     * view's plain gemm_nt has no layout in the default libraries, so declaring it for every
-     * container stops startup (#587). Every other encoding, and the drafter's same-leaf siblings,
-     * declare exactly what the tree declares. */
-    o.plain_bf16_view = src.o && rad_lora_source_targeted(b, src.o);
+    /* self_attn.o_proj is a LoRA module kind. Over a rotated int8 container a runtime adapter
+     * rides its gemm_nt_q i8a8h, A rotated into the codes' basis (core/lora/lora.cpp,
+     * accepts_fwht128_input; docs/LORA-ROTATED.md). */
     RAD_ARCH_TRY(o.declare(b, nm, g, nm.f("blk.%d.attn_output", l), g.n_embd, q_dim,
                            RAD_SHARD_COL, grp_layer(l), { src.o }, w.attn, w.h.x,
                            0, {}, o_span_lo, o_span_hi));
@@ -862,7 +906,8 @@ inline void AttnGatedQ::store_kv(RadCtx* c, const RadBatch* batch) const {
     const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
     kp.step(c, w.h, w.k, T);
     vp.step(c, w.h, w.v, T);
-    RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv, brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
+    if (op_k_norm)
+        RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv, brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
     RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
     /* store_kv() runs no attention, so on a staged pass (depth == 1) it must NOT copy the
      * layer's full prior history from host RAM into the stage buffer or touch VRAM at all: write
@@ -913,12 +958,17 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             qg.step(c, w.h, w.qg, T, r0, n);
             kp.step(c, w.h, w.k,  T, r0, n);
             vp.step(c, w.h, w.v,  T, r0, n);
-            RAD_ISSUE_N(c, op_q_norm, n * g.n_head,
-                        bcol_at(w.qg, r0, qgw, 0, hd, n), RAD_W(w_q_norm),
-                        brow_slice(w.q, r0, n, qw));
-            RAD_ISSUE_N(c, op_k_norm, n * g.n_head_kv,
-                        brow_slice(w.k, r0, n, kvw), RAD_W(w_k_norm),
-                        brow_slice(w.k, r0, n, kvw));
+            if (op_q_norm) {
+                RAD_ISSUE_N(c, op_q_norm, n * g.n_head,
+                            bcol_at(w.qg, r0, qgw, 0, hd, n), RAD_W(w_q_norm),
+                            brow_slice(w.q, r0, n, qw));
+                RAD_ISSUE_N(c, op_k_norm, n * g.n_head_kv,
+                            brow_slice(w.k, r0, n, kvw), RAD_W(w_k_norm),
+                            brow_slice(w.k, r0, n, kvw));
+            } else {
+                RAD_ISSUE_N(c, op_qlift, n * g.n_head,
+                            bcol_at(w.qg, r0, qgw, 0, hd, n), brow_slice(w.q, r0, n, qw));
+            }
             RAD_ISSUE_N(c, op_rope_q, n, brow_slice(w.q, r0, n, qw), praw(pos, RAD_I32, n));
             RAD_ISSUE_N(c, op_rope_k, n, brow_slice(w.k, r0, n, kvw), praw(pos, RAD_I32, n));
             RAD_ISSUE_N(c, op_kv_store, n,
@@ -1013,12 +1063,14 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     const KVStreamLayer L = streamed && op_fused_stream && fuse_ok
                                 ? kv_stream_layer(c, kv, layer, kvb) : KVStreamLayer{};
     const bool folded_stream = L.host && L.blocks > 0;
+    const RadOperand rw_q = head_norms ? RAD_W(w_q_norm) : RAD_NONE;
+    const RadOperand rw_k = head_norms ? RAD_W(w_k_norm) : RAD_NONE;
     if (folded_stream) {
         /* The prologue is the store, so the stage copy must land before it (kv_stage_wait). */
         const bool staged = kv_stage_wait(c, kv, kvb, layer);
         RAD_ISSUE_N(c, op_fused_stream, T,
                     brows(w.qg, T), brows(w.k, T), RAD_B(w.cos_sin), rope_pos1(batch, T),
-                    RAD_W(w_q_norm), RAD_W(w_k_norm),
+                    rw_q, rw_k,
                     brows(w.q, T), brows(w.k, T), RAD_NONE,
                     brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer),
                     praw(L.res, RAD_I32, L.blocks), praw2(L.host, RAD_U8, L.blocks, L.bbytes),
@@ -1027,19 +1079,24 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     } else if (fused_kv) {
         RAD_ISSUE_N(c, op_fused_kv, T,
                     brows(w.qg, T), brows(w.k, T), RAD_B(w.cos_sin), rope_pos1(batch, T),
-                    RAD_W(w_q_norm), RAD_W(w_k_norm),
+                    rw_q, rw_k,
                     brows(w.q, T), brows(w.k, T), RAD_NONE,
                     brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer));
     } else if (op_fused && fuse_ok) {
         RAD_ISSUE_N(c, op_fused, T,
                     brows(w.qg, T), brows(w.k, T), RAD_B(w.cos_sin), rope_pos1(batch, T),
-                    RAD_W(w_q_norm), RAD_W(w_k_norm),
+                    rw_q, rw_k,
                     brows(w.q, T), brows(w.k, T), RAD_NONE);
     } else {
-        RAD_ISSUE_N(c, op_q_norm, T * g.n_head,
-                    bcol(w.qg, 0, g.head_dim, T), RAD_W(w_q_norm), brows(w.q, T));
-        RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv,
-                    brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
+        if (op_q_norm) {
+            RAD_ISSUE_N(c, op_q_norm, T * g.n_head,
+                        bcol(w.qg, 0, g.head_dim, T), RAD_W(w_q_norm), brows(w.q, T));
+            RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv,
+                        brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
+        } else {
+            RAD_ISSUE_N(c, op_qlift, T * g.n_head,
+                        bcol(w.qg, 0, g.head_dim, T), brows(w.q, T));
+        }
         RAD_ISSUE(c, op_rope_q, brows(w.q, T), rope_posmc(g, batch, T));
         RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
     }
@@ -1068,7 +1125,11 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     const int64_t st_blocks =
         (st && st->block_bytes > 0) ? st->host_layer_stride / st->block_bytes : 0;
     const bool ring_addressed = st && st->slots > 0 && st_blocks > 0 && st->slots < st_blocks;
-    const bool ring_bound = ring_addressed && !kv_stage_layer(c, kv, kvb, layer);
+    const bool covered_prefill = st && st->covered && batch->draft_pass == 0 &&
+                                 batch->phase == RAD_PHASE_PREFILL && batch->n_seq == 1 &&
+                                 batch->n_tok_decode == 0 && T > 1 &&
+                                 qsa_exact_to > 0 && reach <= qsa_exact_to;
+    const bool ring_bound = ring_addressed && !covered_prefill && !kv_stage_layer(c, kv, kvb, layer);
     const bool    sparse = qsa_sel && qsa_sequ &&
                            (ring_bound || T == batch->n_seq || qsa_exact_to <= 0 ||
                             reach > qsa_exact_to);
@@ -1213,7 +1274,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             batch->max_q_len_decode > 0 && qp > batch->max_q_len_decode) {
             const int64_t P = batch->n_seq - D;
             if (tree_step) tree_rows();
-            else if (op_attn_gq_dense) {
+            else if (op_attn_gq_dense && attn_gq_dense_qmax >= g.max_tok) {
                 RAD_ISSUE_N(c, op_attn_gq_dense, batch->max_q_len_decode,
                             brows(w.q, DT), kv_cache(kv, layer),
                             praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
@@ -1251,7 +1312,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                             RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
                             brows(w.attn.x, T));
             }
-        } else if (!tree_step && op_attn_gq_dense) {
+        } else if (!tree_step && op_attn_gq_dense && batch->max_q_len <= attn_gq_dense_qmax) {
             RAD_ISSUE_N(c, op_attn_gq_dense, batch->max_q_len,
                         brows(w.q, T), kv_cache(kv, layer),
                         praw2(table, RAD_I32, batch->n_seq, pitch),

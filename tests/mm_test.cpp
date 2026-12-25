@@ -21,7 +21,10 @@
 #include "mm/imaging.h"
 #include "mm/media.h"
 #include "mm/mp4.h"
+#include "text/tokenizer.h"
+#include "mm/align.h"
 #include "mm/processor.h"
+#include "cohereasr_golden.h"
 #include "gemma4_golden.h"
 #include "gemma4u_golden.h"
 #include "glimmer_golden.h"
@@ -1501,6 +1504,96 @@ TEST(a_muse_clip_patchifies_and_is_stamped_as_the_reference_does) {
     CHECK_EQ(at, it->expand.size());
 }
 
+TEST(muse_15_video_compression_ratio_sizes_and_counts_tokens) {
+    const char* keys[] = { "vision_config.model_type", "vision_config.patch_size",
+                           "vision_config.patch_temporal", "vision_config.merge_size",
+                           "vision_config.video_compression_ratio",
+                           "image_token_id", "video_token_id",
+                           "processor.image_processor.max_image_tokens",
+                           "processor.video_processor.max_video_frame_tokens",
+                           "processor.video_processor.num_frames",
+                           "processor.video_processor.fps" };
+    const char* vals[] = { "muse_glimmer_vision", "14", "2", "2", "4", "200092", "200091",
+                           "4096", "256", "600", "2" };
+    RadModelMeta m = meta_kv(keys, vals);
+    VisionConfig c;
+    std::string why;
+    CHECK_OK(c.from_meta(m, &why));
+    CHECK(c.family == Family::MuseGlimmer);
+    CHECK_EQ(c.video_compression_ratio, 4);
+    CHECK_EQ(c.video_pool_factor(), 2);
+    CHECK_EQ(c.factor(), 28);
+    CHECK_EQ(c.video_factor(), 56);
+    CHECK_EQ(c.max_frame_rows, 256);
+    CHECK_EQ(c.max_frames, 600);
+
+    /* Invalid ratios are refused cleanly (including 64-bit values that wrap mod 2^32 to 4). */
+    vals[4] = "2";
+    VisionConfig bad_ns;
+    CHECK_EQ(bad_ns.from_meta(m, &why), RAD_E_INVAL);
+    vals[4] = "4294967300";
+    VisionConfig bad_wrap;
+    CHECK_EQ(bad_wrap.from_meta(m, &why), RAD_E_INVAL);
+    vals[4] = "9223372036854775807";
+    VisionConfig bad_max;
+    CHECK_EQ(bad_max.from_meta(m, &why), RAD_E_INVAL);
+    vals[4] = "9";
+    VisionConfig bad_us;
+    CHECK_EQ(bad_us.from_meta(m, &why), RAD_E_UNSUPPORTED);
+    vals[4] = "4";
+
+    /* Processor: images stay factor=28 (4 patches/row); video uses factor=56 (16 patches/row). */
+    c.tok_start = kGoldMuseTokStart;
+    c.tok_end = kGoldMuseTokEnd;
+    c.tok_video_start = kGoldMuseVidStart;
+    c.tok_video_end = kGoldMuseVidEnd;
+    c.tok_video_sep = kGoldMuseVidSep;
+    c.max_patches = 16384;
+    Processor p;
+    REQUIRE(p.init(c, [](const std::string& s) {
+                return std::vector<int32_t>((size_t)s.size(), 7);
+            }) >= 0);
+
+    std::shared_ptr<Item> img;
+    CHECK_OK(p.image_from(frame(0, 112, 168), &img, &why));
+    REQUIRE(img != nullptr);
+    CHECK_EQ(img->grid_h, 8);
+    CHECK_EQ(img->grid_w, 12);
+    CHECK_EQ(img->rows_h, 4);
+    CHECK_EQ(img->rows_w, 6);
+    CHECK_EQ(img->seg_rows, 24);
+    CHECK_EQ(img->n_rows(), (int64_t)24);
+
+    Video v;
+    v.info.n_frames = 4;
+    v.info.fps = 2.0;
+    v.info.h = 112;
+    v.info.w = 168;
+    v.index = { 0, 1, 2, 3 };
+    for (int i = 0; i < 4; ++i) v.frames.push_back(frame(i, 112, 168));
+    std::shared_ptr<Item> vid;
+    CHECK_OK(p.video_from(v, &vid, &why));
+    REQUIRE(vid != nullptr);
+    CHECK_EQ(vid->grid_t, 2);
+    CHECK_EQ(vid->grid_h, 8);
+    CHECK_EQ(vid->grid_w, 12);
+    CHECK_EQ(vid->rows_h, 2);
+    CHECK_EQ(vid->rows_w, 3);
+    CHECK_EQ(vid->seg_rows, 6);
+    CHECK_EQ(vid->n_rows(), (int64_t)12);
+    int64_t vid_toks = 0;
+    for (int32_t t : vid->expand) if (t == 200091) ++vid_toks;
+    CHECK_EQ(vid_toks, (int64_t)12);
+
+    /* VisionConfig::check refuses zero max_frame_rows or unsupported ratio after CLI overrides. */
+    VisionConfig bad_rows = c;
+    bad_rows.max_frame_rows = 0;
+    CHECK_EQ(bad_rows.check(&why), RAD_E_INVAL);
+    VisionConfig bad_ratio = c;
+    bad_ratio.video_compression_ratio = 2;
+    CHECK_EQ(bad_ratio.check(&why), RAD_E_INVAL);
+}
+
 /* ================================================================== Pillow's arithmetic
  *
  * imaging_golden.h: Image.resize(LANCZOS) of an RGBA splitmix picture at sizes that shrink, grow,
@@ -1711,6 +1804,53 @@ TEST(a_picture_over_the_pixel_limit_is_refused_from_its_header) {
     why.clear();
     CHECK_EQ(decode_image(huge.data(), huge.size(), int64_t(1) << 26, &f, &why), RAD_E_INVAL);
     CHECK(!why.empty());
+}
+
+/* A DQT-first JPEG (no JFIF/EXIF APP header) carrying 0x47 sync bytes every 188 bytes must not
+ * be misprobed as MPEG-TS during filename-less AVIO image decoding. */
+TEST(a_dqt_first_jpeg_with_mpegts_sync_bytes_decodes_as_jpeg) {
+    if (!decoder_available()) SKIP("no media decoder in this build");
+    const std::vector<uint8_t> px = pixels(2, 48, 64, 3);
+    std::vector<uint8_t> jpg;
+    std::string why;
+    REQUIRE_EQ(encode_image(px.data(), 64, 48, 3, "jpeg", 90, &jpg, &why), RAD_OK);
+    REQUIRE(jpg.size() > 4 && jpg[0] == 0xff && jpg[1] == 0xd8);
+
+    /* Strip leading APPn markers so DQT (FF DB) comes right after SOI, then append a COM (FF FE)
+     * segment filled with 20x 188-byte 0x47 MPEG-TS sync patterns. */
+    size_t pos = 2;
+    while (pos + 4 <= jpg.size() && jpg[pos] == 0xff && (jpg[pos + 1] & 0xf0) == 0xe0) {
+        const size_t seg_len = ((size_t)jpg[pos + 2] << 8) | jpg[pos + 3];
+        if (seg_len < 2 || pos + 2 + seg_len > jpg.size()) break;
+        pos += 2 + seg_len;
+    }
+    std::vector<uint8_t> crafted;
+    crafted.push_back(0xff);
+    crafted.push_back(0xd8);
+    /* Copy the first segment (DQT) if present before injecting COM, so FF D8 FF DB leads. */
+    if (pos + 4 <= jpg.size() && jpg[pos] == 0xff && jpg[pos + 1] == 0xdb) {
+        const size_t dqt_len = ((size_t)jpg[pos + 2] << 8) | jpg[pos + 3];
+        if (dqt_len >= 2 && pos + 2 + dqt_len <= jpg.size()) {
+            crafted.insert(crafted.end(), jpg.begin() + (ptrdiff_t)pos,
+                           jpg.begin() + (ptrdiff_t)(pos + 2 + dqt_len));
+            pos += 2 + dqt_len;
+        }
+    }
+    const size_t payload_len = 20 * 188;
+    const size_t com_len = payload_len + 2;
+    crafted.push_back(0xff);
+    crafted.push_back(0xfe);
+    crafted.push_back((uint8_t)(com_len >> 8));
+    crafted.push_back((uint8_t)(com_len & 0xff));
+    for (size_t i = 0; i < payload_len; ++i)
+        crafted.push_back((i % 188 == 0) ? 0x47 : 0x11);
+    crafted.insert(crafted.end(), jpg.begin() + (ptrdiff_t)pos, jpg.end());
+
+    Frame f;
+    why.clear();
+    CHECK_EQ(decode_image(crafted.data(), crafted.size(), 64 * 48, &f, &why), RAD_OK);
+    CHECK_EQ(f.w, 64);
+    CHECK_EQ(f.h, 48);
 }
 
 TEST(a_video_over_the_pixel_limit_is_refused_before_a_frame_is_decoded) {
@@ -2045,6 +2185,118 @@ TEST(the_qwen3_asr_front_end_is_the_references) {
     CHECK(why.find("longer than one audio encoder pass") != std::string::npos);
 }
 
+/* Cohere Transcribe 2's front end is the reference's, dither and all, and its word times are the
+ * reference's: cohereasr_golden.h holds 23456 samples of the same two-tone clip as above and an
+ * alignment case whose CTC path is torchaudio's own. The dither is the part that must be exact --
+ * another draw is still noise, but another *sequence* moves every mel bin, and the encoder's
+ * convolutions average over them. */
+TEST(the_cohere_transcribe_front_end_is_the_references) {
+    mm::AudioConfig c;
+    c.family = mm::AudioFamily::CohereAsr;
+    c.rate = 16000; c.frame_length = 400; c.hop = 160; c.fft = 512; c.n_mels = 128;
+    c.win_length = 400; c.dither = 1e-5; c.preemphasis = 0.97;
+    c.preemphasis = 0.97;
+    c.min_freq = 0.0; c.max_freq = 8000.0; c.mel_floor = std::ldexp(1.0, -24);
+    c.merge = 8; c.max_frames = 8 * 3500;
+    c.max_samples = 35 * 16000;                     /* the extractor's max_audio_clip_s */
+    c.align_word = "\xe2\x96\x81";
+    mm::Processor p;
+    std::string why;
+    REQUIRE_EQ(p.init_audio(c, &why), RAD_OK);
+    auto tone = [](int n) {
+        std::vector<float> x((size_t)n);
+        for (int i = 0; i < n; ++i) {
+            const float t = (float)i / 16000.0f;
+            x[(size_t)i] = 0.5f * std::sin(2.0f * 3.14159265358979f * 440.0f * t) +
+                           0.25f * std::sin(2.0f * 3.14159265358979f * 3000.0f * t);
+        }
+        return x;
+    };
+    std::shared_ptr<mm::Item> it;
+    REQUIRE_EQ(p.audio_from(tone(23456), &it, &why), RAD_OK);
+    REQUIRE(it != nullptr);
+    CHECK_EQ(it->valid, kCohereFeReal);
+    CHECK_EQ((int64_t)it->pixels.size(), (int64_t)kCohereFeStaged * 128);
+    double abs_sum = 0.0, abs_max = 0.0;
+    for (int64_t i = 0; i < (int64_t)kCohereFeKept * 128; ++i) {
+        const double a = std::fabs((double)rad_bf16_to_f32(it->pixels[(size_t)i]));
+        abs_sum += a;
+        abs_max = std::max(abs_max, a);
+    }
+    CHECK_NEAR(abs_sum, kCohereFeAbsSum, 0.01 * kCohereFeAbsSum);
+    CHECK_NEAR(abs_max, kCohereFeMax, 0.01 * kCohereFeMax);
+    /* The reference's transform is float32 and radiance's is double; in the loud bins they agree
+     * to a bf16 step, and in the quiet high bins the log and the per-bin standardisation leave
+     * them a couple of tenths of a standard deviation apart. */
+    for (const auto& w : kCohereFe) {
+        const float got = rad_bf16_to_f32(it->pixels[(size_t)(w.frame * 128 + w.bin)]);
+        CHECK_NEAR(got, w.v, 0.1f + 0.02f * std::fabs(w.v));
+    }
+    /* The frames past the clip's are the processor's zeros, staged so the encoder sees a whole
+     * number of rows. */
+    for (int64_t i = (int64_t)kCohereFeKept * 128; i < (int64_t)it->pixels.size(); ++i)
+        CHECK_EQ(it->pixels[(size_t)i], 0);
+    /* Longer than the extractor's clip is refused, not cut. */
+    CHECK_EQ(p.audio_from(std::vector<float>(35u * 16000u + 1u, 0.0f), &it, &why), RAD_E_INVAL);
+}
+
+/* The word times, against torchaudio's own CTC path and the reference's boundary program. The
+ * alignment vocabulary here is seven classes -- six characters and a blank -- so the labels of
+ * "ab cde f" are 0..5, and the goldens are the times those heads produce. */
+TEST(the_heads_an_encoder_pass_leaves_behind_time_a_transcripts_words) {
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    vb.tokens = { "a", "b", "c", "d", "e", "f", "\xe2\x96\x81" };
+    auto av = std::make_shared<Vocab>();
+    REQUIRE_EQ(av->load(std::move(vb)), RAD_OK);
+    Tokenizer at;
+    REQUIRE_EQ(at.init(av), RAD_OK);
+
+    mm::Item it;
+    it.n_seg = 1;
+    it.seg_rows = (int32_t)kCohereAlignRows;
+    it.align_dim = kCohereAlignDim;
+    it.align.assign(kCohereAlignLogits, kCohereAlignLogits + kCohereAlignRows * kCohereAlignDim);
+    it.bound_dim = 2;
+    it.bound.assign(kCohereAlignBound, kCohereAlignBound + kCohereAlignFrames * 2);
+
+    mm::AlignConfig cfg;
+    cfg.hop = 160; cfg.rate = 16000; cfg.merge = 8;
+    cfg.blank = kCohereAlignBlank;
+    std::vector<mm::AlignWord> got;
+    std::string why;
+    REQUIRE_EQ(mm::align_words(it, "ab cde f", RAD_ALIGN_WORDS_SPACE, kCohereAlignFrames,
+                               cfg, &at, nullptr, &got, &why), RAD_OK);
+    REQUIRE_EQ((int)got.size(), kCohereAlignWords);
+    for (int i = 0; i < kCohereAlignWords; ++i) {
+        CHECK_EQ(got[(size_t)i].text, kCohereAlignWordText[i]);
+        CHECK_NEAR(got[(size_t)i].start, kCohereAlignWordTime[i][0], 1e-9);
+        CHECK_NEAR(got[(size_t)i].end, kCohereAlignWordTime[i][1], 1e-9);
+    }
+    /* The words are in order and none runs backwards, which is the contract the boundary program
+     * keeps whatever the heads say. */
+    for (int i = 1; i < (int)got.size(); ++i)
+        CHECK(got[(size_t)i].start >= got[(size_t)(i - 1)].end - 1e-9);
+    for (const mm::AlignWord& w : got) CHECK(w.end >= w.start);
+
+    /* A word the alignment vocabulary cannot spell contributes no label, so it is left out of the
+     * times rather than timed at nothing. */
+    got.clear();
+    REQUIRE_EQ(mm::align_words(it, "ab . cde", RAD_ALIGN_WORDS_SPACE, kCohereAlignFrames,
+                               cfg, &at, nullptr, &got, &why), RAD_OK);
+    CHECK_EQ((int)got.size(), 2);
+    CHECK_EQ(got[0].text, std::string("ab"));
+    CHECK_EQ(got[1].text, std::string("cde"));
+
+    /* More labels than the clip's rows can hold, even with every frame split in two: a refusal
+     * that names both counts, not a silent truncation. */
+    got.clear();
+    it.seg_rows = 1;
+    REQUIRE_EQ(mm::align_words(it, "ab cde f", RAD_ALIGN_WORDS_SPACE, 8, cfg, &at, nullptr,
+                               &got, &why), RAD_OK);
+    CHECK(why.find("too few") != std::string::npos);
+    CHECK(got.empty());
+}
 /* The FFT a front end runs is one it has: Qwen3-ASR's mixed radix takes any length, a power of
  * two included, and puts a tone in the same mel bin at 512 points as at 400; Gemma 4's radix-2
  * transform refuses a length that is not a power of two, by name. */
@@ -2900,6 +3152,43 @@ TEST(deepseek41_typed_span_n_rows_matches_layout_run) {
         CHECK_EQ(r.n, (int32_t)span);
         CHECK(r.row0 + r.n <= it->n_rows());
     }
+}
+
+/* DeepSeek-V4.1 images whose unpadded patch grid fits max_patches can still exceed
+ * max_patches / merge^2 merged rows once ceil-padded to merge cells; image_deepseek41 must
+ * refuse such images at ingest rather than letting them overflow the vision pass. */
+TEST(deepseek41_refuses_image_exceeding_merged_row_capacity) {
+    VisionConfig c;
+    c.family = Family::DeepSeek41;
+    c.patch = 14;
+    c.temporal = 1;
+    c.merge = 3;
+    c.max_image_tokens = 16;
+    c.image_token = "<image>";
+    c.tok_image = 100;
+    c.image_min_pixels = c.video_min_pixels = 14 * 14;
+    c.image_max_pixels = c.video_max_pixels = 1024 * 1024;
+    /* Pass holds 18 patches -> 2 merged rows (merge=3 -> 9 patches/row). A 14x56 image (1x4
+     * patches = 4 <= 18) ceil-merges to 1x2 = 2 rows (fits); a 14x98 image (1x7 patches = 7 <= 18)
+     * ceil-merges to 1x3 = 3 > 2 rows (must be refused). */
+    c.max_patches = 18;
+    c.min_frames = 1;
+    c.max_frames = 1;
+    c.fps = 1.0;
+
+    Processor p;
+    REQUIRE_EQ(p.init(c, one_tok), RAD_OK);
+
+    std::shared_ptr<Item> ok_it;
+    std::string why;
+    CHECK_EQ(p.image_from(frame(0, 14, 56), &ok_it, &why), RAD_OK);
+    CHECK(ok_it != nullptr);
+
+    std::shared_ptr<Item> bad_it;
+    why.clear();
+    CHECK_EQ(p.image_from(frame(0, 14, 98), &bad_it, &why), RAD_E_INVAL);
+    CHECK(bad_it == nullptr);
+    CHECK(!why.empty());
 }
 
 RAD_TEST_MAIN()

@@ -43,7 +43,9 @@ struct Ctx {
     const int8_t* tab;      /* the form's table, staged in LDS */
     uint32_t N, nkb;
     uint32_t run_tiles;     /* a trellis run's 16-row tiles */
+    uint32_t reserved;      /* explicit zero in value-initialized replay arguments */
 };
+static_assert(sizeof(Ctx) == 40 && __builtin_offsetof(Ctx, reserved) == 36);
 
 /* The LDS tile a unit is transposed through: 16 rows of 128 bytes and 8 of padding, so the sixteen
  * rows' 8-byte fragment reads fall on distinct banks. */

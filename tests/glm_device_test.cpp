@@ -72,15 +72,16 @@ int launch(const RadKernelInfo* k, std::vector<RadTensor> t, std::vector<RadPara
     return rad_launch(k->launch, std::move(t), std::move(p), s);
 }
 
+/* A card glm's kernels run on, made current: on a host with cards of several architectures device 0
+ * may not be one (libr4d's rows, compared against here, are built for the same targets). */
 bool have_card() {
-    RadDeviceProps dp{};
-    return rad_dev_count() >= 1 && rad_dev_props(0, &dp) == RAD_OK && !dp.is_host_backend;
+    return rad_use_card_for(lib("RAD_GLM_LIB_OVERRIDE", RAD_GLM_LIB)) >= 0;
 }
 
 }  /* namespace */
 
 TEST(the_fused_clamped_swiglu_quantiser_is_the_libr4d_chain_byte_for_byte) {
-    if (!have_card()) SKIP("no card");
+    if (!have_card()) SKIP("no card glm runs on");
     Plugin r4d, glm;
     const char* pr = lib("RAD_R4D_LIB_OVERRIDE", RAD_R4D_LIB);
     const char* pg = lib("RAD_GLM_LIB_OVERRIDE", RAD_GLM_LIB);
@@ -182,7 +183,7 @@ float bf16f(uint16_t h) { uint32_t b = (uint32_t)h << 16; float f; std::memcpy(&
 }  /* namespace */
 
 TEST(the_int8_latent_reader_agrees_with_the_host_reader) {
-    if (!have_card()) SKIP("no card");
+    if (!have_card()) SKIP("no card glm runs on");
     Plugin glm, ref;
     const char* pg = lib("RAD_GLM_LIB_OVERRIDE", RAD_GLM_LIB);
     const char* pr = lib("RAD_REF_LIB_OVERRIDE", RAD_REF_LIB);
@@ -318,7 +319,7 @@ TEST(the_int8_latent_reader_agrees_with_the_host_reader) {
  * levels back to the model's basis and reduces there, the plugin rotates the query and the partial
  * sums -- so this is a check within bf16 rounding of the output, like the int8 case above. */
 TEST(the_rotated_int6_latent_reader_agrees_with_the_host_reader) {
-    if (!have_card()) SKIP("no card");
+    if (!have_card()) SKIP("no card glm runs on");
     Plugin glm, ref;
     const char* pg = lib("RAD_GLM_LIB_OVERRIDE", RAD_GLM_LIB);
     const char* pr = lib("RAD_REF_LIB_OVERRIDE", RAD_REF_LIB);

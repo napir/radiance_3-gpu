@@ -102,6 +102,9 @@ struct SrcTensor {
      * z-lab's int4 (Import::ParoI4) is the same without the fifth-bit planes (aux[0], aux[2] null). */
     int                  pbits = 0;            /* 5 for int5-bitplane, 4 for z-lab's plain AWQ-packed int4; 0 otherwise */
     const SrcTensor*     aux[3] = { nullptr, nullptr, nullptr };
+    /* ComfyUI ConvRot (comfy_quant int8_tensorwise with convrot=true): power-of-4 group size of
+     * the orthogonal regular Hadamard rotation applied along K (e.g. 64, 256). 0 when unrotated. */
+    int32_t              convrot_group = 0;
     std::vector<LoraPatch> loras;    /* deferred PEFT/ComfyUI LoRA patches applied on read */
 
     int64_t numel() const {
@@ -143,10 +146,15 @@ inline bool uses_modernbert_tokenizer(const RadModelMeta& meta) {
 }
 
 int meta_from_config_json(const std::string& dir, MetaOwn* out);
+/* Mistral's native params.json (no config.json): its keys flattened as config.json's are, the typed
+ * fields from Mistral's names, the arch recognised from the family's blocks ("mistrallarge5"), else
+ * "mistral". RAD_E_NOTFOUND, silently, when `dir` has no params.json. */
+int meta_from_params_json(const std::string& dir, MetaOwn* out);
 /* quantization_config's quant_method and fmt as the plugin descriptor ("fp8_e4m3"), "" without. */
 std::string quant_descriptor(const MetaOwn& m);
 int meta_merge_config_json(const std::string& dir, const std::string& prefix, MetaOwn* out);
-int meta_from_gguf(GgufFile& g, MetaOwn* out);
+/* `parts`: a GGUF split's other parts, searched too for the tensors some keys are read from. */
+int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>& parts = {});
 
 /* ================================================================== the checkpoint */
 class Checkpoint {
@@ -156,7 +164,8 @@ public:
     Checkpoint& operator=(const Checkpoint&) = delete;
 
     /* A .gguf, a .safetensors, a model.safetensors.index.json, or the directory holding one,
-     * plus the metadata beside it. */
+     * plus the metadata beside it. Of a GGUF split, the first part: the others are read beside
+     * it (open_gguf_parts). */
     int open(const std::string& path);
     /* Merge a second checkpoint under `prefix`: a drafter shipped as its own repository (DFlash2)
      * borrows the target's embedding and head, so it goes into the target's container with its
@@ -175,6 +184,11 @@ public:
      * than from beside the checkpoint, for a single-file checkpoint that ships none of them (the
      * text encoder's repository describes such a release). */
     void set_meta_dir(const std::string& dir) { meta_dir_ = dir; }
+    /* Before open(): skip shards listed in a safetensors index that are absent from disk (used by
+     * rad-convert --reuse so untouched weights can be copied from an existing container without
+     * staging every shard). */
+    void set_allow_missing_shards(bool allow) { allow_missing_shards_ = allow; }
+    const std::vector<std::string>& missing_shards() const { return missing_shards_; }
 
     /* Merge PEFT/ComfyUI adapters lazily into the tensors they name: `path` is a .safetensors file
      * or a directory of them, of `<module>.lora_A.weight` [r, K] and `<module>.lora_B.weight`
@@ -186,9 +200,17 @@ public:
      * "unet.") prepended, or Kohya `lora_unet_` underscored match; a module the checkpoint does not
      * have is refused by name.
      *
+     * The scale: when an adapter_config.json beside the adapter states `lora_alpha`, its rules as
+     * the runtime loader reads them (lora::read_adapter_scaling): alpha / r, alpha / sqrt(r) with
+     * `use_rslora`, per module by `rank_pattern` / `alpha_pattern`. A module whose rank differs
+     * from the config's, whose `.alpha` / __metadata__ alpha disagrees with it, or whose scale is no
+     * finite f32 is refused. The config is the one in the directory, or in a single file's own
+     * directory, related or not.
+     * Without one: `.alpha` / r, else the safetensors __metadata__ `alpha` / r, else 1.
+     *
      * Patches are stored as `LoraPatch` entries evaluated on-the-fly by `ckpt_rows_f32` /
-     * `ckpt_plane_rows` (`W += strength (alpha / r, or 1 without alpha) B A` in f32 rounded to the
-     * target's plain bf16/f16/f32 dtype after each patch). Call right after open(): `t.data` stays
+     * `ckpt_plane_rows` (`W += strength * scale * B A` in f32 rounded to the target's plain
+     * bf16/f16/f32 dtype after each patch). Call right after open(): `t.data` stays
      * pointed at the base mapping and `owned_` stays empty, avoiding full-model RAM copies.
      * `merged` receives the targets' names.
      *
@@ -224,6 +246,8 @@ public:
     /* Rows [r0, r0 + n) along dim 0 of a plainly stored tensor, as a view owned here (a
      * RAD_MAP_ROWS piece). Null, with the reason logged, when the rows are not there. */
     const SrcTensor* rows(const SrcTensor& st, int64_t r0, int64_t n, const char* declared);
+    /* A view of `st` tagged with ComfyUI's ConvRot group size along K, owned here. */
+    const SrcTensor* with_convrot(const SrcTensor& st, int32_t group);
 
     /* FP8's block, from quantization_config.weight_block_size; 128x128 when it says nothing. */
     int64_t fp8_block_rows() const { return fp8_br_; }
@@ -261,8 +285,14 @@ public:
      * describe the tool, not a served format. */
     /* PerTensor: hf_quant_config.json's per-tensor parameter groups (Inkling 2's release), which
      * decide each tensor's form and take precedence over config.json's quantization_config. */
+    /* MistralMx: Mistral's native release with `converted.PackMxfp4RoutedExperts` (params.json,
+     * NemoChonk): routed experts as `X.weight` U8 [N, K/2] (two e2m1 codes a byte, along K)
+     * beside `X.weight_scale` U8 [N, K/32] e8m0 -- `fp4_e2m1*e8m0[1x32]` byte for byte when the
+     * even element is in the low nibble (kMistralMxfp4EvenLowNibble, checkpoint.cpp) -- and every
+     * other weight stock: the BF16 trunk reads as stored, its F32 `X.qscale_weight` MX block
+     * scales stay plain tensors a plugin may declare (a later MXFP8 trunk option). */
     enum class Import { None, Gptq, QuarkMx, ErnieMx, CtInt4, ParoMx, ParoM2, ParoI5, ParoI4,
-                        Nvfp4, CtFp8, ModelOpt, PerTensor, Gguf, Fp8Mx };
+                        Nvfp4, CtFp8, ModelOpt, PerTensor, Gguf, Fp8Mx, MistralMx };
     Import imports() const { return import_; }
     /* The form `name` is read in: a drafter merged by add_draft ships its own quantisation (a
      * ModelOpt NVFP4 drafter beside a bf16 target), so names under its prefix take that one. */
@@ -303,6 +333,7 @@ private:
     int finish_kandinsky_sr();
     int finish_kandinsky6_sr();
     int finish_ideogram46();
+    int finish_minimaxh3();
     int open_flashvsr();
     int open_sgm();
     int open_hy3d(const std::string& weights);
@@ -310,12 +341,17 @@ private:
     int open_esrgan(bool torch);
     int open_realplksr(bool torch);
     int open_dat(bool torch);
+    int open_u2net(bool torch);
     int open_seedvr2();
     int add_companions();
     int add_torch_files();
     int add_torch(std::unique_ptr<TorchZipFile> tz, const std::string& prefix);
     int add_onnx_files();
     int open_gguf(const std::string& path);
+    /* A GGUF split's other parts, opened beside its first and read with it as one checkpoint. */
+    int open_gguf_parts(const std::string& path);
+    /* `g`'s tensors into the namespace, row-major, pointing into its mapping. */
+    int add_gguf_tensors(const GgufFile& g);
     void detect_import();
     /* Inkling 2 stores each expert's gate and up rows interleaved (row 2i gate, 2i+1 up); the
      * engine reads [gate; up]. Permutes w13 and its scale rows, owned, before anything reads them. */
@@ -342,10 +378,17 @@ private:
      * (`ming.rope`, `ming.drope`, `ming.dt`, `ming.temb`, `ming.tok_zero`, `ming.tok_spk`, and
      * CAM++ batch-norm/filterbank tables when campplus.onnx is present). */
     int ming3tts_tables();
+    /* VoxCPM2's fixed tables, computed at convert from config.json and model buffers
+     * (`voxcpm2.rope`, `voxcpm2.dit_rope`, `voxcpm2.dt`, `voxcpm2.temb`, and the 48 kHz
+     * SampleRateConditionLayer scale/bias slices when audiovae.pth is present). */
+    int voxcpm2_tables();
 
     enum Kind { None, Gguf, SafeT } kind_ = None;
     std::string path_, dir_, tok_dir_, meta_dir_;
+    bool        allow_missing_shards_ = false;
+    std::vector<std::string> missing_shards_;
     GgufFile    gguf_;
+    std::vector<std::unique_ptr<GgufFile>> gguf_parts_;   /* a split's parts after the first */
     MetaOwn     meta_;
     std::vector<std::unique_ptr<SafeTensorsFile>> shards_;
     std::vector<std::unique_ptr<SafeTensorsFile>> lora_files_;

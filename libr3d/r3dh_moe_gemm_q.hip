@@ -1999,3 +1999,40 @@ bool r3dh_moe_in_decode_band(long long T, long long n_expert) {
 }
 
 extern "C" int64_t r3dh_rad_moe_gemm_w4a8_scratch(const RadArgs* a) { return moeq_map_scratch(a); }
+
+/* The four-class forms (ncls 4): an expert e reads class e % 4's table at entry e / 4, the same
+ * launches as the two-class rows above. Ported from libhalo/halo_moe_gemm_q.hip's mod4 entries. */
+extern "C" int r3dh_rad_moe_gemm_w4a8_mod4(const RadArgs* a, RadStream stream) {
+    const char* wdt = r3dh_gets(a, "dtype");
+    if (wdt && !std::strcmp(wdt, "w4nl64a8h")) return moe_gemm_launch<2>(a, stream, 4);
+    if (wdt && !std::strcmp(wdt, "w4nl32a8h")) return moe_gemm_launch<3>(a, stream, 4);
+    if (wdt && !std::strcmp(wdt, "w5nl64a8h")) return moe_gemm_launch<4>(a, stream, 4);
+    return moe_gemm_launch<1>(a, stream, 4);
+}
+
+extern "C" int r3dh_rad_moe_gemm_w4a8i8_mod4(const RadArgs* a, RadStream stream) {
+    const char* wdt = r3dh_gets(a, "dtype");
+    if (wdt && !std::strcmp(wdt, "w4nl64a8i8h")) return moe_gemm_launch<2>(a, stream, 4);
+    if (wdt && !std::strcmp(wdt, "w4nl32a8i8h")) return moe_gemm_launch<3>(a, stream, 4);
+    if (wdt && (!std::strcmp(wdt, "w4a8i8") || !std::strcmp(wdt, "w4a8i8h")))
+        return moe_gemm_launch<1>(a, stream, 4);
+    return R3DH_NO(RAD_E_DTYPE);
+}
+
+extern "C" int r3dh_rad_moe_gemm_i8a8_mod4(const RadArgs* a, RadStream s) {
+    const char* wdt = r3dh_gets(a, "dtype");
+    if (!wdt || (std::strcmp(wdt, "i8a8") && std::strcmp(wdt, "i8a8h"))) return R3DH_NO(RAD_E_DTYPE);
+    return moe_gemm_launch<5>(a, s, 4);
+}
+
+/* The plain (two-class) form of the int8-expert GEMM, as libhalo's halo_rad_moe_gemm_i8a8: dtype
+ * i8a8 / i8a8h, a_group 128 or 256 (one activation scale per 256 of K, kModeAg2). The native shim
+ * r3d_rad_moe_gemm_i8a8 serves only a_group 128; this is the row's 256 band. */
+extern "C" int r3dh_rad_moe_gemm_i8a8(const RadArgs* a, RadStream s) {
+    const char* wdt = r3dh_gets(a, "dtype");
+    if (!wdt || (std::strcmp(wdt, "i8a8") && std::strcmp(wdt, "i8a8h"))) return R3DH_NO(RAD_E_DTYPE);
+    return moe_gemm_launch<5>(a, s);
+}
+
+/* The run map's bytes for the q row's own scratch slot: one body, as in libhalo. */
+extern "C" int64_t r3dh_rad_moe_gemm_q_scratch(const RadArgs* a) { return moeq_map_scratch(a); }

@@ -1,0 +1,64 @@
+# nemochonk-flash-iq3r.recipe -- Layer-banded single-cohort IQ3R (~176 GiB with Pixtral vision, ~3.52 bpw text)
+# for mistralai/NemoChonk-Flash-422B-A24B-Preview (92 sublayers / 52 blocks; 36 trunk MoE
+# blocks at mixer indices [5,7,9,12,14,16,19,21,23,26,28,30,33,35,37,40,42,44,47,49,51,53,
+# 56,58,60,63,65,67,70,72,74,77,79,81,84,86] + 1 sequential MTP MoE block at mtp.blk.92).
+#
+# Design:
+# - Every MoE layer uses a SINGLE uniform bit-width cohort (`u4` or `u3`) so MoeQ::EFmt
+#   never splits a layer into multiple grouped-GEMM launches (always 2 moe_gemm_iqr launches
+#   per layer at full 64-CU wave occupancy, and every expert stays >= 3 bits).
+# - Hadamard rotation (`transform=fwht128`) + 65,536-state MAD Viterbi trellis (`tcq=16
+#   tcq_code=mad`) calibrated from Tier-0 live per-expert activation Gram Hessians (`EXPCALIB`)
+#   smooths native 4-bit MXFP4 grid coordinates into near-Gaussian rotated coordinates.
+# - TP4 group divisibility: `gdp_out.weight` (K = 2560, TP4 K/4 = 640) and column-sharded
+#   `ffn_latent_out.weight` (K = 1536, TP4 K/4 = 384) use rotated `group=128` (`scale=bf16`)
+#   because 640 % 256 != 0 and 384 % 256 != 0 at TP4 (`arch/common/rad_linear.h` requires
+#   K_shard % group == 0); all other trunk projections divide 256 cleanly at TP1/TP2/TP4.
+# - Entry MoE down-projection (first MoE block, blk.5) and the final 5 trunk MoE blocks
+#   (blk.77, blk.79, blk.81, blk.84, blk.86) stay `u4` keystones using explicit lines
+#   (core/format/recipe.cpp glob matching supports `*` and `?` only, not `{...}` braces).
+#   Bulk MoE layers and MTP (`mtp.blk.92`) use `u3` trellis codes.
+#
+# Usage (once Flash variant keys, per-linear g8 probe, and expert_iqr land):
+#   EXPCALIB=/path/to/flash-tier0-expcalib \
+#   rad-convert /path/to/NemoChonk-Flash-422B-A24B-Preview \
+#       --recipe data/recipes/nemochonk-flash-iq3r.recipe \
+#       --chat-template deploy/chat-templates/mistrallarge5.jinja \
+#       --set quantization_config.quant_method=w8a8 \
+#       --set quantization_config.fmt=fwht128 \
+#       -o nemochonk-flash-422b-iq3r.rad
+
+# 1. IQ8R (group=256) trunk & shared/dense MLPs + TP4-safe rotated i8 (group=128) gdp_out / ffn_latent_out + int8 head
+blk.*.gdp_in.weight                 rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.gdp_out.weight                rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*blk.*.attn_qkv.weight              rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_output.weight           rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_idx_wq_b.weight         rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_up.weight                 rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_latent_in.weight         rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_latent_out.weight        rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_up_shexp.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_down_shexp.weight        rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+output.weight                       rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+# 2. Entry (blk.5) & exit keystone MoE bands (blk.77, 79, 81, 84, 86) at u4 tcq=16 (single uniform cohort per matrix,
+#    f32 row-scaled MAD trellis matching MoeQ format 11 / moe_gemm_iqr; 7168 % 512 == 0, 1536 % 512 == 0)
+blk.5.ffn_down_exps.*.weight        gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=${EXPCALIB}
+blk.77.ffn_gate_up_exps.*.weight    gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=${EXPCALIB}
+blk.77.ffn_down_exps.*.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=${EXPCALIB}
+blk.79.ffn_gate_up_exps.*.weight    gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=${EXPCALIB}
+blk.79.ffn_down_exps.*.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=${EXPCALIB}
+blk.81.ffn_gate_up_exps.*.weight    gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=${EXPCALIB}
+blk.81.ffn_down_exps.*.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=${EXPCALIB}
+blk.84.ffn_gate_up_exps.*.weight    gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=${EXPCALIB}
+blk.84.ffn_down_exps.*.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=${EXPCALIB}
+blk.86.ffn_gate_up_exps.*.weight    gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=${EXPCALIB}
+blk.86.ffn_down_exps.*.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=${EXPCALIB}
+
+# 3. Bulk trunk MoE layers & sequential MTP MoE layer (mtp.blk.92) at u3 tcq=16 (single uniform cohort per matrix;
+#    tcq_rows=512 on 7168-row gate_up and tcq_rows=256 on 1536-row down so GPU 64 KB LDS fits u3 Q=8192)
+blk.*.ffn_gate_up_exps.*.weight     gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=${EXPCALIB}
+blk.*.ffn_down_exps.*.weight        gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=${EXPCALIB}
+mtp.blk.*.ffn_gate_up_exps.*.weight gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=${EXPCALIB}
+mtp.blk.*.ffn_down_exps.*.weight    gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=${EXPCALIB}

@@ -1024,6 +1024,9 @@ struct Geom {
     float   theta      = 1e6f;
     float   rope_scale = 1.0f;
     RadYarn yarn;
+    /* Llama 3's frequency scaling, set by yarn_from only for a caller that serves it (its
+     * llama3_ok): every rotary that caller declares goes through decl_rotary, which passes it. */
+    RadLlama3 llama3{};
     /* M-RoPE: the checkpoint's `mrope_section`, if any. A multi-component rotary declares `rope`
      * with `rope_mode` and these sections and passes RadBatch::rope_pos; empty means
      * one-component NeoX over `positions`. Copied, because the container's strings may not
@@ -1845,12 +1848,20 @@ inline rad_op decl_rotary(RadBuilder* b, const Geom& g, const char* name,
         return optional ? rad_decl_op_optional(b, name, p, np, weights, nw)
                         : rad_decl_op(b, name, p, np, weights, nw);
     };
-    if (g.yarn.factor == 0.0f) return emit(params, n);
+    if (g.yarn.factor == 0.0f && g.llama3.factor == 0.0f) return emit(params, n);
     std::vector<RadParam> p(params, params + n);
-    p.push_back(RAD_F64("yarn_factor", g.yarn.factor));
-    p.push_back(RAD_F64("yarn_low", g.yarn.low));
-    p.push_back(RAD_F64("yarn_high", g.yarn.high));
-    p.push_back(RAD_F64("yarn_magnitude", g.yarn.magnitude));
+    if (g.yarn.factor != 0.0f) {
+        p.push_back(RAD_F64("yarn_factor", g.yarn.factor));
+        p.push_back(RAD_F64("yarn_low", g.yarn.low));
+        p.push_back(RAD_F64("yarn_high", g.yarn.high));
+        p.push_back(RAD_F64("yarn_magnitude", g.yarn.magnitude));
+    }
+    if (g.llama3.factor != 0.0f) {
+        p.push_back(RAD_F64("llama3_factor", g.llama3.factor));
+        p.push_back(RAD_F64("llama3_low", g.llama3.low));
+        p.push_back(RAD_F64("llama3_high", g.llama3.high));
+        p.push_back(RAD_F64("llama3_orig", g.llama3.orig));
+    }
     return emit(p.data(), (int)p.size());
 }
 
@@ -1871,10 +1882,15 @@ inline rad_op decl_rotary(RadBuilder* b, const Geom& g, const char* name,
  *                    `original_max_position_embeddings`, `beta_fast`/`beta_slow` and `truncate`
  *                    give, cos/sin scaled by `attention_factor` (default 1 + 0.1 ln factor). The
  *                    factor is the config's, read as vLLM and transformers read it.
+ *   llama3           Llama 3's frequency scaling (`factor`, `low_freq_factor`, `high_freq_factor`,
+ *                    `original_max_position_embeddings`, transformers' defaults 8, 1, 4, 8192),
+ *                    into `g.llama3`, only where the caller passes `llama3_ok`: a plugin that
+ *                    declares every rotary through decl_rotary. Others refuse it by name.
  *
- * Anything else -- llama3, longrope, dynamic -- is refused by name, as is YaRN's `mscale` form. A
+ * Anything else -- longrope, dynamic -- is refused by name, as is YaRN's `mscale` form. A
  * refusal leaves the geometry as it was. */
-inline int yarn_from(Geom& g, const RadModelMeta* meta, const char* prefix, int64_t rot) {
+inline int yarn_from(Geom& g, const RadModelMeta* meta, const char* prefix, int64_t rot,
+                     bool llama3_ok = false) {
     const std::string root(prefix);
     const char* who = root.empty() ? "target" : "draft";
     const std::vector<std::string> homes = root.empty()
@@ -1890,6 +1906,7 @@ inline int yarn_from(Geom& g, const RadModelMeta* meta, const char* prefix, int6
     }
     if (!type || !std::strcmp(type, "default") || !std::strcmp(type, "mrope")) {
         g.yarn = {};
+        g.llama3 = {};
         g.rope_scale = 1.0f;
         return RAD_OK;
     }
@@ -1911,12 +1928,29 @@ inline int yarn_from(Geom& g, const RadModelMeta* meta, const char* prefix, int6
             return RAD_E_INVAL;
         }
         g.yarn = {};
+        g.llama3 = {};
         g.rope_scale = scale;
+        return RAD_OK;
+    }
+    if (llama3_ok && !std::strcmp(type, "llama3")) {
+        const RadLlama3 l3 = { (float)get("factor", 8.0), (float)get("low_freq_factor", 1.0),
+                               (float)get("high_freq_factor", 4.0),
+                               (float)get("original_max_position_embeddings", 8192.0) };
+        if (!rad_llama3_valid(l3) || l3.factor == 0.0f) {
+            fprintf(stderr, "radiance: %s llama3 rotary scaling (%s) needs a finite factor >= 1, "
+                            "0 < low_freq_factor < high_freq_factor and "
+                            "original_max_position_embeddings > 0\n", who, home.c_str());
+            return RAD_E_INVAL;
+        }
+        g.yarn = {};
+        g.llama3 = l3;
+        g.rope_scale = 1.0f; /* llama3 scales frequencies; it does not divide positions. */
         return RAD_OK;
     }
     if (std::strcmp(type, "yarn")) {
         fprintf(stderr, "radiance: %s rotary type '%s' (%s) is not implemented; default, linear "
-                        "and yarn are\n", who, type, type_key.c_str());
+                        "and yarn are%s\n", who, type, type_key.c_str(),
+                !std::strcmp(type, "llama3") ? " (llama3 only where the plugin declares it)" : "");
         return RAD_E_UNSUPPORTED;
     }
     /* `truncate` is a JSON boolean; the converter writes 1 or 0, and true/false are accepted. */
@@ -1961,6 +1995,7 @@ inline int yarn_from(Geom& g, const RadModelMeta* meta, const char* prefix, int6
         return RAD_E_INVAL;
     }
     g.yarn = y;
+    g.llama3 = {};
     g.rope_scale = 1.0f; /* YaRN blends frequencies; it does not divide positions. */
     return RAD_OK;
 }
@@ -2144,20 +2179,25 @@ inline int drafter_geom(Geom& dg, const Geom& target, const RadModelMeta* meta, 
 /* The drafter's own KV group, bound to its layers from `base_layer`: it differs from the trunk's
  * in layer count and head geometry. A `window` > 0 makes it RAD_KV_WINDOW, which recycles blocks
  * below the window. Its dtype is --kv-cache-dtype, like every attention cache, and is written to
- * dg.kv_dtype. Under a rotated trunk (i4r / i6r) the drafter keeps the int8 cache: the rotated
+ * dg.kv_dtype. Under a rotated or fp8 trunk (i4r / i6r / f8e4m3) the drafter keeps the int8 cache:
  * rows are at the trunk's geometry only, and the drafter's few layers hold little of the pool. */
 inline int drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx, Geom& dg,
-                            int64_t window, int base_layer, rad_kvgroup* out) {
+                            int64_t window, int base_layer, rad_kvgroup* out,
+                            uint32_t layer_mask = 0, const char* group_name = "kv_draft") {
     RadKVGroupDecl d{};
     d.kind      = window > 0 ? RAD_KV_WINDOW : RAD_KV_FULL;
-    d.dtype     = (ctx && (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R))
+    d.dtype     = (ctx && (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R ||
+                           ctx->kv_dtype == RAD_F8E4M3))
                       ? (uint32_t)RAD_I8 : rad_kv_cache_dtype(ctx, RAD_BF16);
     d.window    = window;
     d.n_head_kv = dg.n_head_kv;
     d.head_dim  = dg.head_dim;
-    *out = rad_decl_kv_group(b, nm.f("kv_draft"), &d);
-    for (int64_t l = 0; l < dg.n_layer; ++l)
-        RAD_ARCH_TRY(rad_bind_layer_kv(b, base_layer + (int)l, *out));
+    *out = rad_decl_kv_group(b, nm.f("%s", group_name), &d);
+    for (int64_t l = 0; l < dg.n_layer; ++l) {
+        if (layer_mask && l >= 32) return RAD_E_INVAL;
+        if (!layer_mask || ((layer_mask >> l) & 1u))
+            RAD_ARCH_TRY(rad_bind_layer_kv(b, base_layer + (int)l, *out));
+    }
     dg.kv_dtype = rad_dtype_name(d.dtype);
     return RAD_OK;
 }

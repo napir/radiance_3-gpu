@@ -15,6 +15,7 @@
 #endif
 
 #include <dirent.h>
+#include <unistd.h>
 
 #include <cstddef>
 #include <cstdio>
@@ -83,12 +84,40 @@ static const RadConstraint cGdnConvRecurrent[] = {
     C_EQ("conv_width", 4), C_EQ("head_k", 128), C_EQ("head_v", 128), C_GE("q_len", 1)
 };
 static const RadConstraint cGdnRecurrent[] = { C_EQ("head_k", 128), C_EQ("head_v", 128) };
+/* cdna_gdp.hip: head_k compiled in, head_v whole 32-row slices (an anchor group a workgroup).
+ * gdp_chunk walks the rows token by token (a pipelined recurrent kernel), so it serves every
+ * householder count and any `chunk` (equal to any block to summation order). */
+static const RadConstraint cGdpUpdate[] = {
+    C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
+    C_GE("householder", 1), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
+    C_IN("mode", "prefill verify"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGdpChunk[] = {
+    C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
+    C_GE("householder", 1), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
+    C_IN("dtype", "bf16"),
+};
+/* cdna_gdp_mixer.hip: the 4-tap conv at dilation 1; cdna_quant.hip: the GDP output tail. */
+static const RadConstraint cPleConvW4[] = {
+    C_IN("dtype", "bf16"), C_EQ("width", 4), C_EQ("dilation", 1), C_GE("n", 1),
+};
+static const RadConstraint cGdpGateHadI8g[] = {
+    C_GE("M", 1), C_DIV("n", 128), C_GE("head_dim", 64), C_LE("head_dim", 128), C_DIV("head_dim", 64), C_EQ("group", 128), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cGemmNtBias[]    = { C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1) };
 static const RadConstraint cAttnDenseBf16[] = {
     C_IN("dtype", "bf16"), C_GE("head_dim", 2), C_LE("head_dim", 1152), C_GE("gqa", 1)
 };
 static const RadConstraint cQuantFp8[] = {
     C_IN("dtype", "bf16"), C_EQ("group", CDNA_FP8_BLOCK), C_DIV("n", 4)
+};
+static const RadConstraint cQuantFp8G32[] = {
+    C_IN("dtype", "bf16"), C_EQ("group", 32), C_DIV("n", 32)
+};
+static const RadConstraint cMoeMx[] = {
+    C_GE("M", 1), C_LE("M", 32767), C_GE("N", 1), C_DIV("K", 128),
+    C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
+    C_EQ("group", 128), C_IN("dtype", "mxfp4a8"),
 };
 static const RadConstraint cQuantI8g[] = {
     C_IN("dtype", "bf16"), C_EQ("group", 128), C_DIV("n", 4)
@@ -366,7 +395,243 @@ static const RadConstraint cXca[]        = { C_IN("dtype", "bf16"), C_GE("head_d
 static const RadConstraint cGateMix[]    = { C_IN("dtype", "bf16"), C_GE("n", 1) };
 static const RadConstraint cPoolWide[]   = { C_IN("dtype", "bf16"), C_GE("n", 1), C_GE("k", 1024) };
 
+/* NemoChonk's elementwise ops (cdna_nemochonk_elem.hip, libr4d's rows carried over). */
+static const RadConstraint cRelu2Clamped[] = { C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16") };
+static const RadConstraint cRouterSigScat[] = { C_GE("M", 1), C_LE("M", 64), C_LE("n_expert", 512), C_LE("top_k", 32) };
+static const RadConstraint cWresHq[] = { C_GE("M", 1), C_DIV("n", 128), C_LE("n", 8192), C_GE("streams", 1), C_LE("streams", 8), C_GE("group", 128), C_LE("group", 256), C_IN("dtype", "bf16") };
+static const RadConstraint cRelu2HadI8g[] = { C_GE("M", 1), C_DIV("n", 128), C_GE("group", 128), C_LE("group", 256), C_IN("dtype", "bf16") };
+static const RadConstraint cGemmQEpiFp8[] = { C_IN("dtype", "i8a8h"), C_EQ("group", 128), C_GE("M", 1), C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 32), C_EQ("out_group", 32) };
+static const RadConstraint cGemmQEpiR2[] = { C_IN("dtype", "i8a8h"), C_EQ("group", 128), C_GE("M", 1), C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 128) };
+static const RadConstraint cGateHadI8g[] = { C_GE("M", 1), C_DIV("n", 128), C_GE("group", 128), C_LE("group", 256), C_IN("dtype", "bf16") };
+static const RadConstraint cSconvW4[] = { C_IN("dtype", "bf16"), C_EQ("width", 4), C_GE("heads", 0),
+                                          C_DIV("n", 8) };
+static const RadConstraint cAttnResMix1[] = { C_GE("n_state", 0), C_LE("n_state", 7), C_EQ("n_query", 1),
+                                              C_LE("n", 3072), C_IN("dtype", "bf16") };
+/* libr4d's Inkling 2 fusions (cdna_ink_fused.hip), at libr4d's constraints */
+static const RadConstraint cLoopCtl[] = {
+    C_GE("M", 1), C_LE("M", 16), C_GE("n", 1), C_LE("n", 8192),
+    C_GE("rank", 1), C_LE("rank", 256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cLoopCtlBlend[] = { C_GE("n", 1), C_IN("dtype", "bf16") };
+static const RadConstraint cKvClipNormStoreBf16[] = {
+    C_GE("block_size", 1), C_DIV("head_dim", 4), C_LE("head_dim", 256), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cKvClipNormStoreI8[] = {
+    C_GE("block_size", 1), C_DIV("head_dim", 4), C_LE("head_dim", 256), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cQrL2Clip[] = {
+    C_GE("nq", 1), C_GE("gq", 1), C_GE("nr", 1), C_GE("gr", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnResMixMulti[] = { C_GE("n_state", 0), C_LE("n_state", 15), C_IN("dtype", "bf16") };
+static const RadConstraint cAttnRel[] = {
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8"), C_EQ("head_dim", 128), C_EQ("gqa", 3),
+    C_EQ("block_size", 16), C_GE("q_len", 1), C_GE("d_rel", 1), C_LE("d_rel", 32), C_GE("extent", 1)
+};
+static const RadConstraint cRelu2QFp8[] = { C_GE("M", 1), C_DIV("n", 32), C_EQ("group", 32), C_IN("dtype", "bf16") };
+static const RadConstraint cWres[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16") };
+static const RadConstraint cWresWrn[] = {
+    C_GE("M", 1), C_GE("n", 1), C_LE("n", 8192), C_GE("streams", 1), C_LE("streams", 8),
+    C_IN("dtype", "bf16") };
+/* NemoChonk's sparse attention and the DSA indexer (cdna_sdsa.hip, cdna_dsa_index.hip): libr4d's
+ * row names and limits, so the same checks apply. */
+static const RadConstraint cDsaIndexStore[] = { C_GE("M", 1), C_EQ("n", 128), C_GE("block_size", 1) };
+static const RadConstraint cDsaTokenScore[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_EQ("n", 128), C_GE("heads", 1), C_LE("heads", 64),
+    C_GE("window", 0), C_GE("block_size", 1), C_GE("seqs", 1), C_IN("dtype", "fp8_e4m3")
+};
+static const RadConstraint cDsaTokenSelect[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("topk", 1), C_GE("window", 0), C_GE("block_size", 1),
+    C_GE("seqs", 1)
+};
+static const RadConstraint cMqaSparseBf16[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64), C_EQ("head_dim", 256),
+    C_GE("block_size", 1), C_IN("dtype", "bf16"), C_IN("kv_dtype", "bf16")
+};
+static const RadConstraint cMqaSparseFp8ds[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64), C_EQ("head_dim", 256),
+    C_GE("block_size", 1), C_IN("dtype", "bf16"), C_IN("kv_dtype", "fp8_ds")
+};
+static const RadConstraint cDsaQuantPow2[] = { C_GE("M", 1), C_GE("n", 1), C_LE("n", 4096), C_IN("dtype", "bf16") };
+static const RadConstraint cKvStoreFp8ds[] = {
+    C_GE("M", 1), C_GE("head_dim", 128), C_LE("head_dim", 4096), C_DIV("head_dim", 128),
+    C_GE("block_size", 1)
+};
+
+static const RadConstraint cEmbedAttn128[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_EQ("head_dim", 128), C_EQ("causal", 0) };
+
+static const RadConstraint cGemmNtF32M16[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 16), C_GE("N", 1), C_DIV("K", 8) };
+
+static const RadConstraint cRouterSigW64[] = {
+    C_GE("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
+    C_IN("dtype", "f32") };
+
 static const RadKernelInfo kKernels[] = {
+    { "router_sigmoid_topk_scatter_w64", "router_sigmoid_topk_scatter", "moe",
+      "router_sigmoid_topk_w64's selection and moe_scatter's sort in one 1024-thread block, with "
+      "the inverse table and the shared gate's fill when bound",
+      "M <= 64, experts <= 512, top_k <= 32, no `protect` list",
+      "f32 logits, bias and weights; i32 ids and sort tables",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cRouterSigScat), NOTUNE,
+      nullptr, nullptr, cdna_rad_router_sigmoid_topk_scatter, nullptr, nullptr, nullptr, nullptr },
+    { "router_sigmoid_gemm_topk_scatter_w64", "router_sigmoid_gemm_topk_scatter", "moe",
+      "gemm_nt_f32_m16 over the router (16 rows a launch), then router_sigmoid_topk_scatter_w64",
+      "M <= 64, experts <= 512, top_k <= 32, K a multiple of 8, no `protect` list",
+      "bf16 a, bf16 or f32 router, f32 logits",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cRouterSigScat), NOTUNE,
+      nullptr, nullptr, cdna_rad_router_sigmoid_gemm_topk_scatter, nullptr, nullptr, nullptr, nullptr },
+    { "router_sigmoid_topk_w64", "router_sigmoid_topk", "moe",
+      "sigmoid correction-bias routing, a Wave64 a row: one 64-bit wave maximum a selection round",
+      "single group, experts <= 512, top_k <= 32",
+      "f32 logits, bias and weights; i32 ids; libgeneric's selection and sums bit for bit",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cRouterSigW64), NOTUNE,
+      nullptr, nullptr, cdna_rad_router_sigmoid_topk, nullptr, nullptr, nullptr, nullptr },
+    { "gemm_nt_f32_m16", "gemm_nt_f32", "gemm",
+      "f32 router projection at decode/verify heights: a wave a column, the weight streamed",
+      "M <= 16, K a multiple of 8, 16-byte aligned x and w rows",
+      "bf16 x, f32 or bf16 w, f32 y and accumulation",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGemmNtF32M16), NOTUNE,
+      nullptr, nullptr, cdna_rad_gemm_nt_f32, nullptr, nullptr, nullptr, nullptr },
+    { "embed_attn_h128_bf16", "embed_attn", "attn",
+      "eager whole-segment encoder attention (the Pixtral tower): three passes over the keys",
+      "head_dim 128, noncausal, pitched rows; a workgroup a (row, head)",
+      "bf16 q, k, v and out, i32 cu_seqlens, f32 arithmetic at libref's rounding points",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cEmbedAttn128), NOTUNE,
+      nullptr, nullptr, cdna_rad_embed_attn, nullptr, nullptr, nullptr, nullptr },
+    { "wres_read_had_quant_i8g_bf16", "wres_read_had_quant_i8g", "quant",
+      "wres_read then rmsnorm_had_quant_i8g in one block a row, the read row kept in LDS",
+      "n <= 8192 a multiple of 128, streams <= 8, group 128 or 256; 1024 threads below 120 rows",
+      "bf16 streams, f32 logits, f32/bf16 gain, int8 codes, f32 scales, optional bf16 out",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cWresHq), NOTUNE,
+      nullptr, nullptr, cdna_rad_wres_read_had_quant_i8g, nullptr, nullptr, nullptr,
+      cdna_shape_wres_read_had_quant_i8g },
+    { "wres_read_had_quant_i8g_dual_bf16", "wres_read_had_quant_i8g_dual", "quant",
+      "two wres_read_had_quant_i8g ports over one read of the streams",
+      "as wres_read_had_quant_i8g_bf16; both gains in one dtype",
+      "bf16 streams, f32 logits, f32/bf16 gains, int8 codes, f32 scales, optional bf16 outs",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cWresHq), NOTUNE,
+      nullptr, nullptr, cdna_rad_wres_read_had_quant_i8g_dual, nullptr, nullptr, nullptr,
+      cdna_shape_wres_read_had_quant_i8g_dual },
+    { "relu2_clamped_had_quant_i8g_bf16", "relu2_clamped_had_quant_i8g", "quant",
+      "relu2_clamped, then the width-128 rotation and int8 groups (rmsnorm_had_quant_i8g's)",
+      "n a multiple of 128, group 128 or 256; a wave a (row, group)",
+      "bf16 x and optional out_bf16, i8 q, f32 scale",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cRelu2HadI8g), NOTUNE,
+      nullptr, nullptr, cdna_rad_relu2_clamped_had_quant_i8g, nullptr, nullptr, nullptr,
+      cdna_shape_relu2_clamped_had_quant_i8g },
+    { "gate_had_quant_i8g_bf16", "gate_had_quant_i8g", "quant",
+      "the gated attention output (bf16(act(gate)) x, bf16-rounded) rotated and quantised to int8 "
+      "for an i8a8h out projection; libr4d's arithmetic",
+      "n a multiple of the group (128 or 256), act sigmoid or silu, x_groups 1; a wave a (row, group)",
+      "bf16 gate and x, i8 q, f32 scale, optional bf16 product",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGateHadI8g), NOTUNE,
+      nullptr, nullptr, cdna_rad_gate_had_quant_i8g, nullptr, nullptr, nullptr, nullptr },
+#ifndef CDNA_NO_INK_FUSED
+    { "loop_ctl_bf16", "loop_ctl", "elem",
+      "Inkling 2 fused controller (libr4d port): two weightless RMS norms, down projection into f32 scratch, gain and forget projections, tanh and gated blend",
+      "M <= 16, n <= 8192, rank <= 256; two launches",
+      "bf16 x, msg, w_down, w_gain, w_forget and y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cLoopCtl), NOTUNE,
+      nullptr, nullptr, cdna_rad_loop_ctl, cdna_rad_loop_ctl_scratch, nullptr, nullptr, cdna_shape_loop_ctl },
+    { "loop_ctl_blend_bf16", "loop_ctl_blend", "elem",
+      "Inkling 2 controller elementwise tail (libr4d port): (1 - tanh(fp)) * x + tanh(gp) * msg",
+      "any M and n",
+      "bf16 x, msg, gp, fp and y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cLoopCtlBlend), NOTUNE,
+      nullptr, nullptr, cdna_rad_loop_ctl_blend, nullptr, nullptr, nullptr, cdna_shape_loop_ctl_blend },
+    { "plane_copy_bf16", "plane_copy", "elem",
+      "copy ref->shape[0] rows of width n from src to dst across [M, n] and [1, MT, n] planes (libr4d port)",
+      "any M and n; 16-byte vectorised when n and pitches are multiples of 8",
+      "bf16 src, ref and dst",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cLoopCtlBlend), NOTUNE,
+      nullptr, nullptr, cdna_rad_plane_copy, nullptr, nullptr, nullptr, nullptr },
+    { "kv_clip_norm_store_bf16", "kv_clip_norm_store", "attn",
+      "Inkling 2 fused K L2 clip + V weightless RMS norm + paged bf16 KV cache scatter (libr4d port), a 32-lane half-wave a head",
+      "head_dim <= 256 and a multiple of 4; negative or out-of-range slots are skipped",
+      "bf16 k, v and kv_cache; i32 slot_mapping",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cKvClipNormStoreBf16), NOTUNE,
+      nullptr, nullptr, cdna_rad_kv_clip_norm_store, nullptr, nullptr, nullptr, cdna_shape_kv_clip_norm_store },
+    { "kv_clip_norm_store_i8", "kv_clip_norm_store", "attn",
+      "Inkling 2 fused K L2 clip + V weightless RMS norm + paged int8 KV cache scatter (libr4d port), a 32-lane half-wave a head",
+      "head_dim <= 256 and a multiple of 4; negative or out-of-range slots are skipped",
+      "bf16 k and v; int8 kv_cache with per-head f16 scales; i32 slot_mapping",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cKvClipNormStoreI8), NOTUNE,
+      nullptr, nullptr, cdna_rad_kv_clip_norm_store, nullptr, nullptr, nullptr, cdna_shape_kv_clip_norm_store },
+    { "qr_l2_clip_bf16", "qr_l2_clip", "elem",
+      "Inkling 2 fused Q and R per-group L2 clip with optional position tau (libr4d port)",
+      "gq dividing nq, gr dividing nr",
+      "bf16 xq, wq, xr, wr, yq and yr; optional i32 positions",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cQrL2Clip), NOTUNE,
+      nullptr, nullptr, cdna_rad_qr_l2_clip, nullptr, nullptr, nullptr, cdna_shape_qr_l2_clip },
+    { "attn_res_mix3_bf16", "attn_res_mix3", "norm",
+      "Inkling 2 three-query block attention residuals sharing states and cur reads, optional gains (libr4d port)",
+      "any M and n; n_state <= 15",
+      "bf16 states, cur and y0..y2; f32 q0..q2; optional f32 or bf16 w0..w2",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cAttnResMixMulti), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_res_mix3, nullptr, nullptr, nullptr, cdna_shape_attn_res_mix3 },
+    { "attn_res_mix4_bf16", "attn_res_mix4", "norm",
+      "Inkling 2 four-query block attention residuals sharing states and cur reads (libr4d port)",
+      "any M and n; n_state <= 15",
+      "bf16 states, cur and y0..y3; f32 q0..q3",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cAttnResMixMulti), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_res_mix4, nullptr, nullptr, nullptr, cdna_shape_attn_res_mix4 },
+#endif
+    { "sconv_res_w4_bf16", "sconv_res", "conv",
+      "Inkling 2's short convolution with its residual: libgeneric's vec8 arithmetic with a tile's "
+      "8 rows, window, dyn and residual loaded before any is used",
+      "width 4, undilated, n a multiple of 8; heads 0 or a count dividing n into multiples of 8",
+      "bf16 activations, weights, dyn and conv state; i32 cu, slots, has_init and num_accepted",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cSconvW4), NOTUNE,
+      nullptr, nullptr, cdna_rad_sconv_res, nullptr, nullptr, nullptr, nullptr },
+    { "sconv_res_add_w4_bf16", "sconv_res_add", "conv",
+      "sconv_res_w4 with the stream residual added (y = add_resid + sconv_res(x))",
+      "width 4, undilated, n a multiple of 8; heads 0 or a count dividing n into multiples of 8",
+      "bf16 activations, weights, add_resid, dyn and conv state; i32 cu, slots, has_init and num_accepted",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cSconvW4), NOTUNE,
+      nullptr, nullptr, cdna_rad_sconv_res_add, nullptr, nullptr, nullptr, nullptr },
+    { "attn_res_mix_q1_bf16", "attn_res_mix", "norm",
+      "block attention residuals at one query: a block a row, values in registers, one block "
+      "reduction for the norms and scores and one for the gain's norm",
+      "n_query 1, n_state <= 7, n <= 3072",
+      "bf16 states, cur, addend and y; f32 or bf16 query and gain; f32 arithmetic",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cAttnResMix1), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_res_mix, nullptr, nullptr, nullptr, nullptr },
+    { "attn_paged_rel_h128_gqa3", "attn_paged_rel", "attn",
+      "attn_paged_bf16's Wave64 kernel with Inkling 2's relative-position bias (r . rel_proj[:, d] "
+      "for 0 <= d < extent, unscaled) and a sink logit per (row, head); split-KV at decode",
+      "head_dim 128, gqa 3, block_size 16, d_rel <= 32; any q_len (no MFMA prefill path)",
+      "bf16 q and out, bf16 or f32 r, rel_proj and sink; bf16 or int8 kv_cache; fp32 softmax",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE, ROW(cAttnRel), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_paged_rel_h128_gqa3, cdna_rad_attn_paged_rel_h128_gqa3_scratch,
+      nullptr, nullptr, nullptr },
+    { "relu2_clamped_quant_fp8_bf16", "relu2_clamped_quant_fp8", "quant",
+      "relu2_clamped then quant_act_fp8 in one pass: E4M3 codes over the bf16-rounded activation, "
+      "ue8m0 power-of-two scales when asked",
+      "group 32, n a multiple of 32; quant_act_fp8's lanes; optional active_rows",
+      "bf16 x and optional out_bf16, fp8_e4m3 q, f32 scale",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cRelu2QFp8), NOTUNE,
+      nullptr, nullptr, cdna_rad_relu2_clamped_quant_fp8, nullptr, nullptr, nullptr,
+      cdna_shape_relu2_clamped_quant_fp8 },
+    { "relu2_clamped_bf16", "relu2_clamped", "elem",
+      "Mistral's clamped_relu2: max(limit tanh(x / limit), 0)^2, `round` rounding the clamp first",
+      "any M and n, each operand at its own row pitch; eight columns a thread at 16-byte pitches",
+      "bf16 in and out, f32 arithmetic (device tanhf: within one bf16 ulp of libref's)",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cRelu2Clamped), NOTUNE,
+      nullptr, nullptr, cdna_rad_relu2_clamped, nullptr, nullptr, nullptr, cdna_shape_unary },
+    { "wres_read_bf16", "wres_read", "norm",
+      "NemoChonk's wide-residual read port: y = sum_k round(sigmoid(r_k)) s_k, one rounding",
+      "any M and n, streams 1..8; eight columns a thread at 16-byte pitches",
+      "bf16 streams and output, f32 or bf16 logits, f32 arithmetic",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cWres), NOTUNE,
+      nullptr, nullptr, cdna_rad_wres_read, nullptr, nullptr, nullptr, cdna_shape_wres_read },
+    { "wres_write_bf16", "wres_write", "norm",
+      "NemoChonk's wide-residual write port, in place: s_k = round(round(s_k gamma_k) + U beta_k)",
+      "any M and n, streams 1..8, optional u2; eight columns a thread at 16-byte pitches",
+      "bf16 branch outputs and streams, f32 or bf16 logits, f32 arithmetic",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cWres), NOTUNE,
+      nullptr, nullptr, cdna_rad_wres_write, nullptr, nullptr, nullptr, cdna_shape_wres_write },
     { "rmsnorm_quant_fp8_bf16", "rmsnorm_quant_fp8", "quant",
       "optional residual add, RMS norm and per-group E4M3 quantiser in one pass",
       "group 128, n a multiple of 4; one workgroup per row",
@@ -417,6 +682,36 @@ static const RadKernelInfo kKernels[] = {
       "bf16 q/k/v/z/o, bf16 or f32 a/b, f32 A_log/dt_bias, f32 or f16 state, optional e4m3 o_q",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGdnRecurrent), NOTUNE,
       nullptr, nullptr, cdna_rad_gdn_recurrent_update, nullptr, nullptr, nullptr, nullptr },
+    { "gdp_update_k128_bf16", "gdp_update", "gdn",
+      "gated DeltaProduct a token at a time: decay once, householder delta steps, one read; a 16-row "
+      "state slice a workgroup in registers (32 under anchor verify), 16 lanes a row",
+      "head_k 128, head_v a multiple of 32 up to 128, householder 1..4, prefill and verify, "
+      "per_candidate and anchor state forms",
+      "bf16 q/k/v/a/b and out, f32 A_log/dt_bias, f32 state, f32 arithmetic",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGdpUpdate), NOTUNE,
+      nullptr, nullptr, cdna_rad_gdp_update, cdna_rad_gdp_update_scratch, nullptr, nullptr, nullptr },
+    { "gdp_chunk_k128_c64_bf16", "gdp_chunk", "gdn",
+      "gated DeltaProduct prefill, token-serial: consumer waves run a block of tokens while "
+      "producer waves stage the next (normalised keys, Gram entries, gates) into LDS",
+      "head_k 128, head_v a multiple of 32 up to 128, householder 1..4, any `chunk`, varlen",
+      "bf16 q/k/v/a/b and out, f32 A_log/dt_bias, f32 state, f32 arithmetic",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGdpChunk), NOTUNE,
+      nullptr, nullptr, cdna_rad_gdp_chunk, nullptr, nullptr, nullptr, nullptr },
+    { "gdp_gate_norm_had_quant_i8g_bf16", "gdp_gate_norm_had_quant_i8g", "quant",
+      "GDP output tail: silu(z) * o, per-head RMS norm, f32 gain, one bf16 round, 128-wide "
+      "Walsh-Hadamard and int8 at amax / 127; one wave a (row, 128 columns)",
+      "n a multiple of 128, head_dim 64 or 128, group 128",
+      "bf16 z, o and optional out_bf16, f32 gain, i8 q, f32 scale",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGdpGateHadI8g), NOTUNE,
+      nullptr, nullptr, cdna_rad_gdp_gate_norm_had_quant_i8g, nullptr, nullptr, nullptr,
+      cdna_shape_gdp_gate_norm_had_quant_i8g },
+    { "ple_conv_w4_bf16", "ple_conv", "norm",
+      "depthwise causal conv at 4 taps and dilation 1, silu, optional residual; eight channels a "
+      "thread over 32-token tiles at prefill, one channel a thread at decode",
+      "width 4, dilation 1, any n; prefill, decode and verify window layouts",
+      "bf16 x/w/resid/y and window, f32 arithmetic; bit-identical to libref",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cPleConvW4), NOTUNE,
+      nullptr, nullptr, cdna_rad_ple_conv_w4, nullptr, nullptr, nullptr, nullptr },
     { "embed_lookup_iqr", "embed_lookup", "gemm",
       "embedding gather from a trellis table (IQR), each step's rows decoded from their run's "
       "codes, then each 128 rotated back by the unnormalised Hadamard; out-of-shard ids yield zero",
@@ -432,6 +727,13 @@ static const RadKernelInfo kKernels[] = {
       "bf16 x, fp8_e4m3 q, f32 scale",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cQuantFp8), NOTUNE,
       nullptr, nullptr, cdna_rad_quant_act_fp8, nullptr, nullptr, nullptr, cdna_shape_quant_act_fp8 },
+    { "quant_act_fp8_g32", "quant_act_fp8", "quant",
+      "per-(row, 32-column) symmetric E4M3 quantisation (MXFP8) of a bf16 activation; ue8m0 1 takes "
+      "the power-of-two ceiling of amax / 448 as the scale",
+      "group 32, n a multiple of 32; eight lanes a group; rows at and past `live` left unwritten",
+      "bf16 x, fp8_e4m3 q, f32 scale",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cQuantFp8G32), NOTUNE,
+      nullptr, nullptr, cdna_rad_quant_act_fp8, nullptr, nullptr, nullptr, nullptr },
     { "quant_act_i8g_bf16", "quant_act_i8g", "quant",
       "symmetric per-(row, group) int8 activation quantiser: scale = amax / 127, 1 for all-zero",
       "group 128, n a multiple of 4; row-major codes",
@@ -592,6 +894,20 @@ static const RadKernelInfo kKernels[] = {
       ROW(cGemmQI8a8M16), NOTUNE,
       nullptr, nullptr, cdna_rad_gemm_nt_q_i8a8_m16, nullptr,
       cdna_layout_gemm_nt_q_i8_rowmajor, cdna_relayout_gemm_nt_q_i8_rowmajor, cdna_shape_gemm_nt_q_i8a8 },
+    { "gemm_nt_q_quant_fp8_i8a8_m16", "gemm_nt_q_quant_fp8", "gemm",
+      "gemm_nt_q_i8a8_m16 into out_bf16 (or scratch), then quant_act_fp8 over the product",
+      "M <= 64, group 128, out_group 32, K a multiple of 128",
+      "i8 a, f32 a_scale, i8 b, bf16 b_scale; E4M3 q, f32 scale, optional bf16 product",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_GEMM_M16, ROW(cGemmQEpiFp8), NOTUNE,
+      nullptr, nullptr, cdna_rad_gemm_nt_q_quant_fp8, cdna_rad_gemm_nt_q_epi_scratch,
+      cdna_layout_gemm_nt_q_i8_rowmajor, cdna_relayout_gemm_nt_q_i8_rowmajor, nullptr },
+    { "gemm_nt_q_relu2_had_i8g_i8a8_m16", "gemm_nt_q_relu2_had_i8g", "gemm",
+      "gemm_nt_q_i8a8_m16 into out_bf16 (or scratch), then relu2_clamped_had_quant_i8g",
+      "M <= 64, group 128, K and N multiples of 128",
+      "i8 a, f32 a_scale, i8 b, bf16 b_scale; i8 q, f32 scale, optional bf16 product",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_GEMM_M16, ROW(cGemmQEpiR2), NOTUNE,
+      nullptr, nullptr, cdna_rad_gemm_nt_q_relu2_had_i8g, cdna_rad_gemm_nt_q_epi_scratch,
+      cdna_layout_gemm_nt_q_i8_rowmajor, cdna_relayout_gemm_nt_q_i8_rowmajor, nullptr },
     { "gemm_nt_q_i8a8_tiled", "gemm_nt_q", "gemm",
       "CDNA1 MFMA 16x16x16i8 64x64 tiled GEMM for i8a8 and i8a8h at M >= 65 (group 128)",
       "M >= 65, group 128, K a multiple of 128; 64x64 block tile",
@@ -878,6 +1194,17 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMoeW4nl), NOTUNE,
       nullptr, nullptr, cdna_rad_moe_gemm_w4nl, cdna_rad_moe_gemm_w4nl_scratch,
       cdna_layout_moe_cb, cdna_relayout_moe_cb, nullptr, cdna_unrelayout_moe_cb },
+    { "moe_gemm_mxfp4a8", "moe_gemm_q", "moe",
+      "grouped GEMM over canonical OCP-MXFP4 experts read in place (VRAM or a mapped host pool): "
+      "codes decoded to f16 by a v_perm table, v_dot2_f32_f16 rows streamed 16 B a lane for up to "
+      "64 routed rows (a block a run of an expert's rows), MFMA 16x16x16f16 32x64 tiles above; each "
+      "32-K group folded in f32 at the activation's and the E8M0 scale",
+      "K a multiple of 128, parity tables, token and sorted order, parts and narrower odd experts, "
+      "a_group 128 or 32; 16-byte aligned weight rows",
+      "E2M1 and E8M0 weights, E4M3 activations and f32 scales, bf16 output",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMoeMx), NOTUNE,
+      nullptr, nullptr, cdna_rad_moe_gemm_mxfp4, nullptr,
+      cdna_layout_moe_mxfp4, nullptr, nullptr, nullptr },
     { "moe_gemm_iqr", "moe_gemm_q", "moe",
       "grouped GEMM over the expert-sorted rows, each expert an IQR-V3/V4 computed trellis "
       "(tcq_code=mad) decoded where it is read (the gemm_nt_q_iqr kernels): runs of up to four rows "
@@ -898,6 +1225,56 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMoeIqr), NOTUNE,
       nullptr, nullptr, cdna_rad_moe_gemm_iqr_mod4, cdna_rad_moe_gemm_iqr_scratch,
       cdna_layout_moe_iqr_mod4, cdna_relayout_moe_iqr_mod4, nullptr, cdna_unrelayout_moe_iqr_mod4 },
+    { "dsa_quant_pow2_e4m3", "dsa_quant", "attn",
+      "rows to E4M3 at one power-of-two f32 scale a row, no transform: a wave a row",
+      "n 1..4096; x [R, n] or [rows, k n] read as k rows",
+      "bf16 x, fp8_e4m3 codes, f32 scale; libref's bytes (software E4M3 encode)",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cDsaQuantPow2), NOTUNE,
+      nullptr, nullptr, cdna_rad_dsa_quant_pow2, nullptr, nullptr, nullptr, nullptr },
+    { "kv_store_fp8ds", "kv_store_fp8ds", "attn",
+      "one K/V head into the FP8 row at a power-of-two scale per 128-wide group: a workgroup a "
+      "token, a wave a group",
+      "head_dim a multiple of 128 up to 4096; cache [pages, 1, block_size, >= 2 head_dim + 8 "
+      "head_dim / 128]; a negative or out-of-range slot stores nothing",
+      "bf16/f16/f32 k & v, i32/i64 slot mapping, u8 cache; libref's bytes",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cKvStoreFp8ds), NOTUNE,
+      nullptr, nullptr, cdna_rad_kv_store_fp8ds, nullptr, nullptr, nullptr, nullptr },
+    { "dsa_index_store_fp8", "dsa_index_store", "attn",
+      "scatter indexer keys and scales: a wave a token",
+      "n=128, block_size>=1; paged U8 cache >=132B/slot",
+      "fp8_e4m3 k, f32 k_scale, i32 slot_mapping, u8 cache",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cDsaIndexStore), NOTUNE,
+      nullptr, nullptr, cdna_rad_dsa_index_store, nullptr, nullptr, nullptr, nullptr },
+    { "dsa_token_score_fp8", "dsa_token_score", "attn",
+      "weighted FP8 token indexer scoring: (row, head) operand rows against 16-key columns on the "
+      "f16 MFMA 16x16x16, the E4M3 codes widened exactly to f16 as loaded",
+      "heads 1..64 (padded to a power of two), n=128; causal remote range before window",
+      "fp8_e4m3 q & paged u8 cache, f32 scales & gates, f32 score; heads summed in order",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cDsaTokenScore), NOTUNE,
+      nullptr, nullptr, cdna_rad_dsa_token_score, nullptr, nullptr, nullptr, nullptr },
+    { "dsa_token_select_i32", "dsa_token_select", "attn",
+      "deterministic top-topk token selection: exact radix select, a workgroup a row, or at <= 16 "
+      "rows over long score rows a split pipeline over the device",
+      "topk>=1, window>=0, block_size>=1; causal remote union window",
+      "f32 scores, i32 tables & positions, i32 slots & length",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cDsaTokenSelect), NOTUNE,
+      nullptr, nullptr, cdna_rad_dsa_token_select, cdna_rad_dsa_token_select_scratch, nullptr,
+      nullptr, nullptr },
+    { "mqa_attn_sparse_h256_bf16", "mqa_attn_sparse", "attn",
+      "sparse MQA over per-row token slots, distinct K and V, no positions: 16 heads a workgroup "
+      "on bf16 MFMA 16x16x8 over 16-key tiles a wave; split over the slot list at <= 64 rows",
+      "head_dim=256, one K/V head [K | V] (kv_store at n_head_kv 1), heads 1..64, block_size>=1",
+      "bf16 q, cache & out, i32 slots & length; f32 online softmax, p rounded to bf16 before PV",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMqaSparseBf16), NOTUNE,
+      nullptr, nullptr, cdna_rad_mqa_attn_sparse, cdna_rad_mqa_attn_sparse_scratch, nullptr,
+      nullptr, nullptr },
+    { "mqa_attn_sparse_h256_fp8ds", "mqa_attn_sparse", "attn",
+      "the same over kv_store_fp8ds's 528-byte rows, dequantised exactly to bf16 as loaded",
+      "head_dim=256, kv_dtype=fp8_ds [K e4m3 | V e4m3 | 4 f32 scales], heads 1..64, block_size>=1",
+      "bf16 q & out, u8 cache, i32 slots & length; f32 online softmax, p rounded to bf16 before PV",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMqaSparseFp8ds), NOTUNE,
+      nullptr, nullptr, cdna_rad_mqa_attn_sparse, cdna_rad_mqa_attn_sparse_scratch, nullptr,
+      nullptr, nullptr },
 };
 
 #undef CDNA_ATTN_ROWS
@@ -960,6 +1337,7 @@ extern "C" int rad_plugin_uses_generic(void) { return 1; }
 
 extern "C" int rad_plugin_open(void)
 {
+    if (::access("/dev/kfd", R_OK | W_OK) != 0) return RAD_E_UNSUPPORTED;
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
     if (!d) return RAD_E_UNSUPPORTED;

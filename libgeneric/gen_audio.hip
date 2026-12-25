@@ -9,6 +9,7 @@
 // Sequenced operands follow every sequenced op here: `cu_seqlens` holds row indices of the
 // operands themselves, and each sequence is padded on its own.
 #include "gen_common.h"
+#include "gen_chain.h"
 #include "gen_f32_tile.h"
 #include "rad_philox.h"
 
@@ -363,22 +364,100 @@ __global__ __launch_bounds__(gen_f32::kThr) void conv_t1d_f32_kernel(
 // ---------------------------------------------------------------------------- elementwise
 // Snake, or with `beta` the SnakeBeta form x + (1 / (beta + 1e-9)) sin(alpha x)^2; with `lg` both
 // parameters are stored as logarithms and exponentiated here, as the reference does each pass.
+template <bool F32>
 __global__ __launch_bounds__(kT) void snake_kernel(
-    const uint16_t* __restrict__ x, const float* __restrict__ alpha, const float* __restrict__ beta,
-    uint16_t* __restrict__ y, int n, int lg, int x_ld, int y_ld, int64_t total) {
+    const void* __restrict__ xp, const float* __restrict__ alpha, const float* __restrict__ beta,
+    void* __restrict__ yp, int n, int lg, int x_ld, int y_ld, int64_t total) {
     const int64_t t = (int64_t)blockIdx.x * kT + threadIdx.x;
     if (t >= total) return;
     const int64_t r = t / n;
     const int c = (int)(t % n);
-    const float v = bf2f(x[(size_t)r * x_ld + c]);
+    const float v = F32 ? ((const float*)xp)[(size_t)r * x_ld + c]
+                        : bf2f(((const uint16_t*)xp)[(size_t)r * x_ld + c]);
     const float a = lg ? expf(alpha[c]) : alpha[c];
     const float sn = sinf(v * a);
+    float out;
     if (beta) {
         const float b = lg ? expf(beta[c]) : beta[c];
-        y[(size_t)r * y_ld + c] = f32_to_bf16(v + 1.0f / (b + 1e-9f) * (sn * sn));
+        out = v + 1.0f / (b + 1e-9f) * (sn * sn);
     } else {
-        y[(size_t)r * y_ld + c] = f32_to_bf16(v + sn * sn / (a + 1e-9f));
+        out = v + sn * sn / (a + 1e-9f);
     }
+    if constexpr (F32) ((float*)yp)[(size_t)r * y_ld + c] = out;
+    else ((uint16_t*)yp)[(size_t)r * y_ld + c] = f32_to_bf16(out);
+}
+
+template <bool F32>
+__device__ __forceinline__ void fsq_tanh_round_body(
+    const void* __restrict__ xp, void* __restrict__ yp, int n, int x_ld, int y_ld,
+    float scale, float inv_scale, int64_t total) {
+    const int64_t t = (int64_t)blockIdx.x * kT + threadIdx.x;
+    if (t >= total) return;
+    const int64_t r = t / n;
+    const int c = (int)(t % n);
+    const float v = F32 ? ((const float*)xp)[(size_t)r * x_ld + c]
+                        : bf2f(((const uint16_t*)xp)[(size_t)r * x_ld + c]);
+    float th = tanhf(v);
+    if constexpr (!F32) th = bf2f(f32_to_bf16(th));
+    const float q = rintf(th * scale) * inv_scale;
+    if constexpr (F32) ((float*)yp)[(size_t)r * y_ld + c] = q;
+    else ((uint16_t*)yp)[(size_t)r * y_ld + c] = f32_to_bf16(q);
+}
+
+template <bool F32, class CH>
+__global__ __launch_bounds__(kT) void fsq_tanh_round_kernel(
+    const void* __restrict__ xp, void* __restrict__ yp, int n, int x_ld, int y_ld,
+    float scale, float inv_scale, int64_t total) {
+    if constexpr (CH::on) gen_chain_wait();
+    fsq_tanh_round_body<F32>(xp, yp, n, x_ld, y_ld, scale, inv_scale, total);
+    if constexpr (CH::on) gen_chain_done();
+}
+
+template <bool F32>
+__device__ __forceinline__ void cfg_zero_euler_body(
+    const void* __restrict__ xp, const void* __restrict__ vp, const float* __restrict__ cfg,
+    const float* __restrict__ dt, void* __restrict__ yp, int rows, int n,
+    int x_ld, int v_ld, int y_ld) {
+    const int r = (int)blockIdx.x;
+    if (r >= rows) return;
+    const int lane = (int)threadIdx.x;
+    float dot_pn = 0.0f, dot_nn = 0.0f;
+    for (int c = lane; c < n; c += 32) {
+        const float vpos = F32 ? ((const float*)vp)[(size_t)r * v_ld + c]
+                               : bf2f(((const uint16_t*)vp)[(size_t)r * v_ld + c]);
+        const float vneg = F32 ? ((const float*)vp)[(size_t)(rows + r) * v_ld + c]
+                               : bf2f(((const uint16_t*)vp)[(size_t)(rows + r) * v_ld + c]);
+        dot_pn += vpos * vneg;
+        dot_nn += vneg * vneg;
+    }
+    dot_pn = gen_wave_sum32(dot_pn);
+    dot_nn = gen_wave_sum32(dot_nn);
+    const float st = dot_pn / (dot_nn + 1e-8f);
+    const float g = cfg[r];
+    const float dtv = dt[0];
+    for (int c = lane; c < n; c += 32) {
+        const float xv = F32 ? ((const float*)xp)[(size_t)r * x_ld + c]
+                             : bf2f(((const uint16_t*)xp)[(size_t)r * x_ld + c]);
+        const float vpos = F32 ? ((const float*)vp)[(size_t)r * v_ld + c]
+                               : bf2f(((const uint16_t*)vp)[(size_t)r * v_ld + c]);
+        const float vneg = F32 ? ((const float*)vp)[(size_t)(rows + r) * v_ld + c]
+                               : bf2f(((const uint16_t*)vp)[(size_t)(rows + r) * v_ld + c]);
+        const float ns = vneg * st;
+        const float dphi = ns + g * (vpos - ns);
+        const float out = xv - dtv * dphi;
+        if constexpr (F32) ((float*)yp)[(size_t)r * y_ld + c] = out;
+        else ((uint16_t*)yp)[(size_t)r * y_ld + c] = f32_to_bf16(out);
+    }
+}
+
+template <bool F32, class CH>
+__global__ __launch_bounds__(32) void cfg_zero_euler_kernel(
+    const void* __restrict__ xp, const void* __restrict__ vp, const float* __restrict__ cfg,
+    const float* __restrict__ dt, void* __restrict__ yp, int rows, int n,
+    int x_ld, int v_ld, int y_ld) {
+    if constexpr (CH::on) gen_chain_wait();
+    cfg_zero_euler_body<F32>(xp, vp, cfg, dt, yp, rows, n, x_ld, v_ld, y_ld);
+    if constexpr (CH::on) gen_chain_done();
 }
 
 // ---------------------------------------------------------------------------- the sampler
@@ -1301,7 +1380,13 @@ extern "C" int gen_rad_snake(const RadArgs* a, RadStream s) {
     const RadTensor *x = gen_opt(a, 0), *al = gen_opt(a, 1), *y = gen_opt(a, 2);
     const RadTensor* be = gen_opt(a, 3);
     if (!x || !al || !y) return GEN_NO(RAD_E_INVAL);
-    if (!is_bf16(x) || !is_bf16(y) || al->dtype != RAD_F32 || (be && be->dtype != RAD_F32))
+    const bool f32 = x->dtype == RAD_F32;
+    if (f32) {
+        if (y->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
+    } else if (!is_bf16(x) || !is_bf16(y)) {
+        return GEN_NO(RAD_E_DTYPE);
+    }
+    if (al->dtype != RAD_F32 || (be && be->dtype != RAD_F32))
         return GEN_NO(RAD_E_DTYPE);
     if (!gen_contig(al) || (be && !gen_contig(be))) return GEN_NO(RAD_E_STRIDE);
     const long long n = gen_geti_or(a, "n", 0), lg = gen_geti_or(a, "log", 0);
@@ -1311,10 +1396,17 @@ extern "C" int gen_rad_snake(const RadArgs* a, RadStream s) {
     if (xl < 0 || yl < 0) return GEN_NO(RAD_E_STRIDE);
     if (ry <= 0 || rx < ry || gen_numel(al) < n || (be && gen_numel(be) < n) || lg < 0 || lg > 1)
         return GEN_NO(RAD_E_SHAPE);
-    hipLaunchKernelGGL(snake_kernel, dim3(blocks_for(ry * n)), dim3(kT), 0, (hipStream_t)s,
-                       (const uint16_t*)x->data, (const float*)al->data,
-                       be ? (const float*)be->data : nullptr, (uint16_t*)y->data, (int)n, (int)lg,
-                       (int)xl, (int)yl, (int64_t)(ry * n));
+    if (f32) {
+        hipLaunchKernelGGL((snake_kernel<true>), dim3(blocks_for(ry * n)), dim3(kT), 0,
+                           (hipStream_t)s, x->data, (const float*)al->data,
+                           be ? (const float*)be->data : nullptr, y->data, (int)n, (int)lg,
+                           (int)xl, (int)yl, (int64_t)(ry * n));
+    } else {
+        hipLaunchKernelGGL((snake_kernel<false>), dim3(blocks_for(ry * n)), dim3(kT), 0,
+                           (hipStream_t)s, x->data, (const float*)al->data,
+                           be ? (const float*)be->data : nullptr, y->data, (int)n, (int)lg,
+                           (int)xl, (int)yl, (int64_t)(ry * n));
+    }
     return st_of(hipGetLastError());
 }
 
@@ -2141,5 +2233,75 @@ extern "C" int gen_rad_cu_repeat(const RadArgs* a, RadStream s) {
     if (n <= 0 || mult <= 0 || gen_numel(len) < 1) return GEN_NO(RAD_E_SHAPE);
     hipLaunchKernelGGL(cu_repeat_kernel, dim3(blocks_for(n)), dim3(kT), 0, (hipStream_t)s,
                        (const int*)len->data, (int*)y->data, (int)n, (int)mult);
+    return st_of(hipGetLastError());
+}
+
+extern "C" int gen_rad_fsq_tanh_round(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *y = gen_opt(a, 1);
+    if (!x || !y) return GEN_NO(RAD_E_INVAL);
+    const bool f32 = x->dtype == RAD_F32;
+    if (f32) {
+        if (y->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
+    } else if (!is_bf16(x) || !is_bf16(y)) {
+        return GEN_NO(RAD_E_DTYPE);
+    }
+    const long long n = gen_geti_or(a, "n", 0);
+    const float scale = (float)gen_getf(a, "scale", 0.0);
+    if (n <= 0 || !(scale > 0.0f)) return GEN_NO(RAD_E_SHAPE);
+    long long rx = 0, ry = 0;
+    const long long xl = gen_rows_pitch(x, n, &rx);
+    const long long yl = gen_rows_pitch(y, n, &ry);
+    if (xl < 0 || yl < 0) return GEN_NO(RAD_E_STRIDE);
+    if (ry <= 0 || rx < ry) return GEN_NO(RAD_E_SHAPE);
+    const bool ch = gen_geti_or(a, "chain", 0) != 0;
+    const int64_t total = (int64_t)ry * (int64_t)n;
+    const float inv_s = 1.0f / scale;
+    const int rc = f32
+        ? GEN_EMIT(s, (ch ? fsq_tanh_round_kernel<true, r4dchain>
+                          : fsq_tanh_round_kernel<true, GenUnchained>),
+                   dim3(blocks_for(total)), dim3(kT), 0,
+                   x->data, y->data, (int)n, (int)xl, (int)yl, scale, inv_s, total)
+        : GEN_EMIT(s, (ch ? fsq_tanh_round_kernel<false, r4dchain>
+                          : fsq_tanh_round_kernel<false, GenUnchained>),
+                   dim3(blocks_for(total)), dim3(kT), 0,
+                   x->data, y->data, (int)n, (int)xl, (int)yl, scale, inv_s, total);
+    if (rc != RAD_OK) return rc;
+    return st_of(hipGetLastError());
+}
+
+extern "C" int gen_rad_cfg_zero_euler(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *vel = gen_opt(a, 1), *cfg = gen_opt(a, 2);
+    const RadTensor *dt = gen_opt(a, 3), *y = gen_opt(a, 4);
+    if (!x || !vel || !cfg || !dt || !y) return GEN_NO(RAD_E_INVAL);
+    const bool f32 = x->dtype == RAD_F32;
+    if (f32) {
+        if (vel->dtype != RAD_F32 || y->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
+    } else if (!is_bf16(x) || !is_bf16(vel) || !is_bf16(y)) {
+        return GEN_NO(RAD_E_DTYPE);
+    }
+    if (cfg->dtype != RAD_F32 || dt->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
+    if (!gen_contig(cfg) || !gen_contig(dt)) return GEN_NO(RAD_E_STRIDE);
+    const long long n = gen_geti_or(a, "n", 0);
+    if (n <= 0) return GEN_NO(RAD_E_SHAPE);
+    long long rx = 0, rv = 0, ry = 0;
+    const long long xl = gen_rows_pitch(x, n, &rx);
+    const long long vl = gen_rows_pitch(vel, n, &rv);
+    const long long yl = gen_rows_pitch(y, n, &ry);
+    if (xl < 0 || vl < 0 || yl < 0) return GEN_NO(RAD_E_STRIDE);
+    if (ry <= 0 || rx < ry || rv < 2 * ry || gen_numel(cfg) < ry || gen_numel(dt) < 1)
+        return GEN_NO(RAD_E_SHAPE);
+    const bool ch = gen_geti_or(a, "chain", 0) != 0;
+    const int rc = f32
+        ? GEN_EMIT(s, (ch ? cfg_zero_euler_kernel<true, r4dchain>
+                          : cfg_zero_euler_kernel<true, GenUnchained>),
+                   dim3((unsigned)ry), dim3(32), 0,
+                   x->data, vel->data, (const float*)cfg->data, (const float*)dt->data,
+                   y->data, (int)ry, (int)n, (int)xl, (int)vl, (int)yl)
+        : GEN_EMIT(s, (ch ? cfg_zero_euler_kernel<false, r4dchain>
+                          : cfg_zero_euler_kernel<false, GenUnchained>),
+                   dim3((unsigned)ry), dim3(32), 0,
+                   x->data, vel->data, (const float*)cfg->data, (const float*)dt->data,
+                   y->data, (int)ry, (int)n, (int)xl, (int)vl, (int)yl);
+    if (rc != RAD_OK) return rc;
     return st_of(hipGetLastError());
 }

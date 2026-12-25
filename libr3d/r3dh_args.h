@@ -264,8 +264,41 @@ enum {
     R3DH_DT_MOEW5      = RAD_DT_PLUGIN_BASE + 8,
     /* MOEW4's plane stored kb-major [kb][n][64 B]: kb = K/128 chunks, so one 64 B chunk of a row
      * is contiguous across kb steps (R3DH_DT_MOEW4K). Byte count unchanged. */
-    R3DH_DT_MOEW4K     = RAD_DT_PLUGIN_BASE + 9
+    R3DH_DT_MOEW4K     = RAD_DT_PLUGIN_BASE + 9,
+    /* A bf16x12 weight as the bf16x12 GEMM rows read it: one buffer of four regions (below).
+     * libr4d reserves +10 for its moe_w6 codes and +11 for this; the same numbers are kept so the
+     * two libraries' dtype spaces line up at integration. */
+    R3DH_DT_BF16X12    = RAD_DT_PLUGIN_BASE + 11
 };
+
+/* The bf16x12 weight's four regions, one buffer (r4d_args.h's, by the rename transform): each
+ * starting on a multiple of R3DH_X12_ALIGN:
+ *
+ *   SM   [N][K]     bytes   sign << 7 | mantissa
+ *   D    [N][K/2]   bytes   the offsets, two a byte
+ *   E    [N][K/32]  bytes   each block's largest exponent field; 0xFF marks a raw block
+ *   ESC  [cap][32]  bf16    the raw blocks, the whole table on every rank
+ *
+ * Unlike libr4d's, the regions hold the planes in NATURAL k order, not the gfx12 WMMA B fragment's:
+ * gfx11's fragment is a lane's whole 16-wide k run (r3dh_wmma.h), so natural order is this part's
+ * fragment order and the kernel reads each plane contiguously (r3dh_gemm_bf16x12_nt_m64.hip;
+ * r3dh_bf16x12_layout.cpp writes it). A raw block's D holds its table index in its first four
+ * bytes, as libquant stores it. A launch finds the regions from N and K; only the buffer's size
+ * depends on cap. */
+enum { R3DH_X12_BLOCK = 32, R3DH_X12_ALIGN = 256 };
+struct R3dhX12Regions { long long sm, d, e, esc, bytes; };
+static inline long long r3dh_x12_round(long long n) {
+    return (n + R3DH_X12_ALIGN - 1) / R3DH_X12_ALIGN * R3DH_X12_ALIGN;
+}
+static inline R3dhX12Regions r3dh_x12_regions(long long N, long long K, long long cap) {
+    R3dhX12Regions r;
+    r.sm = 0;
+    r.d = r3dh_x12_round(N * K);
+    r.e = r.d + r3dh_x12_round(N * K / 2);
+    r.esc = r.e + r3dh_x12_round(N * (K / R3DH_X12_BLOCK));
+    r.bytes = r.esc + r3dh_x12_round(cap * R3DH_X12_BLOCK * 2);
+    return r;
+}
 
 /* The grouped MoE GEMM's code tables, as the four dwords w4_e4m3's byte permutes read
  * (r3dh_moe.hip): entries 0..3, 4..7, 8..11 and 12..15, one E4M3 byte an entry, lowest entry in the
@@ -364,6 +397,9 @@ void r3dh_cfg_mxfp4_tiled(const RadArgs*, struct HaloMxTileCfg*);
 void r3dh_cfg_mxfp4_decode(const RadArgs*, struct HaloMxDecCfg*);
 void r3dh_cfg_split  (const RadArgs*, struct HaloSplitCfg*);
 void r3dh_cfg_ar     (const RadArgs*, struct HaloArCfg*);
+/* The bf16x12 GEMM's activation loads: 0 with the weight's where a block covers two row tiles or
+ * fewer, else per block; 1 per block; 2 with the weight's (the row's `form` axis). */
+int  r3dh_cfg_bf16x12_form(const RadArgs*);
 /* Whether the four-rank fused junction takes its tail form from 5 rows (the row's `tail` axis). */
 int  r3dh_cfg_ar_tail(const RadArgs*);
 /* The four-rank exact one-shot's size, in elements, from which it takes the exact two-shot instead

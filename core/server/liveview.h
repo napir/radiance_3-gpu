@@ -81,6 +81,8 @@ struct ExpertPlane {
      * of the model, is resident. */
     int64_t routed = 0, routed_resident = 0;
     int64_t no_record = 0, starved_slab = 0, starved_pool = 0, quarantined = 0;
+    int64_t pool_claims = 0, pool_returns = 0, pool_starved_full = 0, pool_claimed_bytes = 0,
+            pool_squeezes = 0, pool_gap_bytes = 0;
     /* The prefill stager's copies (Mover::stage_units), rank 0: layers staged, units and bytes
      * copied onto the card, pooled units a buffer had no room for, and the copies that carried
      * the units. */

@@ -28,7 +28,7 @@
  *   - Vocab (tok_embeddings, output) is row-sharded with all-reduce after embed_lookup.
  */
 #include <arch/rad_arch.h>
-#include <arch/rad_expert_split.h>
+#include <rad_expert_split.h>
 
 #include "pixtral.h"
 
@@ -1045,7 +1045,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                              RAD_INT("top_k", c.top_k), RAD_INT("norm", 1),
                                              RAD_F64("route_scale", c.routed_scale),
                                              RAD_STR("dtype", "f32"),
-                                             RAD_INT("bias_space", c.router_bias_space)),
+                                             RAD_INT("logit_bias", c.router_bias_space)),
                                   RAD_WEIGHTS(mb.w_bias)),
                               { m.moe_logits }, { m.moe_ids, m.moe_ew });
             mb.op_scatter = rw(b, RAD_OP(b, "moe_scatter",
@@ -1453,7 +1453,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                              RAD_INT("top_k", c.top_k), RAD_INT("norm", 1),
                                              RAD_F64("route_scale", c.routed_scale),
                                              RAD_STR("dtype", "f32"),
-                                             RAD_INT("bias_space", c.router_bias_space)),
+                                             RAD_INT("logit_bias", c.router_bias_space)),
                                   RAD_WEIGHTS(mb.w_bias)),
                               { m.moe_logits }, { m.moe_ids, m.moe_ew });
             mb.op_scatter = rw(b, RAD_OP(b, "moe_scatter",

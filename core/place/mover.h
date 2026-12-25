@@ -40,7 +40,10 @@
 #include <algorithm>
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace rad {
@@ -192,6 +195,28 @@ public:
             for (int64_t s = std::max(g.lo, from); s < g.live; ++s) k += held_[(size_t)s];
         return k;
     }
+    int seg_at(int64_t slot) const { return seg_of(slot); }
+    int n_segments() const { return (int)segs_.size(); }
+    int64_t seg_hi(int k) const { return segs_[(size_t)k].hi; }
+    int64_t seg_n(int k) const { return segs_[(size_t)k].hi - segs_[(size_t)k].lo; }
+    int64_t seg_held(int k) const {
+        const Seg& g = segs_[(size_t)k];
+        int64_t n = 0;
+        for (int64_t s = g.lo; s < g.live; ++s) n += held_[(size_t)s];
+        return n;
+    }
+    int64_t seg_free(int k) const {
+        const Seg& g = segs_[(size_t)k];
+        int64_t n = 0;
+        for (int64_t s = g.lo; s < g.target; ++s) n += !held_[(size_t)s];
+        return n;
+    }
+    bool seg_idle(int k) const {
+        const Seg& g = segs_[(size_t)k];
+        for (int64_t s = g.lo; s < g.live; ++s)
+            if (held_[(size_t)s]) return false;
+        return true;
+    }
 
 private:
     struct Seg { int64_t lo, hi, target, live; };
@@ -327,6 +352,12 @@ struct MoverConfig {
      * planner charges both the slab and the host copy. Off by default (classic overflow pool). */
     bool copyless_residents = false;
 
+    /* Shared pinned host slots for replicated read-only encoder towers (populated by rank 0,
+     * reused by ranks 1..tp-1 without allocating duplicate host memory). Keyed by the unit's
+     * first weight name; values are {host_ptr, device_ptr}. Null disables sharing. */
+    std::unordered_map<std::string, std::pair<const void*, const void*>>* shared_towers = nullptr;
+    int  rank = 0;
+
     /* The container, for the file tier. Empty means no file tier; a unit planned there is then
      * an error. */
     std::string container_path;
@@ -390,6 +421,10 @@ struct MoverStats {
      * nulled again with the staged units). Counted per read: a later slice of the layer's rows
      * that reads some of them counts the rest again. */
     uint64_t ssd_skipped_units = 0, ssd_skipped_bytes = 0;
+    /* Two-frontier expert pool telemetry. All zero on expert_tiered / uniform models. */
+    uint64_t pool_claims = 0, pool_returns = 0, pool_starved_full = 0, pool_claimed_bytes = 0;
+    uint64_t pool_squeezes = 0;       /* async frontier compactions (Migrate top -> outer hole) */
+    uint64_t pool_gap_bytes = 0;      /* live gauge: bytes between the two frontiers */
 };
 
 /* MoverStats as the mover counts it on its rank thread, readable from the HTTP thread (Relaxed,
@@ -401,7 +436,9 @@ struct MoverCounters {
                       staged_units, staged_bytes, stage_overflow, stage_copies, ssd_staging_bytes,
                       ssd_promotions, ssd_promoted_bytes, ssd_deposits, ssd_deposit_bytes,
                       pool_evictions, ssd_layers, ssd_units, ssd_read_bytes, ssd_preads,
-                      ssd_read_ns, ssd_wait_ns, ssd_skipped_units, ssd_skipped_bytes;
+                      ssd_read_ns, ssd_wait_ns, ssd_skipped_units, ssd_skipped_bytes,
+                      pool_claims, pool_returns, pool_starved_full, pool_claimed_bytes,
+                      pool_squeezes, pool_gap_bytes;
 
     MoverStats snapshot() const {
         MoverStats s;
@@ -441,6 +478,12 @@ struct MoverCounters {
         s.ssd_wait_ns        = ssd_wait_ns;
         s.ssd_skipped_units  = ssd_skipped_units;
         s.ssd_skipped_bytes  = ssd_skipped_bytes;
+        s.pool_claims        = pool_claims;
+        s.pool_returns       = pool_returns;
+        s.pool_starved_full  = pool_starved_full;
+        s.pool_claimed_bytes = pool_claimed_bytes;
+        s.pool_squeezes      = pool_squeezes;
+        s.pool_gap_bytes     = pool_gap_bytes;
         return s;
     }
 };
@@ -603,12 +646,15 @@ public:
     int64_t turnover_slots() const {
         int64_t n = 0;
         for (const ClassPools& cp : pools_) n += cp.n_turn;
+        for (const ByteArena* ar : arenas())
+            if (ar->widest > 0) n += ar->turn_max / ar->widest;
         return n;
     }
     /* Their bytes. */
     int64_t turnover_bytes() const {
         int64_t n = 0;
         for (const ClassPools& cp : pools_) n += cp.n_turn * cp.stride;
+        for (const ByteArena* ar : arenas()) n += ar->turn_max;
         return n;
     }
     /* The loan that covers every slot carved from this lender; more would sit empty. Zero when
@@ -638,20 +684,66 @@ public:
     int64_t turnover_now() const {
         int64_t n = 0;
         for (const ClassPools& cp : pools_) n += cp.turn_now;
+        for (const ByteArena* ar : arenas())
+            if (ar->widest > 0) n += ar->turn_now / ar->widest;
         return n;
     }
-    /* Each class's pinned pool as the card addresses it: [lo, hi) and the unit stride. At most `max`. */
+    /* Each class's pinned pool as the card addresses it: [lo, hi) and the unit stride. At most `max`,
+     * the classes with VRAM slab slots first: those are the movable units (the routed experts) the
+     * callers (the expert prefetch, the CPU tail) look for, and a model with many static pooled
+     * classes (an embedding, an encoder tower, a draft head) would otherwise fill `max` before the
+     * expert class is reached.
+     * For a two-frontier HostArena, each side reports only its live frontier stretch:
+     *   - side 0: [dev, dev + used[0])
+     *   - side 1: [dev + own_bytes - used[1], dev + own_bytes)
+     * Both stretches are strictly disjoint (used[0] + used[1] <= own_bytes) and every live slot on
+     * either side is an exact multiple of `stride` above its own `lo`. A side with used == 0 still
+     * emits an empty range [x, x) with its stride so xprefetch sizes its ring for the widest side. */
     int pool_ranges(uint64_t* lo, uint64_t* hi, uint64_t* stride, int max) const {
         int n = 0;
+        for (int pass = 0; pass < 2; ++pass)
+            for (const ClassPools& cp : pools_) {
+                if ((cp.slab_base != nullptr) != (pass == 0) || n >= max) continue;
+                if (cp.host_arena && cp.host_arena->dev && cp.host_arena->own_bytes > 0 && cp.stride > 0) {
+                    const uint64_t base = (uint64_t)(uintptr_t)cp.host_arena->dev;
+                    if (cp.arena_side == 0) {
+                        lo[n] = base;
+                        hi[n] = base + (uint64_t)cp.host_arena->used[0];
+                    } else {
+                        hi[n] = base + (uint64_t)cp.host_arena->own_bytes;
+                        lo[n] = hi[n] - (uint64_t)cp.host_arena->used[1];
+                    }
+                    stride[n] = (uint64_t)cp.stride;
+                    ++n;
+                } else if (cp.pool_dev && cp.stride > 0 && cp.pool.size() > 0) {
+                    lo[n] = (uint64_t)(uintptr_t)cp.pool_dev;
+                    hi[n] = lo[n] + (uint64_t)cp.pool.size() * (uint64_t)cp.stride;
+                    stride[n] = (uint64_t)cp.stride;
+                    ++n;
+                }
+            }
+        return n;
+    }
+    /* Full device-addressable pinned pool extents [lo, hi) for membership-only consumers (cputail).
+     * Each HostArena is emitted once covering [dev, dev + own_bytes) so moving frontiers stay inside. */
+    int pool_extents(uint64_t* lo, uint64_t* hi, int max) const {
+        int n = 0;
+        for (const HostArena* har : host_arenas())
+            if (har->dev && har->own_bytes > 0 && n < max) {
+                lo[n] = (uint64_t)(uintptr_t)har->dev;
+                hi[n] = lo[n] + (uint64_t)har->own_bytes;
+                ++n;
+            }
         for (const ClassPools& cp : pools_)
-            if (cp.pool_dev && cp.stride > 0 && n < max) {
+            if (!cp.host_arena && cp.pool_dev && cp.stride > 0 && cp.pool.size() > 0 && n < max) {
                 lo[n] = (uint64_t)(uintptr_t)cp.pool_dev;
                 hi[n] = lo[n] + (uint64_t)cp.pool.size() * (uint64_t)cp.stride;
-                stride[n] = (uint64_t)cp.stride;
                 ++n;
             }
         return n;
     }
+    /* Monotonic epoch bumped whenever a HostArena frontier moves (pool_ranges() changed). */
+    uint64_t pool_ranges_epoch() const { return pool_ranges_epoch_; }
 
     /* Where a unit's bytes are right now, as a device-visible address, or null for a file-tier
      * unit that has not been staged. */
@@ -730,7 +822,8 @@ public:
     int   stage_file_units(const std::vector<int32_t>& units, char* dst, int64_t cap,
                            RadEvent after, RadEvent done, FileRead* rd,
                            const int32_t* ecnt = nullptr, int32_t n_expert = 0,
-                           const int32_t* protect = nullptr, int n_protect = 0);
+                           const int32_t* protect = nullptr, int n_protect = 0,
+                           bool allow_deposit = true);
     char* file_buffer(int i) const {
         return (file_vram_ && (i == 0 || i == 1)) ? file_vram_ + i * file_buf_bytes_ : nullptr;
     }
@@ -775,7 +868,7 @@ private:
          * need the quarantine, which guards issued kernels, not bytes in flight. Migrate: a donor
          * (Mover::donor_slot) from an uncovered lent slot (`slab_slot`) to a free budgeted one
          * (`to_slot`). */
-        enum class Kind { Promote, Demote, Stage, Release, Drop, Migrate, Admit, Evict, Deposit };
+        enum class Kind { Promote, Demote, Stage, Release, Drop, Migrate, Admit, Evict, Deposit, HostMigrate };
         State    state = State::Free;
         Kind     kind = Kind::Promote;
         int32_t  unit = -1;
@@ -792,7 +885,8 @@ private:
         /* Whether the move hands `slab_slot` back once its quarantine clears. An Admit keeps
          * its slot: the unit becomes the slot's resident. */
         bool frees_slab() const { return kind != Kind::Promote && kind != Kind::Stage &&
-                                          kind != Kind::Admit && kind != Kind::Deposit; }
+                                          kind != Kind::Admit && kind != Kind::Deposit &&
+                                          kind != Kind::HostMigrate; }
     };
 
     struct UnitState {
@@ -807,14 +901,126 @@ private:
          * slab slot and left there. Eviction is bookkeeping (kind Evict): re-tier to SSD, free
          * the slot, publish null — the container is ground truth. */
         bool    hot = false;
+        /* Set on rank > 0 for replicated encoder-tower units pointing into rank 0's pinned
+         * host pool (zero-copy read across all GPUs in UVA, never moved or freed here). */
+        const void* shared_host = nullptr;
+        const void* shared_dev  = nullptr;
+    };
+
+    /* Two-frontier opposing-ends arena: two expert size classes pack inward from
+     * opposite edges of one contiguous VRAM block (`base`, `own_bytes`):
+     *   - side 0 (smaller stride, e.g. 3-bit) grows right from `base`
+     *   - side 1 (larger stride, e.g. 4-bit) grows left from `base + own_bytes`
+     * The contiguous region between the two frontiers is ONE shared middle buffer (`gap()`),
+     * serving both classes as a shared shadow runway (`mid_shadow`). Neither side has an
+     * artificial resident floor lock (`n_floor = n_stage`), so boundaries float dynamically
+     * with cross-class heat. Lent KV/arena strips are permanently registered in `lend` and
+     * gated dynamically by `need <= loan[lender]` (never destroyed on recall). */
+    struct ByteArena {
+        char*   base = nullptr;
+        int64_t own_bytes = 0;     /* budgeted VRAM owned by this arena */
+        int64_t seg_bytes = 0;     /* low-waste lent-strip granularity */
+        int64_t widest = 0;        /* larger of the two class strides */
+        int64_t mid_shadow = 0;    /* shared shadow runway target (held once for both classes) */
+        int64_t turn_max = 0;      /* max shared turnover bytes (adaptive on top of mid_shadow) */
+        int64_t turn_now = 0;      /* current shared turnover bytes */
+        int64_t used[2] = {0, 0};  /* bytes under each side's frontier */
+        int     klass[2] = {-1, -1}; /* Mover::pools_ indices of side 0 and side 1 */
+
+        int64_t gap() const { return own_bytes - used[0] - used[1]; }
+
+        struct Lend {
+            char*   base = nullptr;
+            int     lender = 0;
+            int64_t need = 0;      /* loan amount in lender's measure covering this strip */
+            int64_t bytes = 0;     /* strip width (seg_bytes on large stretches, widest/small on remainders) */
+            bool    held = false;  /* currently claimed into a class's SlotPool segment */
+        };
+        std::vector<Lend> lend;
+
+        char* strip_ptr(int64_t s) const { return lend[(size_t)s].base; }
+        int64_t lend_segment(char* p, int lender, int64_t need, int64_t bytes) {
+            lend.push_back(Lend{ p, lender, need, bytes, false });
+            return (int64_t)lend.size() - 1;
+        }
+        /* Lowest-need covered free strip fitting at least `min_bytes` (safest from recall first), or -1. */
+        int64_t claim_free(const int64_t* loan, int64_t min_bytes) {
+            int64_t best = -1;
+            for (size_t i = 0; i < lend.size(); ++i) {
+                const Lend& l = lend[i];
+                if (l.held || l.need > loan[l.lender] || l.bytes < min_bytes) continue;
+                if (best < 0 || l.need < lend[(size_t)best].need ||
+                    (l.need == lend[(size_t)best].need && l.bytes > lend[(size_t)best].bytes))
+                    best = (int64_t)i;
+            }
+            if (best >= 0) lend[(size_t)best].held = true;
+            return best;
+        }
+        void release(int64_t s) {
+            if (s >= 0 && (size_t)s < lend.size()) lend[(size_t)s].held = false;
+        }
+        int64_t lent_free_bytes(const int64_t* loan) const {
+            int64_t b = 0;
+            for (const Lend& l : lend)
+                if (!l.held && l.need <= loan[l.lender]) b += l.bytes;
+            return b;
+        }
+        int64_t lent_held_max(int lender) const {
+            int64_t t = 0;
+            for (const Lend& l : lend)
+                if (l.held && l.lender == lender) t = std::max(t, l.need);
+            return t;
+        }
+        int64_t lent_ceiling(int lender) const {
+            int64_t t = 0;
+            for (const Lend& l : lend)
+                if (l.lender == lender) t = std::max(t, l.need);
+            return t;
+        }
+        int64_t lent_used_bytes() const {
+            int64_t b = 0;
+            for (const Lend& l : lend) if (l.held) b += l.bytes;
+            return b;
+        }
+        int64_t lent_offered_bytes(const int64_t* loan) const {
+            int64_t b = 0;
+            for (const Lend& l : lend) if (l.need <= loan[l.lender]) b += l.bytes;
+            return b;
+        }
+        int64_t lent_total_capacity() const {
+            int64_t b = 0;
+            for (const Lend& l : lend) b += l.bytes;
+            return b;
+        }
+    };
+
+    /* Symmetric two-frontier pinned host arena for pooled classes: side 0 packs left-to-right
+     * from `base`, side 1 packs right-to-left from `base + own_bytes`, so host bytes freed by
+     * promotions of one size class immediately serve demotions of the other without starvation. */
+    struct HostArena {
+        char*   base = nullptr;
+        char*   dev = nullptr;
+        int64_t own_bytes = 0;
+        int64_t widest = 0;
+        int64_t used[2] = {0, 0};
+        int     klass[2] = {-1, -1};
+        int64_t gap() const { return own_bytes - used[0] - used[1]; }
     };
 
     /* One weight class's memory. Budgeted slots sit at a fixed stride from one base in the
-     * weights pool. Flex slots after them are lent addresses scattered over another pool's memory
-     * (KV cache stripes, arena top), so only slot_ptr() can resolve a slot index. Each lender's
-     * flex slots form one segment ordered by covering loan, so any loan covers a prefix. */
+     * weights pool (or from one edge of `arena` when pooled). Flex slots after them are lent
+     * addresses scattered over another pool's memory, so only slot_ptr() can resolve a slot index. */
     struct ClassPools {
         SlotPool slab, pool;
+        std::shared_ptr<ByteArena> arena;
+        std::shared_ptr<HostArena> host_arena;
+        int      arena_side = -1;      /* 0: left-to-right; 1: right-to-left */
+        int64_t  own_cap = 0;          /* segment 0 slot capacity (`own_bytes / stride`) */
+        int64_t  n_own = 0;            /* current frontier (segment 0 target) */
+        int64_t  n_floor = 0;          /* min frontier (n_stage only; residents float freely) */
+        int64_t  pool_own_cap = 0;     /* host_arena slot capacity (`host_arena->own_bytes / stride`) */
+        int64_t  p_own = 0;            /* current host frontier (pool segment 0 target) */
+        std::vector<int64_t> strip_idx;/* per slab segment >= 1: index into arena->lend, or -1 */
         void*    slab_base = nullptr;
         void*    pool_base = nullptr;
         void*    pool_dev = nullptr;   /* the pinned pool as the device addresses it */
@@ -840,10 +1046,39 @@ private:
         bool     strand_check = true;
 
         char* slot_ptr(int64_t slot) const {
+            if (arena) {
+                if (slot < own_cap) {
+                    return arena_side == 0
+                               ? arena->base + slot * stride
+                               : arena->base + arena->own_bytes - (slot + 1) * stride;
+                }
+                const int seg = slab.seg_at(slot);
+                const int64_t sidx = (size_t)seg < strip_idx.size() ? strip_idx[(size_t)seg] : -1;
+                if (sidx < 0) return nullptr;
+                return arena->strip_ptr(sidx) + (slot - slab.seg_lo(seg)) * stride;
+            }
             return slot < n_fixed ? (char*)slab_base + slot * stride
                                   : flex_ptr[(size_t)(slot - n_fixed)];
         }
-        bool is_flex(int64_t slot) const { return slot >= n_fixed; }
+        bool is_flex(int64_t slot) const { return arena ? (slot >= own_cap) : (slot >= n_fixed); }
+        char* pool_ptr(int64_t slot) const {
+            if (host_arena) {
+                return arena_side == 0
+                           ? host_arena->base + slot * stride
+                           : host_arena->base + host_arena->own_bytes - (slot + 1) * stride;
+            }
+            return (char*)pool_base + slot * stride;
+        }
+        char* pool_dev_ptr(int64_t slot) const {
+            if (host_arena) {
+                return arena_side == 0
+                           ? host_arena->dev + slot * stride
+                           : host_arena->dev + host_arena->own_bytes - (slot + 1) * stride;
+            }
+            return (char*)pool_dev + slot * stride;
+        }
+        bool has_pool() const { return host_arena ? (host_arena->base != nullptr) : (pool_base != nullptr); }
+        bool has_pool_dev() const { return host_arena ? (host_arena->dev != nullptr) : (pool_dev != nullptr); }
     };
 
     const Program* prog_ = nullptr;
@@ -1004,6 +1239,7 @@ private:
     /* Where the last free record was found. Records free up roughly in the order they were
      * taken, so starting there keeps the search short when lent slots put many in flight. */
     mutable size_t       rec_cursor_ = 0;
+    uint64_t             pool_ranges_epoch_ = 1;
 
     int  retire(HeatEngine* heat);
     int  record_gate();
@@ -1031,7 +1267,25 @@ private:
     int  promote_to(int32_t unit, int64_t slot);
     /* Promote the hottest pooled units of one class into up to `room` free slots. */
     int  fill(size_t klass, int64_t room, HeatEngine* heat);
-    void count_flex();
+    /* Two-frontier arena helpers. */
+    std::vector<ByteArena*> arenas() const;
+    std::vector<HostArena*> host_arenas() const;
+    void    publish_gap();
+    int64_t slab_take(ClassPools& cp, bool allow_shadow, bool allow_flex,
+                      const std::function<bool(int64_t)>& where = {});
+    void    slab_give(ClassPools& cp, int64_t slot);
+    int64_t pool_take(ClassPools& cp, const std::function<bool(int64_t)>& where = {});
+    void    pool_give(ClassPools& cp, int64_t slot);
+    bool    host_frontier_advance(ClassPools& cp);
+    void    host_frontier_retreat(ClassPools& cp);
+    int     compact_host_frontier(ClassPools& cp, int max_moves, HeatEngine* heat);
+    bool    frontier_advance(ClassPools& cp, bool allow_shadow);
+    void    frontier_retreat(ClassPools& cp);
+    bool    strip_claim(ClassPools& cp);
+    void    strip_release(ClassPools& cp, int64_t slot);
+    int     compact_frontier(ClassPools& cp, int max_moves, HeatEngine* heat);
+    int     balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched);
+    void    count_flex();
 };
 
 }  /* namespace rad */

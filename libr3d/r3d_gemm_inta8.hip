@@ -45,6 +45,10 @@
 #include "r3d_codecs.h"
 #include "r3d_launch.h"
 #include "r3d_args.h"
+#include <map>
+#include <mutex>
+#include <cstdlib>
+#include <atomic>
 
 /* The wave-matrix arm's launcher, in r3d_gemm_inta8_wmma.hip: the row's `impl` point 1. */
 extern "C" int r3d_gemm_nt_q_w8a8_m16_wmma(long a, long a_scale, long b, long b_scale, long y,
@@ -122,7 +126,8 @@ __device__ __forceinline__ void gemm_inta8_chunk(const int8_t* __restrict__ a, c
                                                  const uint16_t* __restrict__ sb, int sb_rb, int M, int chunk,
                                                  int a_pitch, int ch, int gc, int n, bool live, int warp,
                                                  int m, int kl, int row_bytes, int cq,
-                                                 uint2* sA, float* sT, const float* sSa, float& acc)
+                                                 uint2* sA, float* sT, const float* sSa, float& acc,
+                                                 float* __restrict__ part, int N)
 {
     constexpr int CG = (2048 / MT) / kGroup;          /* groups per chunk: 16 / MT */
     constexpr int CL = 64;                            /* codes per lane per chunk */
@@ -206,9 +211,16 @@ __device__ __forceinline__ void gemm_inta8_chunk(const int8_t* __restrict__ a, c
     /* The chunk's groups in ascending g, into the row's owner lane: f32 adds are not
      * associative and the reference walks g ascending. */
     if (live && kl == 0) {
+        if (part) {
 #pragma unroll
-        for (int j = 0; j < CG; ++j)
-            if (m < M && (!TAIL || j < gc)) acc += sT[warp * 16 + m * CG + j];
+            for (int j = 0; j < CG; ++j)
+                if (m < M && (!TAIL || j < gc))
+                    part[((long long)(ch * CG + j) * M + m) * N + n] = sT[warp * 16 + m * CG + j];
+        } else {
+#pragma unroll
+            for (int j = 0; j < CG; ++j)
+                if (m < M && (!TAIL || j < gc)) acc += sT[warp * 16 + m * CG + j];
+        }
     }
     __syncthreads();
 }
@@ -218,7 +230,7 @@ __global__ void __launch_bounds__(kBlockThreads) R3D_WAVES(2)
 gemm_inta8_kernel(const int8_t* __restrict__ a, const float* __restrict__ sa,
                   const uint8_t* __restrict__ b, int b_rb, const uint16_t* __restrict__ sb,
                   int sb_rb, uint16_t* __restrict__ y, int M, int N, int K, int chunk,
-                  int a_pitch, int y_pitch)
+                  int a_pitch, int y_pitch, float* __restrict__ part)
 {
     constexpr int KL = kWave / MT;                    /* k-lanes per activation row */
     constexpr int CG = (2048 / MT) / kGroup;          /* groups per chunk: 16 / MT */
@@ -243,14 +255,39 @@ gemm_inta8_kernel(const int8_t* __restrict__ a, const float* __restrict__ sa,
     __syncthreads();
 
     float acc = 0.0f;
+    if (part) {
+        const int ch = blockIdx.y;
+        if (ch < nchunk) {
+            gemm_inta8_chunk<MT, CDT, false>(a, b, sb, sb_rb, M, chunk, a_pitch, ch, CG, n, live, warp,
+                                             m, kl, row_bytes, cq, sA, sT, sSa, acc, part, N);
+        } else if (ch == nchunk) {
+            const int gt = (K - nchunk * chunk) / kGroup;
+            if (gt == 0) return;
+            gemm_inta8_chunk<MT, CDT, true>(a, b, sb, sb_rb, M, chunk, a_pitch, nchunk, gt, n, live, warp,
+                                            m, kl, row_bytes, cq, sA, sT, sSa, acc, part, N);
+        }
+        return;
+    }
     for (int ch = 0; ch < nchunk; ++ch)
         gemm_inta8_chunk<MT, CDT, false>(a, b, sb, sb_rb, M, chunk, a_pitch, ch, CG, n, live, warp,
-                                         m, kl, row_bytes, cq, sA, sT, sSa, acc);
+                                         m, kl, row_bytes, cq, sA, sT, sSa, acc, nullptr, N);
     if (const int gt = (K - nchunk * chunk) / kGroup)
         gemm_inta8_chunk<MT, CDT, true>(a, b, sb, sb_rb, M, chunk, a_pitch, nchunk, gt, n, live, warp,
-                                        m, kl, row_bytes, cq, sA, sT, sSa, acc);
+                                        m, kl, row_bytes, cq, sA, sT, sSa, acc, nullptr, N);
 
     if (live && kl == 0 && m < M) y[(long long)m * y_pitch + n] = f32_to_bf16(acc);
+}
+
+__global__ void gemm_inta8_reduce_kernel(const float* __restrict__ part, uint16_t* __restrict__ y,
+                                         int M, int N, int G, int y_pitch)
+{
+    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m = blockIdx.y;
+    if (n < N && m < M) {
+        float acc = 0.0f;
+        for (int g = 0; g < G; ++g) acc += part[((long long)g * M + m) * N + n];
+        y[(long long)m * y_pitch + n] = f32_to_bf16(acc);
+    }
 }
 
 int mt_for(int M)
@@ -260,12 +297,46 @@ int mt_for(int M)
     return mt;
 }
 
+static std::mutex s_intapart_mu;
+static std::map<std::pair<int, long>, float*> s_intapart;
+static std::atomic<int> s_inta8_split_on{1};
+/* Test hook, found by the selftest with dlsym: 0 forces the unsplit launch so the split path can be
+ * compared with it bit for bit; 1 (the default) leaves the choice to the shape. */
+extern "C" void r3d_inta8_set_split(int on) { s_inta8_split_on.store(on); }
+
+static float* inta8_part(long stream)
+{
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return nullptr;
+    /* the default stream names a different queue on each device, so the stream alone is not a key */
+    std::lock_guard<std::mutex> lk(s_intapart_mu);
+    const std::pair<int, long> key(dev, stream);
+    auto it = s_intapart.find(key);
+    if (it != s_intapart.end()) return it->second;
+    float* p = nullptr;
+    if (hipMalloc(&p, (size_t)1 << 20) != hipSuccess) return nullptr;
+    s_intapart.emplace(key, p);
+    return p;
+}
+
 #define R3D_INTA8_LAUNCH(MT, CDT)                                                                                  \
     do {                                                                                                           \
         const dim3 grid((N + kWaves - 1) / kWaves), block(kBlockThreads);                                          \
         R3D_KLAUNCH(R3D_KNAME((gemm_inta8_kernel<MT, CDT>)), grid, block, (hipStream_t)stream,                     \
                     (const int8_t*)a, (const float*)a_scale, (const uint8_t*)b, (int)b_rb, (const uint16_t*)b_scale, \
-                    (int)sb_rb, (uint16_t*)y, M, N, K, chunk, a_ld, y_ld);                                          \
+                    (int)sb_rb, (uint16_t*)y, M, N, K, chunk, a_ld, y_ld, nullptr);                                \
+    } while (0)
+
+#define R3D_INTA8_SPLIT(MT, CDT)                                                                                   \
+    do {                                                                                                           \
+        const int _nch = K / chunk;                                                                                \
+        const dim3 grid((N + kWaves - 1) / kWaves, _nch + ((K - _nch * chunk) ? 1 : 0));                           \
+        const dim3 block(kBlockThreads);                                                                           \
+        R3D_KLAUNCH(R3D_KNAME((gemm_inta8_kernel<MT, CDT>)), grid, block, (hipStream_t)stream,                     \
+                    (const int8_t*)a, (const float*)a_scale, (const uint8_t*)b, (int)b_rb, (const uint16_t*)b_scale, \
+                    (int)sb_rb, (uint16_t*)y, M, N, K, chunk, a_ld, y_ld, part);                                   \
+        R3D_KLAUNCH(gemm_inta8_reduce_kernel, dim3((N + 255) / 256, M), dim3(256), (hipStream_t)stream,            \
+                    (const float*)part, (uint16_t*)y, M, N, K / kGroup, y_ld);                                     \
     } while (0)
 
 extern "C" int r3d_gemm_nt_q_w4a8_m16(long a, long a_scale, long b, long b_scale, long y,
@@ -320,16 +391,31 @@ extern "C" int r3d_gemm_nt_q_w8a8_m16(long a, long a_scale, long b, long b_scale
     if (sb_rb < K / kGroup) return -3;
     if (((uintptr_t)a & 3u) || ((uintptr_t)b & 15u)) return -5;
 
-    switch (mt) {
-        case 1:  R3D_INTA8_LAUNCH(1, 8);  break;
-        case 2:  R3D_INTA8_LAUNCH(2, 8);  break;
-        case 4:  R3D_INTA8_LAUNCH(4, 8);  break;
-        case 8:  R3D_INTA8_LAUNCH(8, 8);  break;
-        default: R3D_INTA8_LAUNCH(16, 8); break;
+    float* part = nullptr;
+    if (s_inta8_split_on.load() && N <= 1024 && (size_t)M * N * (K / kGroup) * sizeof(float) <= ((size_t)1 << 20))
+        part = inta8_part(stream);
+
+    if (part) {
+        switch (mt) {
+            case 1:  R3D_INTA8_SPLIT(1, 8);  break;
+            case 2:  R3D_INTA8_SPLIT(2, 8);  break;
+            case 4:  R3D_INTA8_SPLIT(4, 8);  break;
+            case 8:  R3D_INTA8_SPLIT(8, 8);  break;
+            default: R3D_INTA8_SPLIT(16, 8); break;
+        }
+    } else {
+        switch (mt) {
+            case 1:  R3D_INTA8_LAUNCH(1, 8);  break;
+            case 2:  R3D_INTA8_LAUNCH(2, 8);  break;
+            case 4:  R3D_INTA8_LAUNCH(4, 8);  break;
+            case 8:  R3D_INTA8_LAUNCH(8, 8);  break;
+            default: R3D_INTA8_LAUNCH(16, 8); break;
+        }
     }
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 #undef R3D_INTA8_LAUNCH
+#undef R3D_INTA8_SPLIT
 
 /* ================================================================== the shims
  *

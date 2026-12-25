@@ -22,6 +22,9 @@ namespace server {
 
 /* RAD_OK with the adapters in `out` (possibly none) and their tags removed from *prompt;
  * RAD_E_INVAL with `why` for a malformed entry. `field` receives the field the error is about. */
+/* "name" or "name:strength" (the last ':' splits, so a name may hold one): false for no name. */
+bool split_lora(const std::string& s, std::string* name, double* w);
+
 int parse_loras(const Json& body, std::string* prompt,
                 std::vector<std::pair<std::string, double>>* out, std::string* field,
                 std::string* why);

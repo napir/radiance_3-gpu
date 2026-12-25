@@ -416,14 +416,17 @@ extern "C" int r4d_rad_conv1d(const RadArgs* a, RadStream s) {
     const long long k = r4d_geti_or(a, "k", 0), dil = r4d_geti_or(a, "dil", 1);
     const long long causal = r4d_geti_or(a, "causal", 0);
     /* Two strided forms: the causal one (its own left pad, `cu_div` bounds) and, with `pad`, a
-     * zero-padded one over one sequence of all of x (an audio encoder's downsample). */
+     * zero-padded one over one sequence of all of x -- an audio encoder's downsample, or a
+     * symmetric temporal kernel over the mel bins at a stride of one, which is what ref_conv1d's
+     * own comment names and what Cohere Transcribe 2's boundary head asks for. The kernels below
+     * read `row * stride + tap * dil - pad` and take any stride; only this did not. */
     const long long st = r4d_geti_or(a, "stride", 1), pp = r4d_geti_or(a, "pad", -1);
     const long long cd = r4d_geti_or(a, "cu_div", 1);
     const int act = conv1d_act(r4d_gets(a, "act"));
     if (act < 0) return R4D_NO(RAD_E_INVAL);
-    const bool padded = pp >= 0 && st > 1;
+    const bool padded = pp >= 0;
     if (cin <= 0 || cout <= 0 || k <= 0 || (!causal && st <= 1 && (k & 1) == 0) || dil <= 0 ||
-        causal < 0 || causal > 1 || st < 1 || (pp >= 0 && (st <= 1 || causal || cd != 1)) ||
+        causal < 0 || causal > 1 || st < 1 || (pp >= 0 && (causal || cd != 1)) ||
         (st > 1 && pp < 0 && (!causal || dil * (k - 1) + 1 < st)) || cd < 1)
         return R4D_NO(RAD_E_SHAPE);
     long long rx = 0, ry = 0, rr = 0;
@@ -434,13 +437,20 @@ extern "C" int r4d_rad_conv1d(const RadArgs* a, RadStream s) {
     if (n_seq <= 0 || ry <= 0 || (!padded && rx < ry * st) || (res && rr < ry) ||
         r4d_numel(w) < cout * cin * k || (b && r4d_numel(b) < cout))
         return R4D_NO(RAD_E_SHAPE);
-    /* The padded form's output rows are PyTorch's (rx and ry are rows, xl and yl pitches); libref
-     * checks that the sequence covers x. */
-    if (padded) {
-        if (n_seq != 1 || rx + 2 * pp < dil * (k - 1) + 1 ||
-            ry != (rx + 2 * pp - dil * (k - 1) - 1) / st + 1)
-            return R4D_NO(RAD_E_SHAPE);
-    }
+    /* The padded form's output rows are PyTorch's (rx and ry are rows, xl and yl pitches).
+     *
+     * Any number of segments, as ref serves: loadA clamps every tap to its own segment's bounds
+     * -- ir outside [cu[sq], cu[sq + 1)) reads zero -- so a clip the audio processor cut into
+     * two segments is one pass. A STRIDE is the exception, and only a stride: with more than one
+     * segment a stride's output rows do not tile the input's, each segment's count rounding down
+     * on its own. cu's values are not read here at all; it is a device operand and the kernel is
+     * the only place they are known.
+     *
+     * An input shorter than the kernel's reach, which PyTorch refuses, gets libref's rows: the
+     * formula's quotient rounds toward zero, so a reach past the padded input by less than a stride
+     * is one row over zeros, and a longer one no row (refused above as ry <= 0). */
+    if (padded && (ry != (rx + 2 * pp - dil * (k - 1) - 1) / st + 1 || (st > 1 && n_seq != 1)))
+        return R4D_NO(RAD_E_SHAPE);
     const uint16_t* bp = b ? (const uint16_t*)b->data : nullptr;
     /* Both kernels read input row row * stride + tap * dil - pad: half the reach a side, all of
      * it on the left less the stride for the causal form, or the explicit `pad`. */

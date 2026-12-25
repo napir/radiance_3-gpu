@@ -94,11 +94,13 @@ int64_t kvstream_ceiling_blocks(const Config& cfg, int64_t sel_pitch);
  * reads block ids as ring slots, past the ring; without the store a miss copies zeros. A
  * declaration whose stated geometry (`block_bytes` on the resolve, `block_size` on the store)
  * belongs to another group does not count, nor does one that resolved to no kernel (a packed cache
- * layout has no streamed store row). */
+ * layout has no streamed store row). A `kv_dtype=fp8_ds` store may name an opaque U8 row; bring-up
+ * admits that exact dtype only when this validator has checked its geometry. */
 struct KVStreamOps {
     bool    resolve   = false;   /* kv_resolve with this group's layer bytes and a sel_pitch */
     bool    store     = false;   /* kv_store_streamed */
     bool    folded    = false;   /* qk_norm_rope_gate_kv_store_streamed */
+    bool    fp8_ds    = false;   /* a validated opaque-byte U8 row with kv_dtype=fp8_ds */
     int64_t sel_pitch = 0;       /* the blocks one selection row can name */
     int64_t slots     = 0;       /* the ring ceiling kv_resolve declares; 0 when it states none */
     bool streams() const { return resolve && (store || folded); }

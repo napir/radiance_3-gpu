@@ -31,8 +31,54 @@ namespace {
 
 constexpr uint32_t kWave = 32;
 constexpr uint32_t kThreads = 256;
+constexpr uint32_t kThreadsSmall = 128;
 constexpr uint32_t kWaves = kThreads / kWave;
 constexpr uint32_t kGroup = 128;
+
+typedef __attribute__((address_space(1))) const halo_u32x4* qa_gu4;
+
+struct QaFastDiv {
+    uint32_t d, mul, sh;
+};
+
+inline QaFastDiv qa_make_div(uint32_t d) {
+    if (d <= 1u) return QaFastDiv{ 1u, 0u, 0u };
+    if ((d & (d - 1u)) == 0u) return QaFastDiv{ d, 0u, (uint32_t)__builtin_ctz(d) };
+    const uint32_t l = (uint32_t)(32 - __builtin_clz(d - 1u));
+    const uint32_t m = (uint32_t)((((1ULL << l) - (uint64_t)d) << 32) / (uint64_t)d) + 1u;
+    return QaFastDiv{ d, m, l - 1u };
+}
+
+__device__ __forceinline__ void qa_divmod(uint64_t g0, uint64_t total_groups, QaFastDiv fd,
+                                          uint32_t& row, uint32_t& kb) {
+    if (fd.mul == 0u) {
+        row = (uint32_t)(g0 >> fd.sh);
+        kb = (uint32_t)(g0 & (uint64_t)(fd.d - 1u));
+    } else if (total_groups <= 0xffffffffULL) {
+        const uint32_t x = (uint32_t)g0;
+        const uint32_t t = __umulhi(x, fd.mul);
+        const uint32_t q = (t + ((x - t) >> 1)) >> fd.sh;
+        row = q;
+        kb = x - q * fd.d;
+    } else {
+        row = (uint32_t)(g0 / (uint64_t)fd.d);
+        kb = (uint32_t)(g0 - (uint64_t)row * (uint64_t)fd.d);
+    }
+}
+
+/* Next power of two >= raw (matching OCP MXFP8 / libref ue8m0_ceil). */
+__device__ __forceinline__ float ue8m0_ceil(float raw) {
+    if (raw < 1.17549435e-38f) raw = 1.17549435e-38f;
+    const uint32_t bits = __float_as_uint(raw);
+    uint32_t e = (bits + 0x7fffffu) & 0x7f800000u;
+    if (e > 0x7f000000u) e = 0x7f000000u;
+    return __uint_as_float(e);
+}
+
+__device__ __forceinline__ float ue8m0_inv(float sc) {
+    const uint32_t sb = __float_as_uint(sc);
+    return __uint_as_float(sb == 0x7f000000u ? 0x00400000u : (0x7f000000u - sb));
+}
 
 // One block per (row, group chunk); a wave owns one 128-column group, a lane four consecutive
 // columns (one dword store, 128 contiguous bytes per wave, two software fp8 packs). Groups are
@@ -55,11 +101,12 @@ constexpr uint32_t kGroup = 128;
 // had_quant_act_iq8r), where a wave owns both blocks of a group, rotates each on its own (the
 // rotation stays 128 wide) and takes the amax over the pair. `nkb` counts scale groups. libr4d's
 // form, by the rename transform, inside this file's group-chunk grid.
-template <bool ROT, bool I8 = false, bool CHAIN = false, uint32_t SUB = 1>
+template <bool ROT, bool I8 = false, bool CHAIN = false, uint32_t SUB = 1, bool UE8M0 = false>
 __device__ __forceinline__ void quant_act_fp8_body(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
     uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld) {
     static_assert(SUB == 1 || (SUB == 2 && I8), "a 256 group is the int8 quantiser's");
+    static_assert(!UE8M0 || !I8, "ue8m0 scaling is for FP8 only");
     if (CHAIN) halo_chain_wait();
     const uint32_t row = blockIdx.x;
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
@@ -90,9 +137,11 @@ __device__ __forceinline__ void quant_act_fp8_body(
         }
         m = halo_wave_max(m);
         constexpr float kTop = I8 ? 127.0f : 448.0f;
-        const float sc = m > 0.0f ? m * (1.0f / kTop) : 1.0f;
+        const float sc = m > 0.0f
+            ? (UE8M0 ? ue8m0_ceil(m * (1.0f / kTop)) : m * (1.0f / kTop))
+            : 1.0f;
         if (lane == 0) s[(size_t)row * s_ld + kb] = sc;
-        const float inv = 1.0f / sc;
+        const float inv = UE8M0 ? ue8m0_inv(sc) : (1.0f / sc);
 #pragma unroll
         for (uint32_t h = 0; h < SUB; ++h) {
             const uint32_t c0 = (kb * SUB + h) * kGroup + lane * 4u;
@@ -121,16 +170,147 @@ __device__ __forceinline__ void quant_act_fp8_body(
     if (CHAIN) halo_chain_done();
 }
 
+// Per-32 E4M3 quantiser (fallback for ragged K % 32 != 0 or 4-byte aligned pitches): four 8-lane
+// sub-groups per wave so every active wave keeps all 32 lanes converging on sub-group DPP reductions.
+template <bool UE8M0, bool CHAIN>
+__device__ __forceinline__ void quant_act_fp8_g32_body(
+    const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
+    uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld) {
+    if (CHAIN) halo_chain_wait();
+    const uint32_t row = blockIdx.x;
+    const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+    const uint32_t sub = lane >> 3, slane = lane & 7u;
+    const size_t xrow = (size_t)row * x_ld;
+    const size_t qrow = (size_t)row * q_ld;
+    const bool x_vec_al = (((uintptr_t)(x + xrow) & 7u) == 0u);
+
+#ifdef HALO_QUANT_SINGLE_PASS
+    if (const uint32_t wbase = (blockIdx.y * kWaves + wave) * 4u; wbase < nkb) {
+#else
+    for (uint32_t wbase = (blockIdx.y * kWaves + wave) * 4u; wbase < nkb;
+         wbase += gridDim.y * kWaves * 4u) {
+#endif
+        const uint32_t kb = wbase + sub;
+        const uint32_t c0 = kb * 32u + slane * 4u;
+        float v[4];
+        if (x_vec_al && c0 + 4u <= K) {
+            const uint2 xv = *reinterpret_cast<const uint2*>(x + xrow + c0);
+            v[0] = bf16w_lo(xv.x);
+            v[1] = bf16w_hi(xv.x);
+            v[2] = bf16w_lo(xv.y);
+            v[3] = bf16w_hi(xv.y);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t c = c0 + (uint32_t)j;
+                v[j] = c < K ? __uint_as_float((uint32_t)x[xrow + c] << 16) : 0.0f;
+            }
+        }
+        float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+        m = fmaxf(m, halo_xor_lane<4>(m));
+        m = fmaxf(m, halo_xor_lane<2>(m));
+        m = fmaxf(m, halo_xor_lane<1>(m));
+        const float sc = m > 0.0f
+            ? (UE8M0 ? ue8m0_ceil(m * (1.0f / 448.0f)) : m * (1.0f / 448.0f))
+            : 1.0f;
+        if (slane == 0 && kb < nkb) s[(size_t)row * s_ld + kb] = sc;
+        const float inv = UE8M0 ? ue8m0_inv(sc) : (1.0f / sc);
+        int pk = 0;
+        pk = halo_fp8::cvt_pk_fp8_f32(fminf(fmaxf(v[0] * inv, -448.0f), 448.0f),
+                                      fminf(fmaxf(v[1] * inv, -448.0f), 448.0f), pk, false);
+        pk = halo_fp8::cvt_pk_fp8_f32(fminf(fmaxf(v[2] * inv, -448.0f), 448.0f),
+                                      fminf(fmaxf(v[3] * inv, -448.0f), 448.0f), pk, true);
+        if (c0 < K) *(uint32_t*)(q + qrow + c0) = (uint32_t)pk;
+    }
+    if (CHAIN) halo_chain_done();
+}
+
+// Fast per-32 E4M3 quantiser (K % 32 == 0, 16-byte aligned bf16 loads, 8-byte FP8 stores):
+// four lanes per 32-column group, eight groups per wave32, flat grid over (row, group_32).
+template <bool UE8M0, bool CHAIN, uint32_t THR>
+__device__ __forceinline__ void quant_act_fp8_g32_v8_body(
+    const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
+    uint32_t M, QaFastDiv nkb_div, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld) {
+    if (CHAIN) halo_chain_wait();
+    const uint32_t lane = threadIdx.x & (kWave - 1u);
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t sub = lane >> 2;
+    const uint32_t slane = lane & 3u;
+    constexpr uint32_t kGpb = (THR / kWave) * 8u;
+    const uint64_t total_groups = (uint64_t)M * (uint64_t)nkb_div.d;
+
+#ifdef HALO_QUANT_SINGLE_PASS
+    if (const uint64_t g0 = (uint64_t)blockIdx.x * kGpb + (uint64_t)(wave * 8u + sub);
+        g0 < total_groups) {
+#else
+    for (uint64_t g0 = (uint64_t)blockIdx.x * kGpb + (uint64_t)(wave * 8u + sub);
+         g0 < total_groups; g0 += (uint64_t)gridDim.x * kGpb) {
+#endif
+        uint32_t row, kb;
+        qa_divmod(g0, total_groups, nkb_div, row, kb);
+        const uint32_t c0 = kb * 32u + slane * 8u;
+        const halo_u32x4 xv = *(qa_gu4)(const void*)(x + (size_t)row * x_ld + c0);
+        float v[8];
+#pragma unroll
+        for (int q4 = 0; q4 < 4; ++q4) {
+            v[2 * q4] = bf16w_lo(xv[q4]);
+            v[2 * q4 + 1] = bf16w_hi(xv[q4]);
+        }
+        const float m0 = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+        const float m1 = fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7])));
+        float m = fmaxf(m0, m1);
+        m = fmaxf(m, halo_xor_lane<2>(m));
+        m = fmaxf(m, halo_xor_lane<1>(m));
+        const float sc = m > 0.0f
+            ? (UE8M0 ? ue8m0_ceil(m * (1.0f / 448.0f)) : m * (1.0f / 448.0f))
+            : 1.0f;
+        if (slane == 0u) s[(size_t)row * s_ld + kb] = sc;
+        const float inv = UE8M0 ? ue8m0_inv(sc) : (1.0f / sc);
+        int pk0 = 0, pk1 = 0;
+        pk0 = halo_fp8::cvt_pk_fp8_f32(fminf(fmaxf(v[0] * inv, -448.0f), 448.0f),
+                                       fminf(fmaxf(v[1] * inv, -448.0f), 448.0f), pk0, false);
+        pk0 = halo_fp8::cvt_pk_fp8_f32(fminf(fmaxf(v[2] * inv, -448.0f), 448.0f),
+                                       fminf(fmaxf(v[3] * inv, -448.0f), 448.0f), pk0, true);
+        pk1 = halo_fp8::cvt_pk_fp8_f32(fminf(fmaxf(v[4] * inv, -448.0f), 448.0f),
+                                       fminf(fmaxf(v[5] * inv, -448.0f), 448.0f), pk1, false);
+        pk1 = halo_fp8::cvt_pk_fp8_f32(fminf(fmaxf(v[6] * inv, -448.0f), 448.0f),
+                                       fminf(fmaxf(v[7] * inv, -448.0f), 448.0f), pk1, true);
+        *reinterpret_cast<uint2*>(q + (size_t)row * q_ld + c0) =
+            make_uint2((uint32_t)pk0, (uint32_t)pk1);
+    }
+    if (CHAIN) halo_chain_done();
+}
+
 #define HALO_QAF_PARAMS const uint16_t* __restrict__ x, uint8_t* __restrict__ q,                  \
     float* __restrict__ s, uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld
-template <bool ROT, bool I8 = false, uint32_t SUB = 1>
+#define HALO_QAF32_V8_PARAMS const uint16_t* __restrict__ x, uint8_t* __restrict__ q,             \
+    float* __restrict__ s, uint32_t M, QaFastDiv nkb_div, uint32_t x_ld, uint32_t q_ld,           \
+    uint32_t s_ld
+template <bool ROT, bool I8 = false, uint32_t SUB = 1, bool UE8M0 = false>
 __global__ __launch_bounds__(kThreads) void quant_act_fp8_kernel(HALO_QAF_PARAMS) {
-    quant_act_fp8_body<ROT, I8, false, SUB>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
+    quant_act_fp8_body<ROT, I8, false, SUB, UE8M0>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
 }
-template <bool ROT, bool I8 = false, uint32_t SUB = 1>
+template <bool ROT, bool I8 = false, uint32_t SUB = 1, bool UE8M0 = false>
 __global__ __launch_bounds__(kThreads) void halo_r4dchain_quant_act_fp8(HALO_QAF_PARAMS) {
-    quant_act_fp8_body<ROT, I8, true, SUB>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
+    quant_act_fp8_body<ROT, I8, true, SUB, UE8M0>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
 }
+template <bool UE8M0>
+__global__ __launch_bounds__(kThreads) void quant_act_fp8_g32_kernel(HALO_QAF_PARAMS) {
+    quant_act_fp8_g32_body<UE8M0, false>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
+}
+template <bool UE8M0>
+__global__ __launch_bounds__(kThreads) void halo_r4dchain_quant_act_fp8_g32(HALO_QAF_PARAMS) {
+    quant_act_fp8_g32_body<UE8M0, true>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
+}
+template <bool UE8M0, uint32_t THR>
+__global__ __launch_bounds__(THR) void quant_act_fp8_g32_v8_kernel(HALO_QAF32_V8_PARAMS) {
+    quant_act_fp8_g32_v8_body<UE8M0, false, THR>(x, q, s, M, nkb_div, x_ld, q_ld, s_ld);
+}
+template <bool UE8M0, uint32_t THR>
+__global__ __launch_bounds__(THR) void halo_r4dchain_quant_act_fp8_g32_v8(HALO_QAF32_V8_PARAMS) {
+    quant_act_fp8_g32_v8_body<UE8M0, true, THR>(x, q, s, M, nkb_div, x_ld, q_ld, s_ld);
+}
+#undef HALO_QAF32_V8_PARAMS
 #undef HALO_QAF_PARAMS
 
 }  // namespace
@@ -139,30 +319,34 @@ extern "C" int halo_quant_act_fp8_group(void) { return (int)kGroup; }
 
 //   a  [M][K]                bf16, `x_ld` elements a row (0 = K)
 //   q  [M][K]                E4M3, `q_ld` bytes a row (0 = K), rounded up to 4
-//   s  [M][ceil(K/128)]      f32,  `s_ld` elements a row (0 = ceil(K/128))
+//   s  [M][ceil(K/grp)]      f32,  `s_ld` elements a row (0 = ceil(K/grp))
 //
 // `rot` runs the 128-wide Hadamard first and additionally requires K % 128 == 0 (see the kernel).
 // `wide` (int8 only): one scale per 256 columns (IQ8R), K a multiple of 256, `s` [M][K/256].
+// `g32` (E4M3 only): group size 32 (MXFP8); `ue8m0`: power-of-two ceil scaling.
 static int quant_act_fp8_launch(long a, long q, long s, int M, int K,
                                 int x_ld, int q_ld, int s_ld, RadStream stream, bool rot,
-                                bool i8 = false, bool chain = false, bool wide = false) {
+                                bool i8 = false, bool chain = false, bool wide = false,
+                                bool g32 = false, bool ue8m0 = false) {
     int emit_rc = RAD_OK;
     if (!a || !q || !s) return -1;
     if (M <= 0 || K <= 0) return -2;
     if (K % 4) return -3;              // a lane owns four columns; see the kernel
     if (rot && (K % (int)kGroup)) return -5;
     if (wide && (!i8 || K % (2 * (int)kGroup))) return -5;
+    if (g32 && (rot || i8 || wide)) return -5;
     if (!x_ld) x_ld = K;
     if (!q_ld) q_ld = K;
-    const int grp = wide ? 2 * (int)kGroup : (int)kGroup;
+    const int grp = g32 ? 32 : (wide ? 2 * (int)kGroup : (int)kGroup);
     const int nkb = (K + grp - 1) / grp;
     if (!s_ld) s_ld = nkb;
     /* The chained form at decode heights, where the row resolved with `chain`. */
     const bool ch = chain && M <= 64;
     /* Split each row into enough group chunks to put ~two resident rounds of workgroups on the
      * card (40 CUs hold 160 of these 8-wave blocks); at large M the rows already do that and the
-     * split stays 1, the libr4d grid. */
-    const int max_chunks = (nkb + (int)kWaves - 1) / (int)kWaves;
+     * split stays 1. */
+    const int gpb_row = g32 ? ((int)kWaves * 4) : (int)kWaves;
+    const int max_chunks = (nkb + gpb_row - 1) / gpb_row;
     int chunks = (320 + M - 1) / M;
     if (chunks > max_chunks) chunks = max_chunks;
     if (chunks < 1) chunks = 1;
@@ -170,16 +354,68 @@ static int quant_act_fp8_launch(long a, long q, long s, int M, int K,
     chunks = max_chunks < 1 ? 1 : max_chunks;   /* libr3d: every group of a row has its own wave, so the kernel needs no loop */
 #endif
     const dim3 grid((uint32_t)M, (uint32_t)chunks);
-#define HALO_QA(ROT_, I8_, SUB_)                                                               \
-    (ch ? HALO_EMIT(stream, (halo_r4dchain_quant_act_fp8<ROT_, I8_, SUB_>), grid,              \
-                   dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K, \
-                   (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld)               \
-        : HALO_EMIT(stream, (quant_act_fp8_kernel<ROT_, I8_, SUB_>), grid,                      \
-                   dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K, \
-                   (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld))
-    if (wide)    emit_rc = rot ? HALO_QA(true, true, 2u) : HALO_QA(false, true, 2u);
-    else if (i8) emit_rc = rot ? HALO_QA(true, true, 1u) : HALO_QA(false, true, 1u);
-    else         emit_rc = rot ? HALO_QA(true, false, 1u) : HALO_QA(false, false, 1u);
+#define HALO_QA(ROT_, I8_, SUB_, UE_)                                                            \
+    (ch ? HALO_EMIT(stream, (halo_r4dchain_quant_act_fp8<ROT_, I8_, SUB_, UE_>), grid,           \
+                    dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K,  \
+                    (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld)               \
+        : HALO_EMIT(stream, (quant_act_fp8_kernel<ROT_, I8_, SUB_, UE_>), grid,                  \
+                    dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K,  \
+                    (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld))
+#define HALO_QA32(UE_)                                                                           \
+    (ch ? HALO_EMIT(stream, (halo_r4dchain_quant_act_fp8_g32<UE_>), grid,                        \
+                    dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K,  \
+                    (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld)               \
+        : HALO_EMIT(stream, (quant_act_fp8_g32_kernel<UE_>), grid,                               \
+                    dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K,  \
+                    (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld))
+#define HALO_QA32_V8(UE_, THR_, GX_)                                                             \
+    (ch ? HALO_EMIT(stream, (halo_r4dchain_quant_act_fp8_g32_v8<UE_, THR_>), dim3(GX_),          \
+                    dim3(THR_), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)M,      \
+                    nkb_div, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld)                     \
+        : HALO_EMIT(stream, (quant_act_fp8_g32_v8_kernel<UE_, THR_>), dim3(GX_),                 \
+                    dim3(THR_), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)M,      \
+                    nkb_div, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld))
+    if (g32) {
+        const bool v8 = (K & 31) == 0 && (x_ld & 7) == 0 && (((uintptr_t)a & 15u) == 0u) &&
+                        (q_ld & 7) == 0 && (((uintptr_t)q & 7u) == 0u);
+        if (v8) {
+            const QaFastDiv nkb_div = qa_make_div((uint32_t)nkb);
+            const uint64_t total_groups = (uint64_t)M * (uint64_t)nkb;
+            if (total_groups <= 2048ULL) {
+                constexpr uint32_t kGpbS = (kThreadsSmall / kWave) * 8u;
+                const uint32_t blks = (uint32_t)((total_groups + kGpbS - 1u) / kGpbS);
+                const uint32_t gx = blks < 1u ? 1u : blks;
+                emit_rc = ue8m0 ? HALO_QA32_V8(true, kThreadsSmall, gx)
+                                : HALO_QA32_V8(false, kThreadsSmall, gx);
+            } else {
+                constexpr uint32_t kGpbL = (kThreads / kWave) * 8u;
+                const uint64_t blks64 = (total_groups + kGpbL - 1u) / kGpbL;
+#ifdef HALO_QUANT_SINGLE_PASS
+                const uint32_t blks = (uint32_t)blks64;
+#else
+                const uint32_t blks = (uint32_t)(blks64 > 32768ULL ? 32768ULL : blks64);
+#endif
+                const uint32_t gx = blks < 1u ? 1u : blks;
+                emit_rc = ue8m0 ? HALO_QA32_V8(true, kThreads, gx)
+                                : HALO_QA32_V8(false, kThreads, gx);
+            }
+        } else {
+            emit_rc = ue8m0 ? HALO_QA32(true) : HALO_QA32(false);
+        }
+    } else if (wide) {
+        if (ue8m0) return -5;
+        emit_rc = rot ? HALO_QA(true, true, 2u, false) : HALO_QA(false, true, 2u, false);
+    } else if (i8) {
+        if (ue8m0) return -5;
+        emit_rc = rot ? HALO_QA(true, true, 1u, false) : HALO_QA(false, true, 1u, false);
+    } else if (rot) {
+        if (ue8m0) return -5;
+        emit_rc = HALO_QA(true, false, 1u, false);
+    } else {
+        emit_rc = ue8m0 ? HALO_QA(false, false, 1u, true) : HALO_QA(false, false, 1u, false);
+    }
+#undef HALO_QA32_V8
+#undef HALO_QA32
 #undef HALO_QA
     if (emit_rc != RAD_OK) return -4;
     return (hipGetLastError() != hipSuccess) ? -4 : 0;
@@ -213,26 +449,26 @@ static int rad_quant_act_fp8(const RadArgs* a, RadStream stream, bool rot, bool 
      * `q` and `sc` are written for the GEMM and stay rank 2. */
     if (x->rank < 2 || q->rank != 2 || sc->rank != 2) return HALO_NO(RAD_E_SHAPE);
     const long long M = x->shape[0], K = halo_numel(x) / (x->shape[0] > 0 ? x->shape[0] : 1);
-    /* The group is fixed by the weight's scale grid: 128, or 256 for the int8 quantisers (IQ8R).
+    /* The group is fixed by the weight's scale grid: 128, 32 (E4M3 mxfp8), or 256 (IQ8R int8).
      * Any other declared group is refused. */
     const long long g0 = halo_quant_act_fp8_group();
     const long long grp = halo_geti_or(a, "group", g0);
     const bool wide = i8 && grp == HALO_I8_GROUP_WIDE;
-    if (grp != g0 && !wide) return HALO_NO(RAD_E_SHAPE);
+    const bool g32 = !rot && !i8 && grp == 32;
+    if (grp != g0 && !wide && !g32) return HALO_NO(RAD_E_SHAPE);
     const long long nkb = (K + grp - 1) / grp;
     if (q->shape[0] != M || q->shape[1] != K) return HALO_NO(RAD_E_SHAPE);
     if (sc->shape[0] != M || sc->shape[1] != nkb) return HALO_NO(RAD_E_SHAPE);
     const long long xp = halo_row_pitch(x), qp = halo_row_pitch(q), sp = halo_row_pitch(sc);
     if (xp < 0 || qp < 0 || sp < 0) return HALO_NO(RAD_E_STRIDE);
+    const bool ue8m0 = !i8 && halo_geti_or(a, "ue8m0", 0) != 0;
     const int e = quant_act_fp8_launch(halo_addr(x), halo_addr(q), halo_addr(sc), (int)M, (int)K,
                                        (int)xp, (int)qp, (int)sp, stream, rot, i8,
-                                       halo_geti_or(a, "chain", 0) != 0, wide);
+                                       halo_geti_or(a, "chain", 0) != 0, wide, g32, ue8m0);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
 extern "C" int halo_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
-    // `ue8m0` (power-of-two scales, libr4d's MXFP8 activations): only the default, 0, is here.
-    if (halo_geti_or(a, "ue8m0", 0) != 0) return HALO_NO(RAD_E_UNSUPPORTED);
     return rad_quant_act_fp8(a, stream, false);
 }
 

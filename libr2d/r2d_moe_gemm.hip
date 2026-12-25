@@ -45,54 +45,16 @@
  * answer should not depend on a batch size. */
 #include "r2d_args.h"
 #include "r2d_common.h"
+#include "r2d_moe.h"
 #include "r2d_plugin.h"
 #include "r2d_tile64.h"
 
 namespace {
 
-/* An entry of the weight table: `tab` is the pointer array when `stride0` is 0, else the base of a
- * stacked plane (abi/rad_runtime.h's RAD_WTAB). Resolved on the device: the table lives in device
- * memory and the mover may rewrite it, so a host read would need a sync. */
-__device__ __forceinline__ const void* moe_wtab_at(const void* const* tab, size_t stride0,
-                                                   uint32_t e) {
-    if (stride0 == 0) return tab[e];
-    return (const void*)((const uint8_t*)tab + (size_t)e * stride0);
-}
-
-/* The j-th tile of `MT` sorted rows, as (expert, first row, end of the run): the runs are the
- * partition above, and a run of `n` rows is ceil(n / MT) tiles. False past the last tile, which is
- * how a block of the upper-bound grid leaves. Read from `off`, so every block pays the scan over
- * the experts -- a few uniform loads, against a tile of K-long products. */
-__device__ __forceinline__ bool moe_tile_of(uint32_t j, const int32_t* __restrict__ off,
-                                            uint32_t n_expert, uint32_t T, uint32_t MT,
-                                            uint32_t* e_out, uint32_t* r0_out, uint32_t* re_out) {
-    const int64_t raw0 = (int64_t)off[0];
-    uint32_t lo = raw0 < 0 ? 0u : (raw0 > (int64_t)T ? T : (uint32_t)raw0);
-    uint32_t acc = 0;
-    for (uint32_t e = 0; e < n_expert; ++e) {
-        const int64_t raw = (int64_t)off[e + 1];
-        const uint32_t hi = raw < (int64_t)lo ? lo : (raw > (int64_t)T ? T : (uint32_t)raw);
-        const uint32_t n  = (hi - lo + MT - 1) / MT;
-        if (j < acc + n) {
-            *e_out  = e;
-            *r0_out = lo + (j - acc) * MT;
-            *re_out = hi;
-            return true;
-        }
-        acc += n;
-        lo = hi;
-    }
-    if (lo < T) {
-        const uint32_t n = (T - lo + MT - 1) / MT;
-        if (j < acc + n) {
-            *e_out  = UINT32_MAX;
-            *r0_out = lo + (j - acc) * MT;
-            *re_out = T;
-            return true;
-        }
-    }
-    return false;
-}
+/* The weight table's entries and the expert runs are the header's: the int8 grouped GEMM
+ * (r2d_moe_i8.hip) reads the same two, and the two ops have to agree on which expert owns a row. */
+using r2d_moe::moe_tile_of;
+using r2d_moe::moe_wtab_at;
 
 /* ================================================================== the tiled arm (T > 16)
  *

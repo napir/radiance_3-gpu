@@ -178,7 +178,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                         : K6 ? HEAD_DIM * 21 / 16 : HEAD_DIM * 3 / 2;
     constexpr int KHOFF = HEAD_DIM, VHOFF = HEAD_DIM + HEAD_DIM / 4;
     constexpr int GPREV = ((OPT & O_GPREV) && !V4 && !KVP) ? 1 : 0;
-    constexpr int LDSB  = (OPT & O_LDSB)  ? 1 : 0;
+    constexpr int LDSB  = ((OPT & O_LDSB) && !(KVP && (OPT & O_PSPLIT))) ? 1 : 0;
     constexpr int KWIDE = (OPT & O_KWIDE) ? 1 : 0;
     // fp8_v4 takes none of the three (KLATE, the assume, the scale pack): they gain at 100k but lose
     // 3-7 % at 25k and 50k.

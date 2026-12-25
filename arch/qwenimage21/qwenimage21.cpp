@@ -446,7 +446,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_h   = decl_b(b, nm.f("dit.h"), RAD_BF16, { T, D });
     m.b_lat = decl_b(b, nm.f("dit.lat"), RAD_BF16, { T, C });
     m.op_gather  = rows_op(b, "gather_rows", T, D, { m.b_txt }, { m.b_h });
-    m.op_randn   = dit_randn_lanes(b, T, C, m.max_image_tokens, m.b_state);
+    m.op_randn   = dit_randn_lanes(b, T, C, m.max_image_tokens, m.b_state, m.b_inp);
     m.op_lgather = dit_lane_gather(b, T, C, m.max_image_tokens, m.b_state, m.b_lat);
     m.op_imgin = dit_dense(b, nm, "dit.img_in", "transformer.img_in", D, C, T, m.b_lat, m.b_h,
                            &m.w_imgin, RAD_ACCESS_PER_TOKEN, gx);
@@ -774,7 +774,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.slot_rows = 4;
         d.max_tokens = m.max_image_tokens;
         d.max_refs = m.max_refs;
-        d.cond_opts = RAD_GEN_COND_INPAINT;
+        d.cond_opts = RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT;
         d.ref_area = kRefArea;
         const int64_t side = (int64_t)(std::sqrt(std::min<int64_t>(m.max_image_tokens, 16384)) / 2) * 32;
         d.default_width = side;
@@ -787,6 +787,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.max_lanes = kMaxLanes;
         d.image_out = m.b_img;
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+        /* Turbo on its fixed schedule; the base around its 40 steps. Neither states a guidance
+         * range: both run unguided by default. */
+        if (sig.empty()) RAD_ARCH_TRY(rad_gen_recommend(b, 30, 50, -1.0, -1.0));
+        else RAD_ARCH_TRY(rad_gen_recommend(b, d.default_steps, d.default_steps, -1.0, -1.0));
     }
 
     rad_note(b, "rank %d/%d: Qwen-Image 2.1%s -- text encoder %lld layers (%lld heads, %lld KV "
@@ -1035,7 +1039,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const int64_t L = (int64_t)kMaxLanes * m.max_image_tokens;
         step_temb(c, m, G->sigma, S);
         dit_issue_randn_gather(c, m.op_randn, m.op_lgather, N, S, G, lanes, cu, m.b_state, L,
-                               m.b_lat);
+                               m.b_lat, m.b_inp);
         RAD_ISSUE_N(c, m.op_imgin, N, brows(m.b_lat, N), RAD_W(m.w_imgin), brows(m.b_h, N));
         step_blocks(c, m, N, S, cu, praw2(G->rope, RAD_I32, 3, N),
                     praw2(kvb->block_table, RAD_I32, S, kvb->block_table_pitch),

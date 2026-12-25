@@ -250,8 +250,8 @@ TEST(the_fleet_row_holds_telemetry_states_and_bytes_per_card) {
         {"id": "b", "state": "parked", "cards": [1], "vram_bytes_per_card": 0},
         {"id": "c", "state": "cold"}],
       "cards": [{"card": 0, "busy": 0.5, "power_w": 200, "temp_c": 60, "free_bytes": 7, "mem_busy": 0.25,
-                 "sclk_mhz": 2653, "mclk_mhz": 1258, "temp_mem_c": 68, "fan_pct": 93},
-                {"card": 1, "free_bytes": 9}]})");
+                 "sclk_mhz": 2653, "mclk_mhz": 1258, "temp_mem_c": 68, "fan_pct": 93, "process_bytes": 1200},
+                {"card": 1, "free_bytes": 9}, {"card": 2, "process_bytes": 0}]})");
     const History::Row r = History::fleet_row(f);
     CHECK_EQ(of(r, "s:a"), 3.0);
     CHECK_EQ(of(r, "s:b"), 1.0);
@@ -264,6 +264,9 @@ TEST(the_fleet_row_holds_telemetry_states_and_bytes_per_card) {
     CHECK_EQ(of(r, "mclk0"), 1258.0);
     CHECK_EQ(of(r, "tmem0"), 68.0);
     CHECK_EQ(of(r, "fan0"), 93.0);
+    CHECK_EQ(of(r, "process0"), 1200.0);
+    CHECK(!has(r, "process1"));
+    CHECK_EQ(of(r, "process2"), 0.0);
     CHECK(!has(r, "busy1"));                         /* not sampled is a gap, not a zero */
     for (const char* k : { "memb1", "sclk1", "mclk1", "tmem1", "fan1" }) CHECK(!has(r, k));
     CHECK_EQ(of(r, "c0:a"), 1000.0);
@@ -428,6 +431,54 @@ TEST(a_body_carries_the_latest_sample_s_object_as_live) {
     CHECK(b["live"].is_null());
     CHECK_EQ((int)b["t"].size(), 1);
     CHECK(json::parse(h.model_body("unknown", 0))["live"].is_null());
+}
+
+TEST(the_ring_wraps_cleanly_past_kRows_at_five_hz) {
+    History h;
+    const int total = History::kRows + 50;
+    for (int i = 0; i < total; ++i)
+        h.model_sample("m", stats(7, 100 + i, 2.2e9 + 2e7 * i, 10), 1000.0 + 0.2 * i);
+    const json all = h.model_since("m", 0);
+    CHECK_EQ((int)all["t"].size(), History::kRows);
+    CHECK_NEAR(all["t"][0].get<double>(), 1000.0 + 0.2 * 50, 1e-6);
+    CHECK_NEAR(all["t"][History::kRows - 1].get<double>(), 1000.0 + 0.2 * (total - 1), 1e-6);
+    const json tail = h.model_since("m", all["t"][History::kRows - 3].get<double>());
+    CHECK_EQ((int)tail["t"].size(), 2);
+}
+
+TEST(closed_models_and_absent_fleet_columns_expire_after_kKeepS) {
+    History h;
+    const json active = json::parse(R"({"models": [
+        {"id": "a", "state": "resident", "cards": [0], "vram_bytes_per_card": 100},
+        {"id": "b", "state": "resident", "cards": [0], "vram_bytes_per_card": 200}],
+      "cards": [{"card": 0, "free_bytes": 7}]})");
+    const json only_b = json::parse(R"({"models": [
+        {"id": "b", "state": "resident", "cards": [0], "vram_bytes_per_card": 200}],
+      "cards": [{"card": 0, "free_bytes": 7}]})");
+
+    h.fleet_sample(active, 1000.0);
+    h.model_sample("a", stats(7, 100, 2.2e9, 10), 1000.0, R"({"decode_tps":120.5})");
+    h.model_sample("b", stats(7, 100, 2.2e9, 10), 1000.0, R"({"decode_tps":120.5})");
+    h.model_closed("a");
+
+    /* Still within the kept hour: closed model and its fleet columns remain. */
+    h.fleet_sample(only_b, 1000.0 + History::kKeepS);
+    CHECK_EQ((int)h.model_since("a", 0)["t"].size(), 1);
+    CHECK_EQ((int)h.model_since("b", 0)["t"].size(), 1);
+
+    /* Past kKeepS: closed model `a` is evicted while open `b` stays; `a`'s absent fleet columns
+     * drop out and resume cleanly if `a` returns later. */
+    h.fleet_sample(only_b, 1001.0 + History::kKeepS);
+    CHECK_EQ((int)h.model_since("a", 0)["t"].size(), 0);
+    CHECK_EQ((int)h.model_since("b", 0)["t"].size(), 1);
+    CHECK(!h.fleet_since(0)["c"].contains("s:a"));
+    CHECK(!h.fleet_since(0)["c"].contains("c0:a"));
+
+    h.fleet_sample(active, 1002.0 + History::kKeepS);
+    const json f = h.fleet_since(0);
+    REQUIRE(f["c"].contains("s:a"));
+    CHECK_EQ(f["c"]["s:a"].back().get<double>(), 3.0);
+    CHECK(f["c"]["s:a"][0].is_null());
 }
 
 RAD_TEST_MAIN()

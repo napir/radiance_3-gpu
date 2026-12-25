@@ -605,4 +605,35 @@ std::string Json::dump(int indent, char indent_char, bool ensure_ascii,
     return std::move(d.out);
 }
 
+void Json::destroy_nested() noexcept {
+    try {
+        std::vector<storage_t> stack;
+        stack.push_back(std::move(v_));
+        v_.emplace<std::monostate>();
+        while (!stack.empty()) {
+            storage_t cur = std::move(stack.back());
+            stack.pop_back();
+            if (auto* arr = std::get_if<array_t>(&cur)) {
+                for (Json& child : *arr) {
+                    if (std::holds_alternative<array_t>(child.v_) ||
+                        std::holds_alternative<object_t>(child.v_)) {
+                        stack.push_back(std::move(child.v_));
+                        child.v_.emplace<std::monostate>();
+                    }
+                }
+            } else if (auto* obj = std::get_if<object_t>(&cur)) {
+                for (auto& kv : *obj) {
+                    if (std::holds_alternative<array_t>(kv.second.v_) ||
+                        std::holds_alternative<object_t>(kv.second.v_)) {
+                        stack.push_back(std::move(kv.second.v_));
+                        kv.second.v_.emplace<std::monostate>();
+                    }
+                }
+            }
+        }
+    } catch (...) {
+        /* Fallback if stack allocation fails under extreme OOM; avoid std::terminate. */
+    }
+}
+
 }  /* namespace rad */

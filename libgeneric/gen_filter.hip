@@ -2,8 +2,8 @@
  * residual (add_scaled), space to depth and back (pixel_unshuffle, pixel_shuffle), and DAT's
  * depthwise convolution with its GELU and gate (conv2d_dw), shifted-window attention (attn_swin),
  * channel attention's map and its application (attn_xca_map, attn_xca_apply), gated mix
- * (gate_mix), global pool over long windows (pool_rows_wide) and SeedVR2's wavelet blur
- * (wavelet_blur).
+ * (gate_mix), global pool over long windows (pool_rows_wide), SeedVR2's wavelet blur
+ * (wavelet_blur) and U^2-Net's max pool (max_pool_nhwc).
  *
  * libref/ref_gen.cpp states each op; these follow it with f32 arithmetic, each product and sum
  * correctly rounded, and one rounding to the output's dtype. The elementwise and layout ops match
@@ -42,6 +42,26 @@ __global__ __launch_bounds__(kFT) void add_scaled_kernel(
     const long long r = i / n;
     const int c = (int)(i - r * n);
     st1(y, r * y_ld + c, __fadd_rn(ld1(a, r * a_ld + c), __fmul_rn(alpha, ld1(b, r * b_ld + c))));
+}
+
+/* ================================================================== max_pool_nhwc
+ * libref's ref_max_pool_nhwc: a thread an output element, pixel (oy, ox), channel c, the maximum
+ * of its window clipped to the input (ceil mode). */
+template <typename T>
+__global__ __launch_bounds__(kFT) void max_pool_kernel(
+    const T* __restrict__ x, T* __restrict__ y, int cin, int k, int st, int Hin, int Win, int Wo,
+    long long total, long long x_ld, long long y_ld) {
+    const long long t = (long long)blockIdx.x * kFT + threadIdx.x;
+    if (t >= total) return;
+    const long long pix = t / cin;
+    const int c = (int)(t - pix * cin);
+    const int oy = (int)(pix / Wo), ox = (int)(pix - (long long)oy * Wo);
+    const int y1 = min(oy * st + k, Hin), x1 = min(ox * st + k, Win);
+    float m = -INFINITY;
+    for (int iy = oy * st; iy < y1; ++iy)
+        for (int ix = ox * st; ix < x1; ++ix)
+            m = fmaxf(m, ld1(x, (long long)iy * x_ld + (long long)ix * cin + c));
+    st1(y, pix * y_ld + c, m);
 }
 
 /* ================================================================== pixel_unshuffle
@@ -412,6 +432,35 @@ extern "C" int gen_rad_add_scaled(const RadArgs* a, RadStream s) {
     return done(GEN_EMIT(s, add_scaled_kernel<float>, dim3(nb), dim3(kFT), 0,
                          (const float*)gen_addr(A), (const float*)gen_addr(B), (float*)gen_addr(Y),
                          total, (int)n, alpha, al, bl, yl));
+}
+
+/* max_pool_nhwc: x [Hin, Win * cin] (rows at their pitch), y [Ho * Wo, cin] at its pitch; both bf16
+ * or both f32. */
+extern "C" int gen_rad_max_pool_nhwc(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *y = gen_opt(a, 1);
+    if (!x || !y) return GEN_NO(RAD_E_INVAL);
+    if (!is_fl(x) || x->dtype != y->dtype) return GEN_NO(RAD_E_DTYPE);
+    const long long cin = gen_geti_or(a, "cin", 0), k = gen_geti_or(a, "k", 0);
+    const long long st = gen_geti_or(a, "stride", 0);
+    if (cin <= 0 || k <= 0 || st <= 0 || x->rank != 2 || x->shape[1] % cin)
+        return GEN_NO(RAD_E_SHAPE);
+    if (x->stride[1] != 1 || x->stride[0] < x->shape[1]) return GEN_NO(RAD_E_STRIDE);
+    const long long Hin = x->shape[0], Win = x->shape[1] / cin;
+    if (Hin < k || Win < k || Hin >= (1ll << 30) || Win >= (1ll << 30)) return GEN_NO(RAD_E_SHAPE);
+    const long long Ho = (Hin - k + st - 1) / st + 1, Wo = (Win - k + st - 1) / st + 1;
+    long long ry = 0, yl = 0;
+    if (!rows_of(y, cin, &ry, &yl)) return GEN_NO(RAD_E_STRIDE);
+    if (ry != Ho * Wo) return GEN_NO(RAD_E_SHAPE);
+    const long long total = Ho * Wo * cin;
+    const unsigned nb = blocks_for(total);
+    if (!nb) return GEN_NO(RAD_E_SHAPE);
+#define GEN_MP(T)                                                                                  \
+    return done(GEN_EMIT(s, max_pool_kernel<T>, dim3(nb), dim3(kFT), 0, (const T*)gen_addr(x),     \
+                         (T*)gen_addr(y), (int)cin, (int)k, (int)st, (int)Hin, (int)Win, (int)Wo,  \
+                         total, (long long)x->stride[0], yl))
+    if (is_bf16(x)) GEN_MP(uint16_t);
+    GEN_MP(float);
+#undef GEN_MP
 }
 
 /* pixel_unshuffle: x [H, W * C] bf16 or f32 (rows at their pitch), y [H / r, (W / r) C r r]

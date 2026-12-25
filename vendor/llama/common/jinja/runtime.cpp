@@ -64,6 +64,9 @@ static void ensure_key_type_allowed(const value & val) {
 // execute with error handling
 value statement::execute(context & ctx) {
     try {
+        if (ctx.exec_steps && ++(*ctx.exec_steps) > context::kMaxExecSteps) {
+            throw raised_exception("template exceeded maximum execution step budget");
+        }
         return execute_impl(ctx);
     } catch (const continue_statement::signal & /* ex */) {
         throw;
@@ -245,6 +248,10 @@ value binary_expression::execute_impl(context & ctx) {
         if (op.value == "+") {
             auto & left_arr = left_val->as_array();
             auto & right_arr = right_val->as_array();
+            constexpr size_t kMaxArrayConcat = 262144;
+            if (left_arr.size() > kMaxArrayConcat || right_arr.size() > kMaxArrayConcat - left_arr.size()) {
+                throw raised_exception("array concatenation would exceed 262144 elements");
+            }
             auto result = mk_val<value_array>();
             for (const auto & item : left_arr) {
                 result->push_back(item);
@@ -268,8 +275,14 @@ value binary_expression::execute_impl(context & ctx) {
     if ((is_val<value_string>(left_val) || is_val<value_string>(right_val)) &&
             (op.value == "~" || op.value == "+")) {
         JJ_DEBUG("String concatenation with %s operator", op.value.c_str());
-        string output = left_val->as_string();
-        output.append(right_val->as_string());
+        constexpr size_t kMaxConcatBytes = 64ull << 20;
+        const auto & ls = left_val->as_string();
+        const auto & rs = right_val->as_string();
+        if (ls.length() > kMaxConcatBytes || rs.length() > kMaxConcatBytes - ls.length()) {
+            throw raised_exception("string concatenation would produce more than 67108864 bytes");
+        }
+        string output = ls;
+        output.append(rs);
         auto res = mk_val<value_string>();
         res->val_str = std::move(output);
         return res;

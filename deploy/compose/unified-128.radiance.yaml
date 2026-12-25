@@ -23,7 +23,8 @@
 # uncomment it and comment the primary out to serve it instead (its 47.7 GiB n-gram table must
 # stay on disk -- see the note on that entry).
 server:
-  host: "::"
+  # Loopback by default; set "::" or a LAN address when serving beyond this host.
+  host: "127.0.0.1"
   port: 8000
   api-key-env: RADIANCE_API_KEY
 memory:

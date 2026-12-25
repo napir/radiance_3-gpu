@@ -5,11 +5,14 @@
 
 #include <cstdlib>
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <fcntl.h>
+#include <sstream>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -129,25 +132,54 @@ int TuneCache::load(const std::string& home, const std::string& machine) {
     machine_ = machine;
 
     const std::string path = path_for(home, machine);
-    FILE* f = ::fopen(path.c_str(), "rb");
-    if (!f) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
         /* No cache is normal on a fresh install: every axis has a default. */
         if (errno == ENOENT) return RAD_OK;
         RAD_WARN("%s: %s", path.c_str(), std::strerror(errno));
         return RAD_E_IO;
     }
+    struct stat st{};
+    constexpr size_t kMaxTuneBytes = (size_t)16 << 20;
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        RAD_WARN("%s: not a regular file", path.c_str());
+        return RAD_E_FORMAT;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size > kMaxTuneBytes) {
+        ::close(fd);
+        RAD_WARN("%s: tune cache exceeds %zu MiB limit", path.c_str(), (size_t)(kMaxTuneBytes >> 20));
+        return RAD_E_FORMAT;
+    }
+    std::string content;
+    content.reserve((size_t)st.st_size);
+    char chunk[16384];
+    for (;;) {
+        const ssize_t r = ::read(fd, chunk, sizeof chunk);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            RAD_WARN("%s: read error", path.c_str());
+            return RAD_E_IO;
+        }
+        if (r == 0) break;
+        if ((size_t)r > kMaxTuneBytes - content.size()) {
+            ::close(fd);
+            RAD_WARN("%s: tune cache exceeds %zu MiB limit", path.c_str(), (size_t)(kMaxTuneBytes >> 20));
+            return RAD_E_FORMAT;
+        }
+        content.append(chunk, (size_t)r);
+    }
+    ::close(fd);
 
-    /* getline, not a fixed buffer: a row longer than any buffer would otherwise be split, and its
-     * tail read as a row of its own with a truncated geometry. */
-    char* line = nullptr;
-    size_t cap = 0;
-    ssize_t got = 0;
+    std::istringstream in(content);
+    std::string line_s;
     int lineno = 0, bad = 0;
     bool saw_magic = false;
 
-    while ((got = ::getline(&line, &cap, f)) >= 0) {
+    while (std::getline(in, line_s)) {
         ++lineno;
-        std::string_view s(line, (size_t)got);
+        std::string_view s(line_s);
         while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.remove_suffix(1);
         if (s.empty() || s[0] == '#') continue;
 
@@ -160,15 +192,11 @@ int TuneCache::load(const std::string& home, const std::string& machine) {
         if (!saw_magic) {
             if (tok.size() != 2 || tok[0] != "radtune") {
                 RAD_WARN("%s:%d: not a rad-tune cache (expected 'radtune 2')", path.c_str(), lineno);
-                std::free(line);
-                ::fclose(f);
                 return RAD_E_FORMAT;
             }
             if (tok[1] != "2") {
                 RAD_WARN("%s: cache format version %.*s, this build reads 2 -- ignoring the cache",
                          path.c_str(), (int)tok[1].size(), tok[1].data());
-                std::free(line);
-                ::fclose(f);
                 return RAD_E_FORMAT;
             }
             saw_magic = true;
@@ -180,8 +208,6 @@ int TuneCache::load(const std::string& home, const std::string& machine) {
             if (tok.size() >= 2 && std::string(tok[1]) != machine) {
                 RAD_WARN("%s: measured on '%.*s' but this machine is '%s' -- ignoring the cache",
                          path.c_str(), (int)tok[1].size(), tok[1].data(), machine.c_str());
-                std::free(line);
-                ::fclose(f);
                 return RAD_E_FORMAT;
             }
             continue;
@@ -204,8 +230,6 @@ int TuneCache::load(const std::string& home, const std::string& machine) {
         if (!(r.us > 0.0) || !std::isfinite(r.us)) { ++bad; continue; }
         put(r);
     }
-    std::free(line);
-    ::fclose(f);
 
     if (!saw_magic) {
         RAD_WARN("%s: empty or missing the 'radtune 2' line", path.c_str());
@@ -227,10 +251,27 @@ int TuneCache::save(const std::string& home) const {
         return RAD_E_IO;
     }
 
-    /* Write then rename, so an interrupted rad-tune leaves the previous cache intact. */
-    const std::string tmp = path + ".tmp";
-    FILE* f = ::fopen(tmp.c_str(), "wb");
-    if (!f) { RAD_ERR("%s: %s", tmp.c_str(), std::strerror(errno)); return RAD_E_IO; }
+    /* Write exclusively to a unique temp file then rename, so an interrupted rad-tune leaves the
+     * previous cache intact and a symlink at a predictable `.tmp` name cannot be clobbered. */
+    static std::atomic<uint64_t> g_tune_seq{0};
+    std::string tmp;
+    int fd = -1;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        tmp = path + ".tmp." + std::to_string((long long)::getpid()) + "." +
+              std::to_string((unsigned long long)rad_mono_ns()) + "." +
+              std::to_string((unsigned long long)g_tune_seq.fetch_add(1, std::memory_order_relaxed));
+        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (fd >= 0 || errno != EEXIST) break;
+    }
+    if (fd < 0) { RAD_ERR("%s: %s", tmp.c_str(), std::strerror(errno)); return RAD_E_IO; }
+    FILE* f = ::fdopen(fd, "wb");
+    if (!f) {
+        const int err = errno;
+        ::close(fd);
+        ::unlink(tmp.c_str());
+        RAD_ERR("%s: %s", tmp.c_str(), std::strerror(err));
+        return RAD_E_IO;
+    }
 
     ::fprintf(f, "radtune 2\n");
     ::fprintf(f, "machine %s\n", machine_.c_str());

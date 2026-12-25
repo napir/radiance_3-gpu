@@ -130,6 +130,11 @@ public:
               const KVGeom& kvg, const std::vector<RankIO>& ranks);
     void fini();
 
+    /* Whether the program declares a `conv_state_index` derivation. Ahead planning cannot guess
+     * its next cursor before the commit advances it, so the scheduler keeps ahead off for such
+     * programs. */
+    bool derives_conv_state_index() const { return derives_conv_state_index_; }
+
     /* Bytes init() allocates on each rank's card (the step slab and, with an encoder, the media
      * regions), computed without allocating, for the VRAM budget. -1 if init() would refuse. */
     static int64_t device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg);
@@ -262,6 +267,9 @@ private:
          * mm_rows): carved only when the program declared an encoder, empty otherwise. */
         int32_t   *h_rope = nullptr, *d_rope = nullptr;
         int32_t   *h_mmrow = nullptr, *d_mmrow = nullptr;
+        /* [max_seqs + 1] the per-sequence bounds of the staged rows (RadBatch::mm_cu), carved only
+         * when an encoder cross-attends over its items. */
+        int32_t   *h_mmcu = nullptr, *d_mmcu = nullptr;
         /* [max_tok] i32: 1 inside a typed media span (RadBatch::vl_mask), mm_off only. */
         int32_t   *h_vl = nullptr, *d_vl = nullptr;
         /* [4][max_tok] the runs read both ways (RadBatch::n_bidi): their key counts (the one plane
@@ -383,6 +391,7 @@ private:
 
     int64_t               derived_bytes_ = 0;
     std::vector<Derived>  derived_;
+    bool                  derives_conv_state_index_ = false;
 
     /* Media staging, allocated only when the program declares an encoder (mm_on_).
      *
@@ -393,6 +402,12 @@ private:
      * (`mm_ev_`). */
     bool                   mm_on_ = false;
     bool                   bidi_on_ = false;   /* RadEncoderDecl::bidirectional */
+    /* An encoder whose rows the language model cross-attends over (RadEncoderDecl::cross): every
+     * step stages each sequence's whole item, bounded by RadBatch::mm_cu, and the rows no longer
+     * fit in max_tok -- a clip's rows are not tokens. */
+    bool                   cross_ = false;
+    /* One plane's row capacity: max_tok, or every sequence's whole clip when cross_. */
+    int64_t                mm_plane_ = 0;
     bool                   ckpt_cut_on_ = false;   /* set_ckpt_cut */
     /* The engine serves runtime LoRA adapters (Config::lora): the batch carries each row's slot. */
     bool                   lora_on_ = false;
@@ -430,6 +445,9 @@ private:
      * many it added, or negative on error. */
     int64_t stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift, int64_t n_rows,
                           int32_t* rows, int32_t* vl, int64_t* vl_rows);
+    /* ...and the whole of one entry's media items, for a cross-attending encoder: their rows from
+     * row `n_rows` on, in item order, however many tokens the entry carries. */
+    int64_t stage_mm_cross(const StepEntry& e, int64_t n_rows);
 
     /* Derive the members init() needs from the program and config, without allocating. */
     int  layout(Program& prog, const Config& cfg);

@@ -138,9 +138,15 @@ static T slice(const T & array, int64_t start, int64_t stop, int64_t step = 1) {
     if (direction == 0) {
         return result;
     }
-    for (int64_t i = start_val; direction * i < direction * stop_val; i += step) {
-        if (i >= 0 && i < len) {
-            result.push_back(array[static_cast<size_t>(i)]);
+    const __int128 span = direction > 0
+        ? (__int128)stop_val - start_val
+        : (__int128)start_val - stop_val;
+    const __int128 abs_step = step > 0 ? (__int128)step : -(__int128)step;
+    const int64_t count = span > 0 ? (int64_t)((span + abs_step - 1) / abs_step) : 0;
+    for (int64_t k = 0; k < count; ++k) {
+        const __int128 idx = (__int128)start_val + (__int128)k * step;
+        if (idx >= 0 && idx < len) {
+            result.push_back(array[static_cast<size_t>(idx)]);
         }
     }
     return result;
@@ -564,21 +570,21 @@ const func_builtins & global_builtins() {
             // one element per step with no bound: {{ range(4000000000) }} OOMed the process per
             // render. No real chat template counts past a handful; 65536 is far past plausible
             // and small enough that even the join of the whole range is transient, not fatal.
+            int64_t count = 0;
             {
                 const __int128 span = step > 0 ? (__int128)stop - start : (__int128)start - stop;
                 const __int128 abs_step = step > 0 ? step : -(__int128)step;
-                if (span > 0 && (span + abs_step - 1) / abs_step > 65536) {
-                    throw raised_exception("range() would produce more than 65536 values");
+                if (span > 0) {
+                    const __int128 n = (span + abs_step - 1) / abs_step;
+                    if (n > 65536) {
+                        throw raised_exception("range() would produce more than 65536 values");
+                    }
+                    count = (int64_t)n;
                 }
             }
-            if (step > 0) {
-                for (int64_t i = start; i < stop; i += step) {
-                    out->push_back(mk_val<value_int>(i));
-                }
-            } else {
-                for (int64_t i = start; i > stop; i += step) {
-                    out->push_back(mk_val<value_int>(i));
-                }
+            for (int64_t k = 0; k < count; ++k) {
+                const int64_t val = (int64_t)((__int128)start + (__int128)k * step);
+                out->push_back(mk_val<value_int>(val));
             }
             return out;
         }},
@@ -686,9 +692,22 @@ const func_builtins & global_builtins() {
             return mk_val<value_bool>(res);
         }},
         {"test_is_sameas", [](const func_args & args) -> value {
-            // Check if an object points to the same memory address as another object
-            (void)args;
-            throw not_implemented_exception("sameas test not implemented");
+            // RADIANCE: implement Jinja2's `sameas` (Python `is`) for templates such as
+            // Muse Glimmer 1.5 (`d is not sameas false`). Match shared_ptr identity plus
+            // Python singleton identity for None and booleans (never `0 is sameas false`).
+            args.ensure_count(2);
+            const value & a = args.get_pos(0);
+            const value & b = args.get_pos(1);
+            if (a.get() == b.get()) {
+                return mk_val<value_bool>(true);
+            }
+            if (is_val<value_none>(a) && is_val<value_none>(b)) {
+                return mk_val<value_bool>(true);
+            }
+            if (is_val<value_bool>(a) && is_val<value_bool>(b)) {
+                return mk_val<value_bool>(a->as_bool() == b->as_bool());
+            }
+            return mk_val<value_bool>(false);
         }},
         {"test_is_escaped", [](const func_args & args) -> value {
             (void)args;

@@ -73,10 +73,10 @@ int strategy_parse(const char* s, Strategy* out) {
     return RAD_E_INVAL;
 }
 
-Budgets Budgets::from(const Config& c) {
+Budgets Budgets::from(const Config& c, int rank) {
     Budgets b;
     b.vram_weights = c.vram_weights_mib * 1024 * 1024;
-    b.host_pool    = c.host_pool_total_mib() * 1024 * 1024;
+    b.host_pool    = c.host_pool_total_mib_for_rank(rank) * 1024 * 1024;
     b.ssd          = c.weights_disk_tier;
     return b;
 }
@@ -515,6 +515,7 @@ void Planner::build_classes(Plan* p) {
             SlabClass sc;
             sc.name = kind == 2 ? "expert" : (kind == 1 ? "layer" : "model");
             sc.name += "/" + humanb(stride);
+            sc.kind = kind;
             sc.stride = stride;
             p->classes.push_back(sc);
             mu.slab_class = c;
@@ -788,6 +789,7 @@ int Planner::assign_expert_tiered(Plan* p) {
             mu.tier = Tier::VRAM;
             mu.site = Site::Device;
             mu.reason = "fits in vram";
+            mu.copy = false;
         }
         for (SlabClass& sc : p->classes) sc.n_shadow = 0;
         p->unfit = unfit_before;
@@ -798,20 +800,10 @@ int Planner::assign_expert_tiered(Plan* p) {
         for (int32_t ui : order) {
             MoveUnit& mu = p->units[(size_t)ui];
             if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
-            /* Copyless-resident model (--copyless-residents): a resident's host copy is
-             * best-effort-funded. The pool is this model's second tier - cold units live there,
-             * and an eviction there is a blocking file read inside a dispatch - so a copy that
-             * would evict placement must not be taken: the unit keeps FULL residency (slab
-             * only), MoveUnit::copy stays false, and its demotion runs the classic path (D2H,
-             * donor first). Funded units demote as a copyless drop; Mover::init allocates pool
-             * slots from these same flags, so the two cannot drift. Classic model (off): only
-             * the slab is charged, exactly as before. */
+            /* Residents are placed first, without host copies; the copies are funded below, out
+             * of the pool room LEFT after every unit has its tier. */
             if (k.residents < cap && k.used + mu.slot_bytes <= room) {
                 k.used += mu.slot_bytes;
-                if (copyless && fall.host_used + mu.slot_bytes <= fall.host_budget) {
-                    mu.copy = true;
-                    fall.host_used += mu.slot_bytes;
-                }
                 ++k.residents;
                 mu.tier = Tier::VRAM;
                 mu.site = Site::Device;
@@ -840,6 +832,26 @@ int Planner::assign_expert_tiered(Plan* p) {
              * no pool slot to promote from; the file stager reads it a layer at a time. */
             mu.movable = p->dynamic && mu.tier != Tier::SSD;
         }
+
+        /* Copyless-resident model (--copyless-residents): a resident's host copy is funded out of
+         * the pool room left after every expert has its placed tier. Funding it while the fill
+         * was still running took the slot a later expert needed: on a plan with little pool
+         * slack, the copies pushed the cold tail out to the file tier, or left it unfit with
+         * --weights-disk-tier off. A resident whose copy the spare room cannot hold keeps FULL
+         * residency (slab only), MoveUnit::copy stays false, and its demotion runs the classic
+         * path (D2H, donor first). Funded units demote as a copyless drop; Mover::init allocates
+         * pool slots from these same flags, so the two cannot drift. Classic model (off): only
+         * the slab is charged, exactly as before. */
+        if (copyless)
+            for (int32_t ui : order) {
+                MoveUnit& mu = p->units[(size_t)ui];
+                if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
+                if (mu.tier != Tier::VRAM || !mu.movable) continue;
+                if (fall.host_used + mu.slot_bytes <= fall.host_budget) {
+                    mu.copy = true;
+                    fall.host_used += mu.slot_bytes;
+                }
+            }
 
         /* Slots used per class, which sizes the spares. A static plan reserves no shadow slots. */
         std::vector<int64_t> resident(p->classes.size(), 0), staged(p->classes.size(), 0),
@@ -1048,6 +1060,26 @@ void Planner::finish(const Program& prog, Plan* p) {
         if (slots > 0) p->slab_overhead += RAD_ALIGN_UNIT;   /* the slab's tail pad */
     }
 
+    /* Two-frontier mixed-width expert pool: engage under dynamic expert_tiered whenever a
+     * routed expert kind splits into exactly two size classes with n_stage == 0, at least one
+     * expert is offloaded, and all experts fit in VRAM+RAM (file_stage_vram == 0). Uniform
+     * single-class models, 3+ width mixes, and SSD-spilling plans keep sc.pooled == false. */
+    for (SlabClass& sc : p->classes) sc.pooled = false;
+    if (p->strategy == Strategy::ExpertTiered && p->dynamic && p->file_stage_vram == 0) {
+        int n_expert_classes = 0;
+        bool stage_ok = true;
+        bool any_offloaded = false;
+        for (const SlabClass& sc : p->classes) {
+            if (sc.kind != 2) continue;
+            ++n_expert_classes;
+            if (sc.n_stage > 0) stage_ok = false;
+            if (sc.n_slots < sc.n_units) any_offloaded = true;
+        }
+        if (n_expert_classes == 2 && stage_ok && any_offloaded) {
+            for (SlabClass& sc : p->classes) sc.pooled = (sc.kind == 2);
+        }
+    }
+
     /* Host runs, from the final assignment. */
     std::vector<std::pair<int32_t, int64_t>> host_layers;
     for (const MoveUnit& mu : p->units)
@@ -1160,42 +1192,67 @@ int Planner::pin_embedding(const Program& prog, const Config& cfg, Plan* p) cons
  * requests never touch it. A tower unit is a non-expert unit with access RAD_ACCESS_PER_REQUEST,
  * the same test weight_footprint uses. It is tested by access class, not level, because a tower
  * has both model-level weights (a stem, a merger) and layer units (its blocks). */
-int Planner::pin_towers(const Config& cfg, Plan* p) const {
+int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
     if (cfg.tower_resolved != TablePlacement::Ram) return RAD_OK;
     auto tower = [](const MoveUnit& mu) {
         return mu.access == RAD_ACCESS_PER_REQUEST && mu.expert < 0 && mu.tier != Tier::Mapped &&
                !mu.host_forced;
     };
-    int64_t need = 0, n = 0;
-    for (const MoveUnit& mu : p->units)
-        if (tower(mu)) { need += mu.slot_bytes; ++n; }
+    auto is_replicated = [&](const MoveUnit& mu) {
+        if (mu.weights.empty()) return false;
+        for (rad_weight wi : mu.weights) {
+            if (wi <= 0 || (size_t)wi >= prog.weights.size()) return false;
+            if (prog.weights[wi].decl.shard != RAD_SHARD_NONE) return false;
+        }
+        return true;
+    };
+    int64_t need = 0, need_own = 0, n = 0, n_shared = 0;
+    for (const MoveUnit& mu : p->units) {
+        if (!tower(mu)) continue;
+        ++n;
+        need += mu.slot_bytes;
+        const bool rep = cfg.tp > 1 && is_replicated(mu);
+        if (rep) ++n_shared;
+        if (!rep || in_.rank == 0) need_own += mu.slot_bytes;
+    }
     /* Engine::plan resolves Ram only where weight_footprint found a tower by the same test. */
     if (!n) {
         RAD_ERR("placement: --vision-tower-placement ram found no weight read once per request");
         p->notes.push_back("--vision-tower-placement ram: no encoder tower to place");
         return RAD_E_STATE;
     }
-    if (need > p->host_budget) {
+    if (need_own > p->host_budget) {
         RAD_ERR("placement: --vision-tower-placement ram: the encoder towers need %s of the pinned "
-                "host pool and %s of it is left%s", humanb(need).c_str(),
+                "host pool and %s of it is left%s", humanb(need_own).c_str(),
                 humanb(p->host_budget).c_str(),
                 p->file_stage_reserve ? " after the file tier's staging" : "");
         p->notes.push_back(fmt("--vision-tower-placement ram: the encoder towers (%s) do not fit "
-                               "the host pool", humanb(need).c_str()));
+                               "the host pool", humanb(need_own).c_str()));
         return RAD_E_NOMEM;
     }
     for (MoveUnit& mu : p->units) {
         if (!tower(mu)) continue;
-        p->host_budget -= mu.slot_bytes;
-        p->tower_host_bytes += mu.slot_bytes;
+        const bool rep = cfg.tp > 1 && is_replicated(mu);
+        if (!rep || in_.rank == 0) {
+            p->host_budget -= mu.slot_bytes;
+            p->tower_host_bytes += mu.slot_bytes;
+        }
+        mu.shared_tower = rep;
         mu.tier = Tier::HostPinned;
         mu.site = Site::DeviceZeroCopy;
         mu.movable = false;
         mu.host_forced = true;
-        mu.reason = "--vision-tower-placement ram; read over the link in place";
+        mu.reason = rep && in_.rank > 0
+                        ? "--vision-tower-placement ram; shared from rank 0's pinned host pool"
+                        : "--vision-tower-placement ram; read over the link in place";
     }
-    RAD_INFO("placement: the encoder towers, %lld units (%s), in the pinned host pool, read in place "
-             "(--vision-tower-placement ram)", (long long)n, humanb(need).c_str());
+    if (n_shared == n && in_.rank > 0)
+        RAD_INFO("placement: the encoder towers, %lld units (%s), shared from rank 0's pinned "
+                 "host pool (--vision-tower-placement ram)", (long long)n, humanb(need).c_str());
+    else
+        RAD_INFO("placement: the encoder towers, %lld units (%s), in the pinned host pool, read in "
+                 "place (--vision-tower-placement ram%s)", (long long)n, humanb(need).c_str(),
+                 n_shared ? ", shared across TP ranks" : "");
     return RAD_OK;
 }
 
@@ -1301,7 +1358,7 @@ int Planner::plan(Plan* out) {
     out->world_size = in_.world_size;
     out->dynamic = !cfg.deterministic;
 
-    const Budgets b = Budgets::from(cfg);
+    const Budgets b = Budgets::from(cfg, in_.rank);
     out->vram_budget = b.vram_weights;
     out->host_budget = b.host_pool;
     ssd_ = b.ssd;
@@ -1322,7 +1379,7 @@ int Planner::plan(Plan* out) {
      * the host pool that. Before it the charge would be zero and the pool would not hold them.
      * Not RAD_TRY: a refusal still leaves `out` filled in far enough to print. */
     int hrc = pin_embedding(prog, cfg, out);
-    const int trc = pin_towers(cfg, out);
+    const int trc = pin_towers(prog, cfg, out);
     if (hrc >= 0) hrc = trc;
     if (hrc >= 0) hrc = pin_draft_experts(prog, cfg, out);
 

@@ -292,6 +292,13 @@ static int attn_paged_impl(const RadArgs* a, const RadTensor* sinks, int oi,
     if (head_dim <= 0 || gqa <= 0 || block_size <= 0 ||
         (shared_anchor_window && window <= 0)) return RAD_E_SHAPE;
     if (head_dim > REF_HD_MAX) return RAD_E_UNSUPPORTED;
+    /* A cache whose rows carry their own scales (int8, the rotated int4 / int6) is named by
+     * `kv_dtype` and read at its own row width; a tensor of another dtype under that name is not
+     * the cache the caller declared, and read as one it answers a different question. */
+    const uint32_t kv_named = rad_dtype_parse(p_str(a, "kv_dtype", nullptr));
+    if ((kv_named == (uint32_t)RAD_I8 || kv_named == (uint32_t)RAD_I4R ||
+         kv_named == (uint32_t)RAD_I6R) && kv->dtype != kv_named)
+        return RAD_E_DTYPE;
 
     const int64_t kv_heads = kv->rank == 4 ? kv->shape[1] : 0;
     if (kv_heads <= 0) return RAD_E_SHAPE;
@@ -1173,6 +1180,109 @@ int ref_rmsnorm_kv_store(const RadArgs* a, RadStream) {
  * caller's order is store, resolve, attention. The planes are the same paged layout at the same
  * pitch, so one conversion writes both. `res` is read, never written; an entry outside
  * [-1, slots) for a touched block, or a slot past the id space, is refused before any write. */
+/* The FP8-DS core is a single opaque row, so the streamed path writes the same row twice rather
+ * than inventing a third row format. The first store addresses every host block; the second is
+ * masked to the blocks the residency map already names. Reusing ref_kv_store_fp8ds for both is the
+ * guarantee that both rows have the standalone row's exact scales and rounding. */
+static int ref_kv_store_streamed_fp8ds(const RadArgs* a) {
+    if (!have(a, 6)) return RAD_E_INVAL;
+    const RadTensor *k = &a->t[0], *v = &a->t[1], *sm = &a->t[2], *kv = &a->t[3];
+    const RadTensor *res = &a->t[4], *host = &a->t[5];
+    const RadTensor* sb = have(a, 7) ? &a->t[6] : nullptr;
+    if (sb && !sb->data) sb = nullptr;
+
+    const char* kvd = p_str(a, "kv_dtype", nullptr);
+    const int64_t D = p_int(a, "head_dim", 0);
+    const int64_t bs = p_int(a, "block_size", 0);
+    const int64_t kv_heads = p_int(a, "n_head_kv", 0);
+    const int64_t rope_dim = p_int(a, "rope_dim", 0);
+    if (!kvd || std::strcmp(kvd, "fp8_ds") || kv_heads != 1 || rope_dim != 0)
+        return RAD_E_UNSUPPORTED;
+    if (D < 128 || D % 128 || D > 4096 || bs < 1) return RAD_E_SHAPE;
+    if (k->dtype != RAD_BF16 || v->dtype != RAD_BF16 || sm->dtype != RAD_I32 ||
+        res->dtype != RAD_I32 || host->dtype != RAD_U8 || (sb && sb->dtype != RAD_I32))
+        return RAD_E_DTYPE;
+
+    const int64_t groups = 2 * D / 128, row = 2 * D + 4 * groups, h_row = row * bs;
+    const int64_t blocks = host->shape[0], ring_slots = kv->shape[0];
+    if (kv->rank != 4 || ring_slots < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
+        kv->shape[3] != row || kv->stride[3] != 1 || kv->stride[2] != row ||
+        kv->stride[0] != bs * row || host->rank != 2 || blocks < 1 || host->shape[1] != h_row ||
+        host->stride[0] != h_row || res->rank != 1 || res->stride[0] != 1 ||
+        numel(res) < blocks || sm->stride[0] != 1 ||
+        (sb && (sb->stride[0] != 1 || numel(sb) < ring_slots)))
+        return RAD_E_SHAPE;
+    const int64_t M = numel(sm);
+    if (M < 1 || numel(k) < M * D || numel(v) < M * D) return RAD_E_SHAPE;
+
+    int32_t* const R = (int32_t*)res->data;
+    int32_t* const SB = sb ? (int32_t*)sb->data : nullptr;
+    for (int64_t t = 0; t < M; ++t) {
+        const int64_t s = ld_int(sm->dtype, sm->data, offlin(sm, t));
+        if (s < 0) continue;
+        const int64_t blk = s / bs;
+        if (blk >= blocks) return RAD_E_SHAPE;
+        if (R[blk] < -1 || R[blk] >= ring_slots) return RAD_E_INVAL;
+    }
+    if (SB) {
+        for (int64_t t = 0; t < M; ++t) {
+            const int64_t s = ld_int(sm->dtype, sm->data, offlin(sm, t));
+            if (s < 0 || (s % bs) != 0) continue;
+            const int64_t blk = s / bs;
+            if (blk >= ring_slots || (R[blk] >= 0 && R[blk] < ring_slots)) continue;
+            if (SB[blk] != -1 && SB[blk] != (int32_t)blk) continue;
+            if (R[blk] != -1 && R[blk] != (int32_t)blk) continue;
+            SB[blk] = (int32_t)blk;
+            R[blk] = (int32_t)blk;
+        }
+    }
+
+    const RadParam params[2] = { RAD_INT("head_dim", D), RAD_INT("block_size", bs) };
+    RadTensor hkv = *kv;
+    hkv.data = host->data;
+    hkv.shape[0] = blocks;
+    hkv.shape[1] = 1;
+    hkv.shape[2] = bs;
+    hkv.shape[3] = row;
+    hkv.stride[0] = h_row;
+    hkv.stride[1] = h_row;
+    hkv.stride[2] = row;
+    hkv.stride[3] = 1;
+
+    RadTensor hargs[4] = { *k, *v, *sm, hkv };
+    RadArgs ha{};
+    ha.t = hargs;
+    ha.n_t = 4;
+    ha.p = params;
+    ha.n_p = 2;
+    const int rc = ref_kv_store_fp8ds(&ha, nullptr);
+    if (rc != RAD_OK) return rc;
+
+    std::vector<int32_t> mapped((size_t)M, -1);
+    bool any = false;
+    for (int64_t t = 0; t < M; ++t) {
+        const int64_t s = ld_int(sm->dtype, sm->data, offlin(sm, t));
+        if (s < 0) continue;
+        const int64_t blk = s / bs, rs = R[blk];
+        if (rs < 0 || rs >= ring_slots) continue;
+        mapped[(size_t)t] = (int32_t)(rs * bs + (s % bs));
+        any = true;
+    }
+    if (!any) return RAD_OK;
+
+    RadTensor msm = *sm;
+    msm.data = mapped.data();
+    msm.shape[0] = M;
+    msm.stride[0] = 1;
+    RadTensor rargs[4] = { *k, *v, msm, *kv };
+    RadArgs ra{};
+    ra.t = rargs;
+    ra.n_t = 4;
+    ra.p = params;
+    ra.n_p = 2;
+    return ref_kv_store_fp8ds(&ra, nullptr);
+}
+
 int ref_kv_store_streamed(const RadArgs* a, RadStream) {
     if (!have(a, 6)) return RAD_E_INVAL;
     const RadTensor *k = &a->t[0], *v = &a->t[1], *sm = &a->t[2], *kv = &a->t[3];
@@ -1185,6 +1295,11 @@ int ref_kv_store_streamed(const RadArgs* a, RadStream) {
     const int64_t kv_heads   = p_int(a, "n_head_kv", 0);
     const int64_t rope_dim   = p_int(a, "rope_dim", 0);
     if (head_dim <= 0 || block_size <= 0 || kv_heads <= 0 || rope_dim < 0) return RAD_E_SHAPE;
+    if (kv->dtype == RAD_U8) {
+        if (p_str(a, "kv_dtype", nullptr) && !std::strcmp(p_str(a, "kv_dtype", nullptr), "fp8_ds"))
+            return ref_kv_store_streamed_fp8ds(a);
+        return RAD_E_UNSUPPORTED;
+    }
     if (k->dtype != RAD_BF16 || v->dtype != RAD_BF16) return RAD_E_DTYPE;
     if (sm->dtype != RAD_I32 || res->dtype != RAD_I32) return RAD_E_DTYPE;
     if (host->dtype != RAD_U8) return RAD_E_DTYPE;

@@ -1240,8 +1240,13 @@ size_t ReplyParser::hold_bound() const {
     const size_t chan_hold = F.chan_on
                                  ? F.chan_prefix.size() + kMaxLooseName + F.chan_suffix.size()
                                  : 0;
+    const size_t muse_hold_cap =
+        !impl_->pure && impl_->opt.extract_reasoning &&
+                F.f.reasoning_open == "to=self<|message|>" &&
+                F.f.content_open == "to=user<|message|>"
+            ? size_t(192) : 0;
     return std::max(F.longest, chan_hold) + frame + std::max(term, kFenceOpen.size()) +
-           ValueOut::kHead + 1 + 3 * 3 + ValueOut::kScalar + look + think_hold_cap;
+           ValueOut::kHead + 1 + 3 * 3 + ValueOut::kScalar + look + think_hold_cap + muse_hold_cap;
 }
 
 bool ReplyParser::holds_calls_in_reasoning() const { return impl_->defer; }
@@ -1491,6 +1496,7 @@ struct ReplyStream::Impl {
         st = P.pure ? St::Text : St::LeadWs;
         think_hold_on = P.calls && !F.f.reasoning_breaks.empty() && !F.chan_on;
         harmony_init();
+        muse_init();
         frame_init();
         if (P.anywhere) {
             text_dfa = P.calls ? &F.text_think : &F.think_only;
@@ -1794,6 +1800,19 @@ struct ReplyStream::Impl {
                c == '_' || c == '.' || c == '-';
     }
 
+    /* Markdown code fences in the answer: a call opener or section opener that arrives while a
+     * ``` fence is open is quoted text, not a call (a model asked to show a call writes its native
+     * call syntax inside a fence; Muse Glimmer 1.5 does this with <atem:function_calls>). The
+     * fence state is the parity of ``` runs in the content emitted so far. */
+    bool in_fence = false;
+    int fence_ticks = 0;
+    void track_fence(const char* p, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            if (p[i] == '`') { if (++fence_ticks == 3) { in_fence = !in_fence; fence_ticks = 0; } }
+            else fence_ticks = 0;
+        }
+    }
+
     void text_out(const char* p, size_t n) {
         if (n == 0) return;
         if (section_leading) {
@@ -1801,6 +1820,7 @@ struct ReplyStream::Impl {
             if (n == 0) return;
             section_leading = false;
         }
+        track_fence(p, n);
         if (post_call && (!F.f.call_open.empty() || !P.opt.parallel_tool_calls)) lenient();
         touch(1);
         content.add(p, n, msg.content);
@@ -2969,18 +2989,31 @@ struct ReplyStream::Impl {
             }
             p = scan(*text_dfa, p, e, &hit, [this](const char* q, size_t n) { text_out(q, n); });
             if (hit < 0) return p;
-            if (F.chan_on && !P.calls && !P.anywhere) {
+            if (F.chan_on && P.opt.extract_reasoning && !P.calls && !P.anywhere) {
                 if (hit == 0) start_channel();
                 return p;
             }
-            if (F.chan_sep_hit != (size_t)-1 && (size_t)hit == F.chan_sep_hit &&
-                (P.calls || !P.anywhere)) {
-                start_channel();
+            if (F.chan_sep_hit != (size_t)-1 && (size_t)hit == F.chan_sep_hit) {
+                if (P.opt.extract_reasoning && (P.calls || !P.anywhere)) {
+                    start_channel();
+                } else {
+                    const std::string& marker = F.text_markers[(size_t)hit];
+                    text_out(marker.data(), marker.size());
+                }
                 return p;
             }
             if (P.anywhere && !P.calls) {
                 if (hit == 0) { trail = 0; st = St::ThinkOpenWs; }
                 else close_with_no_block();
+                return p;
+            }
+            /* Muse Glimmer only: real calls open their own `to=NAME` turn, so an ATEM block inside
+             * a ``` fence in plain/user content is always a quotation. Other formats keep their
+             * grammar's reading. */
+            if (in_fence && F.f.name == "plugin:museglimmer" &&
+                ((size_t)hit < n_open || (size_t)hit == F.section_open_hit)) {
+                const std::string& marker = F.text_markers[(size_t)hit];
+                text_out(marker.data(), marker.size());
                 return p;
             }
             if ((size_t)hit < n_open) {
@@ -2996,7 +3029,7 @@ struct ReplyStream::Impl {
                 open_section();
             } else if ((size_t)hit == F.section_close_hit) {
                 if (!section_active) {
-                    lenient();
+                    if (!(in_fence && F.f.name == "plugin:museglimmer")) lenient();
                     const std::string& marker = F.text_markers[(size_t)hit];
                     text_out(marker.data(), marker.size());
                 } else {
@@ -3047,8 +3080,23 @@ struct ReplyStream::Impl {
             if (F.name_open) return open_name_byte(p);
             const size_t k = F.ns_core.size();
             if (name.size() >= k && name.compare(name.size() - k, k, F.ns_core) == 0) {
-                const std::string nm = name.substr(0, name.size() - k);
+                std::string nm = name.substr(0, name.size() - k);
                 auto it = P.by_name.find(nm);
+                if (it == P.by_name.end() && !F.f.call_channel_open.empty()) {
+                    /* Channel-addressed formats (e.g. Muse Glimmer) whose template shows
+                     * `ns.tool` examples sometimes double a bare tool name as `tool.tool`. */
+                    const size_t dot = nm.find('.');
+                    if (dot != std::string::npos && dot > 0 && nm.size() == 2 * dot + 1 &&
+                        nm.compare(0, dot, nm, dot + 1, dot) == 0) {
+                        auto it2 = P.by_name.find(nm.substr(0, dot));
+                        if (it2 != P.by_name.end()) {
+                            nm.resize(dot);
+                            name = nm + F.ns_core;
+                            it = it2;
+                            lenient();
+                        }
+                    }
+                }
                 tool = it == P.by_name.end() ? -1 : (int)it->second;
                 if (tool < 0 && (nm.empty() || nm.find('<') != std::string::npos)) {
                     fail_attempt();
@@ -3711,7 +3759,7 @@ struct ReplyStream::Impl {
     /* The reply did not open a reasoning block: its content_open header, when the format has one,
      * is matched from the first byte (the bytes of a failed reasoning opener are read again). */
     St after_no_block() {
-        if (F.chan_on) {
+        if (F.chan_on && P.opt.extract_reasoning) {
             lpos = 0;
             return St::ChanPre;
         }
@@ -4669,6 +4717,392 @@ struct ReplyStream::Impl {
         publish(1, true);
         publish(2, true);
     }
+
+    /* ------------------------------------------------------------ Muse Glimmer channels
+     *
+     * Muse Glimmer 1.0 and 1.5 are channel-framed after `<|start|>assistant`:
+     *   [ws]to=self<|message|>...      -> reasoning (ATEM tags quoted here are plain text)
+     *   [ws]to=user<|message|>...      -> user-visible content
+     *   [ws]to=commentary<|message|>...-> user-visible commentary content
+     *   [ws]to=<TOOL><|message|>...    -> ATEM `<atem:function_calls>...</atem:function_calls>`
+     *                                     handed off to the inner call parser (section_active)
+     * Subsequent channel transitions begin with `<|eom|>[<|start|>assistant][ws]to=<NAME><|message|>`
+     * or `<|start|>assistant[ws]to=<NAME><|message|>` (the documented defect where `<|eom|>` is
+     * omitted). Channel boundaries are ignored inside an active ATEM section so tool parameters
+     * may quote channel headers verbatim. Replies that do not start with a channel header fall
+     * back to plain content via the inner parser. */
+    enum class MSt : uint8_t { Start, Body };
+    enum class MCh : uint8_t { Self, Content, Tool, Plain };
+    bool        muse_on = false;
+    bool        muse_sec_ws = false;
+    MSt         mst = MSt::Start;
+    MCh         mch = MCh::Plain;
+    size_t      muse_pos = 0;
+    std::string mhold;
+
+    void muse_init() {
+        muse_on = !P.pure && P.opt.extract_reasoning &&
+                  F.f.reasoning_open == "to=self<|message|>" &&
+                  F.f.content_open == "to=user<|message|>";
+        if (!muse_on) return;
+        think_hold_on = false;
+        st = P.opt.response_format ? after_think() : St::Text;
+        muse_sec_ws = false;
+        mst = MSt::Start;
+        mch = MCh::Plain;
+        muse_pos = 0;
+        mhold.clear();
+    }
+
+    static bool muse_name_byte(unsigned char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+               c == '_' || c == '.' || c == '-' || c == ':' || c == '/';
+    }
+
+    static bool muse_recip_prefix_ok(std::string_view name, bool allow_any) {
+        if (allow_any) return true;
+        for (std::string_view k : { std::string_view("self"), std::string_view("user"),
+                                    std::string_view("commentary") })
+            if (name.size() <= k.size() && k.compare(0, name.size(), name) == 0) return true;
+        return false;
+    }
+
+    static bool muse_recip_ok(std::string_view name, bool allow_any) {
+        if (allow_any) return !name.empty();
+        return name == "self" || name == "user" || name == "commentary";
+    }
+
+    /* Match a Muse channel header at `s[pos]`:
+     *   with_prefix=true:  `<|eom|>[<|start|>assistant][ws]to=<NAME><|message|>`
+     *                      or `<|start|>assistant[ws]to=<NAME><|message|>`
+     *   with_prefix=false: `to=<NAME><|message|>`
+     * Returns 1 on complete match (`*end` past `<|message|>`, `*recip` = `<NAME>`),
+     * 0 on a valid partial prefix reaching `s.size()`, -1 on mismatch. */
+    int match_muse_header(std::string_view s, size_t pos, bool with_prefix, bool allow_any,
+                          size_t* end, std::string_view* recip) {
+        static constexpr std::string_view kEom   = "<|eom|>";
+        static constexpr std::string_view kStart = "<|start|>assistant";
+        static constexpr std::string_view kTo    = "to=";
+        static constexpr std::string_view kMsg   = "<|message|>";
+        constexpr size_t kMaxRecip = 128;
+        constexpr size_t kMaxHeaderWs = 8;
+
+        auto lit = [&](size_t& k, std::string_view w) -> int {
+            const size_t rem = s.size() - k;
+            if (rem < w.size()) return s.compare(k, rem, w, 0, rem) == 0 ? 0 : -1;
+            if (s.compare(k, w.size(), w) != 0) return -1;
+            k += w.size();
+            return 1;
+        };
+
+        size_t k = pos;
+        if (with_prefix) {
+            const int e = lit(k, kEom);
+            if (e == 0) return 0;
+            const bool had_eom = (e == 1);
+            const int st_r = lit(k, kStart);
+            if (st_r == 0) return 0;
+            if (!had_eom && st_r < 0) return -1;
+            size_t ws_n = 0;
+            while (k < s.size() && is_ws((unsigned char)s[k])) {
+                if (++ws_n > kMaxHeaderWs) return -1;
+                ++k;
+            }
+            if (k == s.size()) return 0;
+        }
+        const int t = lit(k, kTo);
+        if (t <= 0) return t;
+        const size_t name_start = k;
+        while (k < s.size() && muse_name_byte((unsigned char)s[k])) {
+            if (k - name_start >= kMaxRecip) return -1;
+            ++k;
+        }
+        const std::string_view name = s.substr(name_start, k - name_start);
+        if (k == s.size()) return muse_recip_prefix_ok(name, allow_any) ? 0 : -1;
+        if (!muse_recip_ok(name, allow_any)) return -1;
+        int m = lit(k, kMsg);
+        if (m < 0 && allow_any && name != "self" && name != "user" &&
+            name != "commentary" && P.by_name.count(std::string(name)) &&
+            !F.section_open_core.empty()) {
+            /* Muse can spell a tool's message delimiter with a space and ASCII bars.
+             * Require an ATEM section opener before treating it as framing. */
+            m = lit(k, "< |message|>");
+            if (m == 1) {
+                size_t next = k;
+                while (next < s.size() && is_ws((unsigned char)s[next])) {
+                    if (++next - k > kMaxHeaderWs) return -1;
+                }
+                m = lit(next, F.section_open_core);
+            }
+        }
+        if (m <= 0) return m;
+        if (end) *end = k;
+        if (recip) *recip = name;
+        return 1;
+    }
+
+    void muse_set_channel(std::string_view recip) {
+        if (recip == "self") mch = MCh::Self;
+        else if (recip == "user" || recip == "commentary") mch = MCh::Content;
+        else mch = MCh::Tool;
+    }
+
+    void muse_emit_reasoning(const char* p, size_t n) {
+        if (n == 0) return;
+        touch(0);
+        if (think_text) { msg.reasoning.append(p, n); return; }
+        for (size_t i = 0; i < n; ++i)
+            if (!is_blank((unsigned char)p[i])) { think_text = true; break; }
+        think_pend.append(p, n);
+        if (think_text) { msg.reasoning += think_pend; think_pend.clear(); }
+    }
+
+    void muse_emit_content(const char* p, size_t n, size_t at) {
+        if (n == 0) return;
+        if (P.opt.response_format) {
+            run(std::string_view(p, n), at);
+            return;
+        }
+        touch(1);
+        content.add(p, n, msg.content);
+    }
+
+    /* Feed `in` to the inner ATEM parser while `section_active` holds, stopping at the exact
+     * byte `</atem:function_calls>` closes the section so subsequent channel headers return
+     * to the Muse router untouched. Returns the bytes consumed directly from `in` (or `in.size()`
+     * with `*extra` populated if a refeed closed the section with unconsumed refeed tail). */
+    size_t muse_feed_atem(std::string_view in, size_t at, size_t* next_pos, std::string* extra) {
+        const char* const root_end = in.data() + in.size();
+        stack.push_back({ in.data(), in.size(), at });
+        while (!stack.empty() && section_active) {
+            Seg s = stack.back();
+            stack.pop_back();
+            seg_p = s.p;
+            seg_at = s.at;
+            const char* p = s.p;
+            const char* e = s.p + s.n;
+            while (p < e && section_active) {
+                if (muse_sec_ws) {
+                    if (is_ws((unsigned char)*p)) { ++p; continue; }
+                    muse_sec_ws = false;
+                }
+                p = step(p, e);
+                if (!refeed.empty()) {
+                    const size_t now = here(p);
+                    if (p < e) stack.push_back({ p, (size_t)(e - p), now });
+                    owned.push_back(std::move(refeed));
+                    refeed.clear();
+                    const size_t n = owned.back().size();
+                    stack.push_back({ owned.back().data(), n, now >= n ? now - n : 0 });
+                    break;
+                }
+            }
+            if (!section_active && p < e) stack.push_back({ p, (size_t)(e - p), here(p) });
+        }
+        extra->clear();
+        size_t consumed = in.size();
+        if (stack.empty()) {
+            *next_pos = at + in.size();
+        } else if (stack.size() == 1 && stack[0].p >= in.data() &&
+                   stack[0].p + stack[0].n == root_end) {
+            consumed = (size_t)(stack[0].p - in.data());
+            *next_pos = stack[0].at;
+        } else {
+            *next_pos = stack.back().at;
+            while (!stack.empty()) {
+                const Seg s = stack.back();
+                stack.pop_back();
+                extra->append(s.p, s.n);
+            }
+        }
+        stack.clear();
+        owned.clear();
+        return consumed;
+    }
+
+    size_t muse_section_open_partial(std::string_view s) const {
+        const std::string& so = F.section_open_core;
+        if (so.empty()) return s.size();
+        const size_t max_k = std::min(s.size(), so.size() - 1);
+        for (size_t k = max_k; k > 0; --k)
+            if (s.compare(s.size() - k, k, so, 0, k) == 0) return s.size() - k;
+        return s.size();
+    }
+
+    void muse_drain(bool final_feed) {
+        size_t off = 0;
+        size_t cached_so = 0;
+        bool   have_so = false;
+        auto finish_drain = [&] {
+            if (off >= mhold.size()) mhold.clear();
+            else if (off > 0) mhold.erase(0, off);
+        };
+        while (off < mhold.size()) {
+            const std::string_view sv = std::string_view(mhold).substr(off);
+            if (mst == MSt::Start) {
+                size_t end = 0;
+                std::string_view recip;
+                const int r = match_muse_header(sv, 0, /*with_prefix=*/false, P.calls,
+                                                &end, &recip);
+                if (r == 1) {
+                    muse_set_channel(recip);
+                    muse_pos += end;
+                    off += end;
+                    mst = MSt::Body;
+                    continue;
+                }
+                if (r == 0 && !final_feed) { finish_drain(); return; }
+                mst = MSt::Body;
+                mch = MCh::Plain;
+                continue;
+            }
+            if (mch == MCh::Plain) {
+                const std::string chunk(sv);
+                mhold.clear();
+                run(chunk, muse_pos);
+                muse_pos += chunk.size();
+                return;
+            }
+            if (mch == MCh::Self || mch == MCh::Content) {
+                auto emit = [&](const char* p, size_t n) {
+                    if (mch == MCh::Self) muse_emit_reasoning(p, n);
+                    else muse_emit_content(p, n, muse_pos);
+                };
+                size_t scan_from = 0;
+                bool switched = false;
+                while (scan_from < sv.size()) {
+                    const size_t q = sv.find('<', scan_from);
+                    if (q == std::string::npos) break;
+                    size_t end = 0;
+                    std::string_view recip;
+                    const int r = match_muse_header(sv, q, /*with_prefix=*/true, P.calls,
+                                                    &end, &recip);
+                    if (r == 1) {
+                        emit(sv.data(), q);
+                        muse_set_channel(recip);
+                        muse_pos += end;
+                        off += end;
+                        switched = true;
+                        break;
+                    }
+                    if (r == 0) {
+                        if (!final_feed) {
+                            emit(sv.data(), q);
+                            muse_pos += q;
+                            off += q;
+                            finish_drain();
+                            return;
+                        }
+                        break;
+                    }
+                    scan_from = q + 1;
+                }
+                if (switched) continue;
+                emit(sv.data(), sv.size());
+                muse_pos += sv.size();
+                mhold.clear();
+                return;
+            }
+            /* MCh::Tool */
+            if (section_active) {
+                size_t next_pos = muse_pos;
+                std::string extra;
+                const size_t consumed = muse_feed_atem(sv, muse_pos, &next_pos, &extra);
+                muse_pos = next_pos;
+                if (!extra.empty()) {
+                    mhold = std::move(extra);
+                    off = 0;
+                    have_so = false;
+                    continue;
+                }
+                off += consumed;
+                if (off < mhold.size()) continue;
+                mhold.clear();
+                return;
+            }
+            size_t so = std::string::npos;
+            if (!F.section_open_core.empty()) {
+                if (!have_so || (cached_so != std::string::npos && cached_so < off)) {
+                    cached_so = mhold.find(F.section_open_core, off);
+                    have_so = true;
+                }
+                if (cached_so != std::string::npos) so = cached_so - off;
+            }
+            size_t ch = std::string::npos, ch_end = 0;
+            std::string_view ch_recip;
+            size_t partial_ch = sv.size();
+            for (size_t q = sv.find('<'); q != std::string::npos; q = sv.find('<', q + 1)) {
+                if (so != std::string::npos && q >= so) break;
+                size_t end = 0;
+                std::string_view recip;
+                const int r = match_muse_header(sv, q, /*with_prefix=*/true, P.calls,
+                                                &end, &recip);
+                if (r == 1) { ch = q; ch_end = end; ch_recip = recip; break; }
+                if (r == 0 && partial_ch == sv.size()) partial_ch = q;
+            }
+            if (so != std::string::npos && (ch == std::string::npos || so < ch)) {
+                const size_t skip = so + F.section_open_core.size();
+                muse_pos += skip;
+                off += skip;
+                open_section();
+                muse_sec_ws = true;
+                st = St::Text;
+                ds = 0;
+                hold.clear();
+                continue;
+            }
+            if (ch != std::string::npos) {
+                muse_set_channel(ch_recip);
+                muse_pos += ch_end;
+                off += ch_end;
+                continue;
+            }
+            if (final_feed) {
+                muse_pos += sv.size();
+                mhold.clear();
+                return;
+            }
+            const size_t keep_from = std::min(partial_ch, muse_section_open_partial(sv));
+            muse_pos += keep_from;
+            off += keep_from;
+            finish_drain();
+            return;
+        }
+        finish_drain();
+    }
+
+    void muse_feed(std::string_view bytes) {
+        const char* p = bytes.data();
+        const char* const e = p + bytes.size();
+        if (mst == MSt::Start && mhold.empty()) {
+            while (p < e && is_ws((unsigned char)*p)) { ++p; ++muse_pos; }
+        }
+        if (p < e) {
+            if (mst == MSt::Body && mch == MCh::Plain) {
+                const size_t n = (size_t)(e - p);
+                run(std::string_view(p, n), muse_pos);
+                muse_pos += n;
+            } else {
+                mhold.append(p, (size_t)(e - p));
+                muse_drain(/*final_feed=*/false);
+            }
+        }
+        fed += bytes.size();
+    }
+
+    void muse_finish() {
+        muse_drain(/*final_feed=*/true);
+        if (section_active || mch == MCh::Plain || P.opt.response_format) {
+            finish_all();
+            return;
+        }
+        if (!think_text) think_pend.clear();
+        content.finish(msg.content);
+        if (cur >= 0) publish(cur, true);
+        publish(0, true);
+        publish(1, true);
+        publish(2, true);
+    }
 };
 
 ReplyStream::ReplyStream() = default;
@@ -4687,6 +5121,7 @@ void ReplyStream::feed(std::string_view bytes, std::vector<ReplyEvent>* out) {
     m.feed_tail();
     if (!bytes.empty()) {
         if (m.harmony_on) m.harmony_feed(bytes);
+        else if (m.muse_on) m.muse_feed(bytes);
         else if (m.fr_on) m.frame_feed(bytes);
         else m.feed(bytes);
     }
@@ -4700,6 +5135,8 @@ void ReplyStream::finish(std::vector<ReplyEvent>* out) {
     m.out = out;
     if (m.harmony_on) {
         m.harmony_finish();
+    } else if (m.muse_on) {
+        m.muse_finish();
     } else {
         m.feed_tail();
         if (m.fr_on) m.frame_finish();
@@ -4738,7 +5175,7 @@ ReplyHeld ReplyStream::held() const {
                   (m.msg.calls.empty() || m.msg.calls.back().arguments.size() <= m.sent_a
                        ? 0
                        : m.msg.calls.back().arguments.size() - m.sent_a) +
-                  m.srun.size() + m.qtail.size() + m.hhold.size() +
+                  m.srun.size() + m.qtail.size() + m.hhold.size() + m.mhold.size() +
                   (m.st == St::ValClose ? m.value_suffix().size() + m.vtail.size() : 0) +
                   (m.fr == ReplyStream::Impl::Fr::Scan || m.fr == ReplyStream::Impl::Fr::Head
                        ? m.fh.size() : 0);

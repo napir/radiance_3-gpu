@@ -599,6 +599,60 @@ TEST(a_text_that_opens_with_bos_gets_no_second_one) {
     CHECK(enc("<|end|>x", true, false) == (std::vector<int32_t>{ 12, 11 }));
 }
 
+/* tools/tekken_to_hf.py's output for a Mistral Tekken model: a `<s> $A` TemplateProcessing and
+ * add_bos_token true in tokenizer_config.json. A completion's plain encode gets BOS exactly once;
+ * a text that already opens with `<s>` (the chat template's own) gets no second one, and an encode
+ * with add_special off gets none. */
+TEST(a_tekken_bos_post_processor_prepends_one_bos_to_a_plain_encode) {
+    std::string tmpl = radtest::tmpdir() + "/tok_tekken_bos.XXXXXX";
+    REQUIRE(mkdtemp(tmpl.data()) != nullptr);
+    const std::string dir = tmpl;
+    static const char* k_tok = R"JSON({
+  "added_tokens": [ {"id": 0, "content": "<unk>", "special": true},
+                    {"id": 1, "content": "<s>", "special": true} ],
+  "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "use_regex": false },
+  "decoder": { "type": "ByteLevel", "add_prefix_space": true, "use_regex": true },
+  "model": { "type": "BPE", "ignore_merges": true,
+    "vocab": {"<unk>": 0, "<s>": 1, "a": 2, "b": 3, "ab": 4},
+    "merges": ["a b"] },
+  "post_processor": { "type": "TemplateProcessing",
+    "single": [ { "SpecialToken": { "id": "<s>", "type_id": 0 } },
+                { "Sequence": { "id": "A", "type_id": 0 } } ],
+    "pair": [ { "SpecialToken": { "id": "<s>", "type_id": 0 } },
+              { "Sequence": { "id": "A", "type_id": 0 } },
+              { "Sequence": { "id": "B", "type_id": 1 } } ],
+    "special_tokens": { "<s>": { "id": "<s>", "ids": [1], "tokens": ["<s>"] } } }
+})JSON";
+    static const char* k_cfg = R"JSON({"add_bos_token": true, "add_eos_token": false,
+  "bos_token": "<s>", "eos_token": "</s>"})JSON";
+    auto w = [&](const char* name, const char* body) {
+        FILE* f = std::fopen((dir + "/" + name).c_str(), "wb");
+        REQUIRE(f != nullptr);
+        const bool ok = std::fwrite(body, 1, std::strlen(body), f) == std::strlen(body);
+        std::fclose(f);
+        REQUIRE(ok);
+    };
+    w("tokenizer.json", k_tok);
+    w("tokenizer_config.json", k_cfg);
+    VocabBuild vb;
+    REQUIRE(parse_tokenizer_json((dir + "/tokenizer.json").c_str(), vb, true) >= 0);
+    CHECK(vb.add_bos);
+    CHECK_EQ(vb.bos, 1);
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+    auto enc = [&](const char* s, bool add_special) {
+        std::vector<int32_t> ids;
+        t.encode(s, ids, add_special, /*parse_special=*/true);
+        return ids;
+    };
+    CHECK(enc("ab", true) == (std::vector<int32_t>{ 1, 4 }));
+    CHECK(enc("ab", false) == (std::vector<int32_t>{ 4 }));
+    CHECK(enc("<s>ab", true) == (std::vector<int32_t>{ 1, 4 }));
+    CHECK(enc("<s>ab", false) == (std::vector<int32_t>{ 1, 4 }));
+}
+
 /* Newer transformers dumps wrap the post-processor in a Sequence ([ByteLevel, ...,
  * TemplateProcessing]); the trailing-special-token rule must fire through the wrapper, and it must
  * record the id the template appends -- an embedding model pools exactly that token, the one
@@ -1471,6 +1525,51 @@ TEST(a_split_with_the_digit_groups3_alternative_parses_to_the_step) {
         vb.steps = { digit_groups3_step(std::string(kRaonPrePattern)), bytelevel_step() };
         auto v = load(std::move(vb));
         CHECK(v == nullptr);
+    }
+}
+
+/* Mistral Tekken v15 (tekken.json `config.pattern`, as tools/tekken_to_hf.py writes it): the rule
+ * is followed by a `\p{N}{1,2}` that can never match, since the rule matches at every digit. It
+ * is dropped with the rule, so the step's split has no alternative that matches a digit; kept, it
+ * took "123" as "12" "3". A digit-run alternative before the rule, or of the other class, is not
+ * dead and stays. */
+constexpr std::string_view kTekkenV15Pattern =
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+constexpr std::string_view kTekkenV15Split =
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+TEST(a_dead_digit_run_after_the_digit_groups3_rule_is_dropped_with_it) {
+    {
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(std::string(kTekkenV15Pattern)),
+                                          "test.json", vb),
+                 RAD_OK);
+        CHECK_EQ(vb.steps[1].kind, (uint32_t)RAD_PRE_DIGIT_GROUPS3);
+        CHECK(vb.steps[1].arg0 == kTekkenV15Split);
+    }
+    {   /* Every spelling of a run of the rule's class after it is dead. */
+        for (const char* dead : { "\\p{N}", "\\p{N}+", "\\p{N}{2}", "\\p{N}{1,2}", "\\p{N}{1,}" }) {
+            VocabBuild vb;
+            const std::string pat = std::string("\\p{L}+|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|") +
+                                    dead + "|\\s+";
+            CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(pat), "test.json", vb), RAD_OK);
+            CHECK(vb.steps[1].arg0 == "\\p{L}+|\\s+");
+        }
+    }
+    {   /* Not dead: zero repetitions allowed, another class, or before the rule. */
+        for (const char* live : { "\\p{N}*", "\\p{N}{0,2}", "\\d{1,2}", "\\p{N}{1,2}x" }) {
+            VocabBuild vb;
+            const std::string pat = std::string("\\p{L}+|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|") +
+                                    live + "|\\s+";
+            const int rc = parse_tokenizer_json_buf(split_pre_json(pat), "test.json", vb);
+            if (rc == RAD_OK) CHECK(vb.steps[1].arg0 == std::string("\\p{L}+|") + live + "|\\s+");
+        }
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(
+                     split_pre_json("\\p{N}{1,2}|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\s+"),
+                     "test.json", vb),
+                 RAD_OK);
+        CHECK(vb.steps[1].arg0 == "\\p{N}{1,2}|\\s+");
     }
 }
 

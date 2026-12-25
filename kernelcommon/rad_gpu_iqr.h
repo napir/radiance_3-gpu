@@ -201,7 +201,9 @@ RAD_GPU_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) 
     X(kTrellisMad, 2, 0, 16, 0, kE4m3Tensor) X(kTrellisMad, 3, 0, 16, 0, kE4m3Tensor)             \
     X(kTrellisMad, 4, 0, 16, 0, kE4m3Tensor) X(kTrellisMad, 5, 0, 16, 0, kE4m3Tensor)             \
     X(kTrellisMad, 6, 0, 16, 0, kE4m3Tensor) X(kTrellisMad, 7, 0, 16, 0, kE4m3Tensor)             \
-    RAD_GPU_IQR_V4_FORMS(X)
+    RAD_GPU_IQR_V4_FORMS(X)                                                                       \
+    /* One-bit experts: 32768-state computed trellis with row and 128-column scales. */              \
+    X(kTrellisMad, 1, 0, 15, 0, kRowF32)
 
 /* The form word without its run, which the kernels take as an argument. */
 RAD_GPU_IQR_HD constexpr uint32_t kernel_word(uint32_t w) {

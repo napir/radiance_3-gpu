@@ -857,6 +857,24 @@ weight is quantised in. A layer-local objective is sum_r (w_hat_r - w_r) H (w_ha
 decomposes over rows. AWQ, AutoRound and ParoQuant spend their time in D·H, and libquant sums it in
 a fixed order, so a weight converts to the same bytes on any machine and thread count.
 
+The Gram is all a Hessian-based quantiser needs, and all it keeps: a consumer that needs the
+activations themselves (a scale fit judged on held-out rows, a clipping search, a check that rows
+drawn from the Gram stand in for the real ones) has no source. `RADIANCE_CALIB_ROWS=N` makes each
+tap also keep a uniform sample of up to N of its input's rows over the whole calibration run (a
+reservoir; `RADIANCE_CALIB_ROWS_SEED` fixes the draw, default 0), written beside the Gram as
+`rows.r<rank>.<stem>.bin` under the stem of the Gram's own file (`gram.r<rank>.<stem>.bin`; an
+input with several Grams, such as attn_q / attn_k / attn_v, has a rows file under each; a
+column-split input's stem ends `.part` and its file holds that rank's columns, as its Gram does).
+`RADROWS1` is a 64-byte header with k, rank, rows stored, rows seen, domain, dtype and seed, then
+the rows (`arch/common/rad_row_reservoir.h`). `domain` means what RADGRAM2's does. Unset, a tap does
+nothing more than before. A row's place in the sample depends only on its index in the tap's stream
+and the seed, so every tap that sees the same rows keeps the same ones (layer 3's sample and
+layer 40's are the same tokens) and the sample does not change with how the corpus is cut into
+steps. A routed layer's experts are sampled per expert (`RADIANCE_CALIB_ROWS_EXPERT`, default
+`min(N, 128)`, 0 turns them off): a reservoir over the rows routed to that expert, for its down
+input and for the gate_up input of the tokens routed to it, written as
+`rows.r<rank>.<stem>.<expert>.bin` beside the per-expert Gram.
+
 ---
 
 ## 5. Placement
@@ -1217,6 +1235,16 @@ never) leaves whichever tier holds it. A hit or a publish stamps every block of 
 conversation expires from its tip inwards and a shared system prompt lives as long as any user of
 it. A snapshot expires with the entry it is keyed by.
 
+**An idle model can stop instead of discarding its last cached conversation** with
+`prefix-cache-ttl-stop` (default off), which needs `prefix-cache-save`. Expiry otherwise works as
+usual: conversations whose `prefix-cache-ttl` passes are discarded. When expiry would empty the
+cache, the engine keeps the last cached conversation, and the fleet drains and unloads the idle
+model; that graceful stop writes the cache to the save file as any other stop does. The next
+request loads the model again, and it starts from the saved cache. A one-model process exits after
+that unload, so a launcher starts it again on the next request; a multi-model process keeps
+serving the others and loads this model on demand. A pinned or held model, and a parked one, is
+not unloaded this way.
+
 **A graceful restart keeps the cache** with `prefix-cache-save FILE` (default off). After the step
 loop stops (SIGTERM, SIGINT, an unload), waiting host copies land and the host tier's entries, the
 valid snapshots on their chains and the session rows go to `FILE.tmp`, fsynced and renamed. The
@@ -1415,7 +1443,7 @@ of a linear-attention kernel pair's schema (`docs/OPS.md`).
 (Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3-VL) and on Gemma 4
 (`gemma4`, `gemma4_bf16`, and out-of-tree `gemma4_exl3`); pictures on LFM2-VL, GLM-5.3-Flash, Muse
 Glimmer, Inkling 2, DeepSeek-V4.1, Unlimited-OCR and Nemotron-3.5-Embed; pictures, video and audio
-as EmbeddingGemma 2 input; audio on Qwen3-ASR and Gemma 4 E2B/E4B. Media
+as EmbeddingGemma 2 input; audio on Qwen3-ASR, Cohere Transcribe 2 and Gemma 4 E2B/E4B. Media
 arrive as `image_url` / `video_url` chat parts (`input_image` / `input_video` in the Responses
 API) and audio as `input_audio` / `audio_url`, as `data:` URLs only: fetching a caller's URL would
 make the server an SSRF proxy.
@@ -1464,6 +1492,18 @@ picture at 16x16 patches; a larger picture is resized to fit, since a segment is
 weights are `RAD_ACCESS_PER_REQUEST` in groups past every text layer, declared with one
 `rad_declare_encoder`, and an encoder pass (`RadBatch::enc`) issues only the tower. A program
 declares at most two encoders: one for images and video, one for audio.
+
+**An encoder whose decoder cross-attends over the clip declares `cross`** (`RadEncoderDecl`), which
+says the clip is not in the token stream: there is no placeholder run to lay out, every sequence
+stages its whole item on every step, and `RadBatch::mm_cu` bounds one sequence's item rather than a
+run of tokens (`core/sched/batch.cpp`). The 1280-to-1024 bridge is part of the encoder pass, so
+`n_embd` is the width the decoder reads. Such an encoder may also declare `align_out` and
+`bound_out`, two buffers the pass writes and the core copies back onto the item
+(`Item::align` / `Item::bound`): a word-timestamp head's logits per encoder row and a
+word-boundary head's logit pair per spectrogram frame. They outlive the pass because the transcript
+they time is the decoder's, and `core/mm/align.cpp` turns them into word times once it exists --
+torchaudio's forced align over the labels of the transcript's words, then the reference's boundary
+dynamic program. `/v1/audio/transcriptions` with `timestamp_granularities[]=word` returns them.
 
 **Encoding happens between steps, never inside one** (`core/engine_mm.cpp`). The scheduler holds a
 request back until the items its prefill will read are encoded (`Scheduler::media_ready`): an item
@@ -1634,13 +1674,15 @@ states.
 OpenAI's API: `/v1/chat/completions` (streaming and not, plus `/input_tokens`), `/v1/completions`,
 `/v1/models` and `/v1/models/*id`, `/v1/embeddings`, `/v1/rerank`, `/v1/classify` (vLLM's, for
 sequence classifiers), `/v1/images/generations` and `/v1/images/edits`, `/v1/audio/speech` (plus
-`/v1/audio/speech/stream` WebSocket and `/v1/audio/voices`, a voice library's names), `/v1/audio/transcriptions`, `/v1/realtime` (WebSocket), and
+`/v1/audio/speech/stream` WebSocket and `/v1/audio/voices`, a voice library's names and the model's own), `/v1/audio/transcriptions`, `/v1/realtime` (WebSocket), and
 `/v1/videos` (`GET`/`POST`/`DELETE` and `/content`), with tool calls in and out and logprobs.
 `/v1/systemone` (alias `/v1/decisions`) serves decision models when the container declares it;
 `/generate`, `/send` and `/status/:uid` serve 3D shape generation (Hunyuan3D-2). A restoration
 model (`rad_declare_restoration`) is served as an image filter (`rad_declare_image_filter`):
 `/v1/images/edits` answers with the picture upscaled, and one that declares clips answers
-`/v1/videos` with the clip in `input_reference` upscaled, as a video job. A Prometheus
+`/v1/videos` with the clip in `input_reference` upscaled, as a video job. An image filter that
+declares a mask output (`RAD_FILTER_OUTPUT_MASK*`) answers `/v1/images/mask` instead, with its
+subject's mask. A Prometheus
 `/metrics` endpoint uses vLLM's metric names, so existing dashboards work.
 
 Other clients' APIs are translated onto the same chat request rather than served by a second path:

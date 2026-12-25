@@ -36,11 +36,18 @@ namespace {
  * with the flag that does. */
 int read_targets(const std::string& dir, std::set<std::string>* out, std::string* err) {
     const std::string path = dir + "/adapter_config.json";
-    std::ifstream f(path);
-    if (!f) { *err = "cannot read " + path; return RAD_E_NOTFOUND; }
-    Json j;
-    try { f >> j; } catch (const std::exception& e) {
-        *err = path + ": " + e.what();
+    std::string text;
+    const int rrc = read_text_file(path, text, kMaxContainerFile);
+    if (rrc == RAD_E_FORMAT) { *err = path + ": exceeds maximum container file size"; return RAD_E_INVAL; }
+    if (rrc != RAD_OK) { *err = "cannot read " + path; return RAD_E_NOTFOUND; }
+    bool over = false, deep = false;
+    const Json j = Json::parse_container(text, &over, &deep);
+    if (over || deep) {
+        *err = path + ": " + Json::bound_why(over, deep);
+        return RAD_E_INVAL;
+    }
+    if (j.is_discarded() || !j.is_object()) {
+        *err = path + ": not a valid JSON object";
         return RAD_E_INVAL;
     }
     const auto it = j.find("target_modules");
@@ -193,9 +200,9 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
     std::lock_guard<std::mutex> lk(lora_mu_);
     if (!cfg_.lora.enabled()) { *err = "the engine was started without adapters"; return RAD_E_STATE; }
     if (name.empty()) { *err = "an adapter needs a name"; return RAD_E_INVAL; }
+    if (!lora::valid_name(name)) { *err = "'" + name + "' is not an adapter name"; return RAD_E_INVAL; }
     if (lora_gen_) {
         /* A generator's adapter goes into the library; a slot takes it when a request asks. */
-        if (!lora::valid_name(name)) { *err = "'" + name + "' is not an adapter name"; return RAD_E_INVAL; }
         {
             std::lock_guard<std::mutex> lk2(lora_lib_mu_);
             if (lora_lib_.count(name)) { *err = "an adapter named '" + name + "' is already loaded"; return RAD_E_INVAL; }
@@ -452,10 +459,9 @@ int Engine::lora_unload(const std::string& name, std::string* err, int* in_fligh
 }
 
 std::vector<std::string> Engine::lora_names() const {
-    if (!lora_gen_) return lora_table_.names();
-    std::vector<std::string> names;
-    for (const auto& [name, path] : gen_loras()) names.push_back(name);
-    return names;
+    /* A generator's adapters are a file library selected per request (`gen_loras()`, /v1/loras),
+     * not `base:adapter` model names or scheduler-indexed slots. */
+    return lora_gen_ ? std::vector<std::string>{} : lora_table_.names();
 }
 
 /* ================================================================== generator adapters */
@@ -626,7 +632,16 @@ int Engine::snapshot_gen_adapter(const std::string& path,
         *err = "adapter source is missing or incomplete";
         return RAD_E_IO;
     }
-    if (!lockable_room(static_cast<int64_t>(revision.bytes), 0, host_margin_bytes(), false, err)) return RAD_E_NOMEM;
+    /* A pageable copy read while the model serves: it keeps this engine's headroom, not the fleet's
+     * floor for loads, which the fleet fills host memory down to when it places a large model. */
+    const int64_t need = static_cast<int64_t>(revision.bytes);
+    const int64_t margin = host_headroom_bytes();
+    if (!lockable_room(need, 0, margin, false, err)) {
+        if (!broker_) return RAD_E_NOMEM;
+        const bool reclaimed = broker_->reclaim_host_room(need, margin);
+        if (!lockable_room(need, 0, margin, false, err) || !reclaimed) return RAD_E_NOMEM;
+        if (err) err->clear();
+    }
     auto source = std::make_shared<lora::AdapterFile>();
     const int status = source->open_snapshot(path, revision.bytes, err, expected);
     if (status == RAD_E_FULL) return RAD_E_STATE; // File grew after stat, no slot wait can help.
@@ -670,6 +685,12 @@ int Engine::gen_lora_slot(const std::vector<LoraUse>& uses_in, int32_t* slot,
             return RAD_E_INVAL;
         }
         by[u.name] += u.weight;
+    }
+    for (const auto& [n, w] : by) {
+        if (!std::isfinite(w) || std::fabs(w) > 16.0) {
+            *err = fmt("adapter '%s': summed strength %g is outside [-16, 16]", n.c_str(), w);
+            return RAD_E_INVAL;
+        }
     }
     std::vector<LoraUse> uses;
     for (const auto& [n, w] : by) if (w != 0.0) uses.push_back({ n, w });

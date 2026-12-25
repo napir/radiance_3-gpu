@@ -175,7 +175,7 @@ __device__ __forceinline__ float iq_flip_signs(const float * xb, const float * w
         int nflip = 0;
         uint8_t s = 0;
         for (int i = 0; i < 8; ++i) {
-            if (xb[8 * k + i] >= 0) {
+            if (!__builtin_signbit(xb[8 * k + i])) {   /* -0 keeps its sign: lq_ggml_port.cpp iq2_xxs */
                 xval[8 * k + i] = xb[8 * k + i];
             } else {
                 xval[8 * k + i] = -xb[8 * k + i];

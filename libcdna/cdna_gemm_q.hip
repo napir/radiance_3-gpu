@@ -407,6 +407,95 @@ gemm_i8a8_skinny_mfma_kernel(const int8_t* __restrict__ A, const float* __restri
     }
 }
 
+/* M <= 16 rows against a wide weight, bound by the weight stream: a block of four waves takes 16 * CT
+ * columns and every wave a quarter of the K groups (groups w, w + 4, ...). Each lane loads 16
+ * contiguous bytes of A and of each B tile per 64 of K and issues four MFMAs on them: lane (r, g)
+ * feeds k [16 g, 16 g + 16) of the chunk, the same permutation for A and B, so each MFMA sums a
+ * disjoint quarter of the chunk and the four together the whole 64. The waves' partial sums meet
+ * in LDS. Requires K % GROUP == 0, A rows and B rows 16-byte aligned. */
+template <int GROUP, int CT>
+__global__ void __launch_bounds__(kBlock)
+gemm_i8a8_skinny2_kernel(const int8_t* __restrict__ A, const float* __restrict__ Ascale,
+                         const int8_t* __restrict__ B, WScaleZero ws,
+                         uint16_t* __restrict__ Y, int M, int N, int K,
+                         long long lda, long long ldas, long long ldb, long long ldy)
+{
+    __shared__ float part[4][CT * 16][16];
+    const int lane = (int)threadIdx.x & (kWave - 1);
+    const int wid  = (int)threadIdx.x / kWave;
+    const int r    = lane & 15;
+    const int g    = lane >> 4;   /* 0..3 */
+    const int n0   = (int)blockIdx.x * (CT * 16);
+    /* grid.y: 16-row chunks of M, each rereading the weights. */
+    const int m0   = (int)blockIdx.y * 16;
+    A += (long long)m0 * lda;
+    Ascale += (long long)m0 * ldas;
+    Y += (long long)m0 * ldy;
+    M -= m0;
+    if (!ws_resolve_dev(ws)) return;
+
+    v4float acc[CT];
+#pragma unroll
+    for (int t = 0; t < CT; ++t) acc[t] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int ng = K / GROUP;
+    const bool a_live = r < M;
+    const int8_t* arow = A + (long long)r * lda;
+    for (int grp = wid; grp < ng; grp += 4) {
+        const int k_base = grp * GROUP;
+        v4int g_acc[CT];
+#pragma unroll
+        for (int t = 0; t < CT; ++t) g_acc[t] = {0, 0, 0, 0};
+        /* The group's loads first, so the wave waits on memory once a group. */
+        int4 bq[CT][GROUP / 64];
+        int4 aq[GROUP / 64];
+#pragma unroll
+        for (int c = 0; c < GROUP / 64; ++c) {
+            const int k = k_base + c * 64 + 16 * g;
+            aq[c] = a_live ? *(const int4*)(arow + k) : int4{0, 0, 0, 0};
+#pragma unroll
+            for (int t = 0; t < CT; ++t) {
+                const int n = n0 + t * 16 + r;
+                bq[t][c] = n < N ? *(const int4*)(B + (long long)n * ldb + k) : int4{0, 0, 0, 0};
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < GROUP / 64; ++c) {
+            const int av[4] = { aq[c].x, aq[c].y, aq[c].z, aq[c].w };
+#pragma unroll
+            for (int t = 0; t < CT; ++t) {
+                const int bv[4] = { bq[t][c].x, bq[t][c].y, bq[t][c].z, bq[t][c].w };
+#pragma unroll
+                for (int j = 0; j < 4; ++j) g_acc[t] = mfma_i8(av[j], bv[j], g_acc[t]);
+            }
+        }
+        float a_sc[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int m = 4 * g + e;
+            a_sc[e] = m < M ? Ascale[(long long)m * ldas + grp] : 0.0f;
+        }
+#pragma unroll
+        for (int t = 0; t < CT; ++t) {
+            const int n = n0 + t * 16 + r;
+            const float b_sc = n < N ? ws_scale_at(ws, n, grp) : 0.0f;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[t][e] += (float)g_acc[t][e] * (a_sc[e] * b_sc);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < CT; ++t)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) part[wid][t * 16 + r][4 * g + e] = acc[t][e];
+    __syncthreads();
+    for (int i = (int)threadIdx.x; i < CT * 16 * 16; i += kBlock) {
+        const int c = i / 16, m = i % 16, n = n0 + c;
+        if (m < M && n < N) {
+            const float v = (part[0][c][m] + part[1][c][m]) + (part[2][c][m] + part[3][c][m]);
+            Y[(long long)m * ldy + n] = f32_to_bf16(v);
+        }
+    }
+}
+
 template <int GROUP>
 __global__ void __launch_bounds__(kBlock)
 gemm_i8a8_tiled_mfma_kernel(const int8_t* __restrict__ A, const float* __restrict__ Ascale,
@@ -2234,14 +2323,43 @@ extern "C" int cdna_rad_gemm_nt_q_i8a8_m16(const RadArgs* a, RadStream stream)
      * wins at 8 rows: 114 against 87 at N 12288). */
     const int chunks = (int)((g.M + 15) / 16);
     const int max_chunks = g.N <= 1024 ? 3 : g.N < 4096 ? 2 : 1;
-    if (((g.M > 16 && chunks > max_chunks) || (g.M >= 8 && g.N >= 8192)) && i8a8_t128_fits(g))
+    /* CDNA_I8_PATH (t128 | sk | gemv | skinny) forces one path, CDNA_I8_COLS the split-K width:
+     * for measuring the bands below. */
+    static const char* force = getenv("CDNA_I8_PATH");
+    static const int force_cols = getenv("CDNA_I8_COLS") ? atoi(getenv("CDNA_I8_COLS")) : 0;
+    const bool f_t128 = force && !strcmp(force, "t128"), f_sk = force && !strcmp(force, "sk"),
+               f_gemv = force && !strcmp(force, "gemv"), f_skinny = force && !strcmp(force, "skinny");
+    static const int s2_ct = getenv("CDNA_I8_CT") ? atoi(getenv("CDNA_I8_CT")) : 1;
+    /* The weight-streaming MFMA kernel (gemm_i8a8_skinny2_kernel), nearly flat in M: on the MI100
+     * at N 18432 K 3072 it takes 76 / 76 / 78 / 81 / 90 us at M 1 / 2 / 4 / 8 / 16 against the
+     * paths below' 74 / 99 / 134 / 245 / 242, and 57 / 64 / 73 at N 3072 K 12288, M 1 / 8 / 16 (67 /
+     * 205 / 489). Below N 2048 at four rows or fewer the split-K GEMV is faster (8 us against 13
+     * at N 768). Past 16 rows each chunk of 16 rereads the weights, so it stops at 64 rows. */
+    const bool s2_default = g.M <= 64 && (g.M >= 5 || g.N >= 2048);
+    if (((force && !strcmp(force, "skinny2")) || (!force && s2_default)) && g.M <= 64 && (g.lda % 16) == 0 &&
+        cdna_aligned(cdna_p(g.a), 16) && cdna_aligned(cdna_p(g.b), 16) && (g.K % 16) == 0 &&
+        cdna_aligned(cdna_p(g.ascale), 4)) {
+        const int ct = s2_ct;
+        const dim3 grid((unsigned)((g.N + 16 * ct - 1) / (16 * ct)), (unsigned)((g.M + 15) / 16)), block(kBlock);
+#define LAUNCH_S2(GRPV, CTV)                                                                      \
+    CDNA_KLAUNCH(CDNA_KNAME((gemm_i8a8_skinny2_kernel<GRPV, CTV>)), grid, block, s,               \
+                 (const int8_t*)cdna_p(g.a), (const float*)cdna_p(g.ascale),                      \
+                 (const int8_t*)cdna_p(g.b), ws, (uint16_t*)cdna_p(g.y),                          \
+                 (int)g.M, (int)g.N, (int)g.K, g.lda, ldas, g.K, g.ldc)
+        if (g.group == 128) { if (ct == 1) LAUNCH_S2(128, 1); else if (ct == 4) LAUNCH_S2(128, 4); else LAUNCH_S2(128, 2); }
+        else                { if (ct == 1) LAUNCH_S2(256, 1); else if (ct == 4) LAUNCH_S2(256, 4); else LAUNCH_S2(256, 2); }
+#undef LAUNCH_S2
+        return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+    }
+    if ((f_t128 || (!force && ((g.M > 16 && chunks > max_chunks) || (g.M >= 8 && g.N >= 8192)))) &&
+        i8a8_t128_fits(g))
         return i8a8_t128_launch(g, ws, ldas, s);
-    if (((g.M <= 4 && g.N < 16 * 480) || (g.M > 4 && g.M <= 64)) && (g.lda % 8) == 0 &&
-        cdna_aligned(cdna_p(g.a), 8) && cdna_aligned(cdna_p(g.b), 8)) {
+    if ((f_sk || (!force && ((g.M <= 4 && g.N < 16 * 480) || (g.M > 4 && g.M <= 64)))) && g.M <= 64 &&
+        (g.lda % 8) == 0 && cdna_aligned(cdna_p(g.a), 8) && cdna_aligned(cdna_p(g.b), 8)) {
         const long long ng = g.K / g.group;
         /* Measured on the MI100 (cold weights): 4 columns a block (4 K slices) for N 512..2048 at
          * K >= 2048, 8 at N 4096 or at short K; above ~7.7k columns the plain kernel is as fast. */
-        int cols = (g.N >= 4096 || ng < 8) ? 8 : 4;
+        int cols = force_cols ? force_cols : (g.N >= 4096 || ng < 8) ? 8 : 4;
         while (cols < 16 && ng % (16 / cols) != 0) cols *= 2;
         if (cols < 16) {
             const int mt = g.M <= 1 ? 1 : g.M <= 2 ? 2 : g.M <= 4 ? 4 : g.M <= 8 ? 8 : 16;
@@ -2277,7 +2395,7 @@ extern "C" int cdna_rad_gemm_nt_q_i8a8_m16(const RadArgs* a, RadStream stream)
             return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
         }
     }
-    if (g.M <= 16 && (g.lda % 8) == 0 && cdna_aligned(cdna_p(g.a), 8) && cdna_aligned(cdna_p(g.b), 8)) {
+    if (!f_skinny && g.M <= 16 && (g.lda % 8) == 0 && cdna_aligned(cdna_p(g.a), 8) && cdna_aligned(cdna_p(g.b), 8)) {
         const dim3 grid((unsigned)((g.N + 15) / 16)), block(kBlock);
 #define LAUNCH_I8_GEMV(GRPV, MTV)                                                                 \
     CDNA_KLAUNCH(CDNA_KNAME((gemm_i8a8_gemv_kernel<GRPV, MTV>)), grid, block, s,                  \

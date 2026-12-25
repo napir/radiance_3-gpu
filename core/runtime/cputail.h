@@ -19,7 +19,7 @@
  *     play and the kernel is recorded into the pass's tape like any other.
  *   the card runs the grouped GEMMs over the VRAM experts only (their runs are what is left);
  *   a worker pool per rank (cputail.cpp) sees the number, computes gate_up -> silu*up -> FWHT128 ->
- *     int8 -> down for the tail rows with AVX-512 VNNI, writes bf16 rows to a pinned plane and the
+ *     int8 -> down for the tail rows (AVX-512 VNNI, AVX-VNNI or AVX2), writes bf16 rows to a pinned plane and the
  *     number to the done word;
  *   ct_merge (after the down GEMM): waits for the done word, copies the plane's rows into `edn`.
  * The gather that follows reads `sorted` and `edn`, both permuted consistently.
@@ -59,7 +59,7 @@ constexpr int kCtMaxLayers = 128;
 /* The largest layer the merge's on-card fallback serves (its LDS tile); ct_post engages only
  * layers within it, so a timeout always has the fallback. */
 constexpr int kCtFbEmbd = 2560;
-constexpr int kCtFbFf   = 384;
+constexpr int kCtFbFf   = 512;
 
 struct CtJob {
     uint64_t gu, gus, dn, dns;      /* host addresses: codes [N, K] int8, scales [N, K/128] bf16 */
@@ -149,6 +149,8 @@ RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done) {
 }  /* namespace rad */
 
 extern "C" int rad_ct_wall_clock_khz(int device);
+/* The card's PCI address ("0000:05:00.0") into buf (n bytes); 0 when known, else -1. */
+extern "C" int rad_ct_pci_bus_id(int device, char* buf, int n);
 extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T,
                                   int ne, void* const* map, rad::CtPools pools, const int8_t* aq,
                                   const float* as, int rows, int n_embd, int n_as, int top_k,

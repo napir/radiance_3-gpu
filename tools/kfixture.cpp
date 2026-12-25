@@ -15,6 +15,11 @@
 #include <cmath>
 #include <algorithm>
 
+/* The fill laws on disk are OpdShape::Fill's values, which a recording copies across. */
+static_assert((int)rad::OpdShape::FillSampleParams == rad::KF_FILL_SAMPLE_PARAMS &&
+                  (int)rad::OpdShape::FillKvScales == rad::KF_FILL_KV_SCALES,
+              "KF_FILL_* must mirror OpdShape::Fill");
+
 namespace rad {
 namespace {
 
@@ -88,7 +93,7 @@ bool operand_valid(const KfOperand& o) {
         if (x <= 0 || x > KF_MAX_NUMEL || n > KF_MAX_NUMEL / x) return false;
         n *= x;
     }
-    if (o.fill < KF_FILL_NORMAL || o.fill > KF_FILL_SAMPLE_PARAMS) return false;
+    if (o.fill < KF_FILL_NORMAL || o.fill > KF_FILL_KV_SCALES) return false;
     if (o.idx_max < 0 || o.idx_max > KF_MAX_NUMEL ||
         o.fill_chunk < 0 || o.fill_chunk > KF_MAX_NUMEL || o.idx_const < -1)
         return false;
@@ -213,6 +218,8 @@ int Kfixture::load(const std::string& path) {
     const bool v4 = version == 4;
     /* The sampler laws are version 6's; an older file naming one is corrupt. */
     const bool sampler_laws = version >= 6;
+    /* And the cache-scale law version 7's. */
+    const bool kv_scale_law = version >= 7;
     source   = r.str();
     oracle   = r.str();
     recorded = r.str();
@@ -256,6 +263,7 @@ int Kfixture::load(const std::string& path) {
             /* A flag this reader does not know is a law it would draw as another. */
             if ((flags & ~0x1Fu) != 0) r.ok = false;
             if (!sampler_laws && (o.idx_history || o.fill == KF_FILL_SAMPLE_PARAMS)) r.ok = false;
+            if (!kv_scale_law && o.fill == KF_FILL_KV_SCALES) r.ok = false;
             o.idx_max    = r.i64();
             o.idx_const  = r.i64();
             o.fill_chunk = r.i64();
@@ -718,6 +726,11 @@ void kf_draw(const std::vector<KfOperand>& opd, size_t k, int64_t M, int64_t voc
         }
     }
     rad_narrow(tmp.data(), d.dtype, n, out->data());
+    /* The cache's codes are drawn as codes; each row's last four bytes are then its scales. */
+    if (d.fill == KF_FILL_KV_SCALES && !d.shape.empty() && rad_dtype_bytes(d.dtype, 1) == 1) {
+        const int64_t w = d.shape.back();
+        rad_fill_kv_scales(out->data(), n / w, w, seed);
+    }
 }
 
 uint64_t kf_weight_seed(const KfOperand& d, size_t k) {

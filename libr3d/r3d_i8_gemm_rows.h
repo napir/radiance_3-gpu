@@ -48,6 +48,19 @@ extern "C" int64_t r3dh_rad_gemm_i8a8_m16_scratch(const RadArgs*);
 extern "C" int r3dh_rad_gemm_i8a8_tiled(const RadArgs*, RadStream);
 extern "C" int halo_rad_layout_i8_block(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
 extern "C" int halo_rad_relayout_i8_block(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+/* The container-form row (gemm_i8a8_row): the prefill tile over the weight's own row-major bytes,
+ * named by w_rb 1. Its layout hook is the identity (halo_rad_layout_i8_rowmajor, kernelcommon's
+ * rad_gpu_fp8_layout.h via libhalo/halo_fp8_layout.cpp): the stored plane IS the container's
+ * row-major form, so there is no relayout and no unrelayout. */
+extern "C" int r3dh_rad_gemm_i8a8_row(const RadArgs*, RadStream);
+extern "C" int halo_rad_layout_i8_rowmajor(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+/* The K-parallel multi-slice row (gemm_i8a8_multi_m16): up to five int8 linears in one launch. Its
+ * weight hooks are the i8_multi wrappers (libhalo/halo_fp8_layout.cpp) over the i8_block hooks --
+ * each slice's weight in gemm_nt_q's stored form at that slice's N. */
+extern "C" int r3dh_rad_gemm_i8a8_multi(const RadArgs*, RadStream);
+extern "C" int halo_rad_layout_i8_multi(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+extern "C" int halo_rad_relayout_i8_multi(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+extern "C" int halo_rad_unrelayout_i8_multi(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
 
 inline constexpr RadConstraint halo_iq8r_m16_constraints[]{
     {"dtype", RAD_C_IN, 0, "i8a8h"}, {"group", RAD_C_EQ, 256}, {"M", RAD_C_GE, 1}, {"M", RAD_C_LE, 64},
@@ -114,6 +127,86 @@ inline constexpr RadKernelInfo halo_i8a8_tiled{
     "as gemm_nt_q_i8a8_halo_m16: I8 a with an f32 scale per (row, 128 of K), the weight in libhalo's stored form, bf16 y",
     RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8 + 5, halo_i8a8_tiled_constraints, std::size(halo_i8a8_tiled_constraints), nullptr, 0, nullptr,
     nullptr, nullptr, r3dh_rad_gemm_i8a8_tiled, nullptr, halo_rad_layout_i8_block, halo_rad_relayout_i8_block};
+
+/* libhalo's group-128 rows at a weight scale constant over 8 or 32 rows (w_rb): the plane holds
+ * each row's block value, so the per-row tile's launch reads it as it is. They rank above the tiled
+ * row (66 and 67 against 65) so a band that carries w_rb runs here; libr4d's distinct rb kernels
+ * fold one scale a lane or a wave to save registers on gfx1201, which this tile does not need. */
+extern "C" int r3dh_rad_gemm_i8a8_rb8_tiled(const RadArgs*, RadStream);
+extern "C" int r3dh_rad_gemm_i8a8_rb32_tiled(const RadArgs*, RadStream);
+
+inline constexpr RadConstraint halo_i8a8_rb8_constraints[]{
+    {"dtype", RAD_C_IN, 0, "i8a8 i8a8h"}, {"group", RAD_C_EQ, 128}, {"M", RAD_C_GE, 1},
+    {"K", RAD_C_GE, 128}, {"K", RAD_C_DIV, 128}, {"N", RAD_C_GE, 128}, {"N", RAD_C_DIV, 128},
+    {"w_rb", RAD_C_GE, 8}, {"w_rb", RAD_C_DIV, 8}};
+inline constexpr RadKernelInfo halo_i8a8_rb8{
+    "gemm_i8a8_rb8_tiled", "gemm_nt_q", "gemm",
+    "gemm_i8a8_tiled at a weight scale constant over 8 rows: the plane holds each row's block value, "
+    "so the per-row tile's launch serves it unchanged",
+    "group 128, dtype i8a8 or i8a8h, any M, K and N a multiple of 128, w_rb a multiple of 8; the "
+    "weight in the stored form this row's relayout hook writes; ranks above gemm_nt_q_i8a8_halo_tiled "
+    "(66 against 65) so a w_rb band runs here",
+    "i8 A with an f32 scale per (row, 128 K), i8 W with a bf16 scale per 8 ROWS per 128 K (each row "
+    "of the plane holding its block's), bf16 y",
+    RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8 + 6, halo_i8a8_rb8_constraints, std::size(halo_i8a8_rb8_constraints), nullptr, 0, nullptr,
+    nullptr, nullptr, r3dh_rad_gemm_i8a8_rb8_tiled, nullptr, halo_rad_layout_i8_block, halo_rad_relayout_i8_block};
+
+inline constexpr RadConstraint halo_i8a8_rb32_constraints[]{
+    {"dtype", RAD_C_IN, 0, "i8a8 i8a8h"}, {"group", RAD_C_EQ, 128}, {"M", RAD_C_GE, 1},
+    {"K", RAD_C_GE, 128}, {"K", RAD_C_DIV, 128}, {"N", RAD_C_GE, 128}, {"N", RAD_C_DIV, 128},
+    {"w_rb", RAD_C_GE, 32}, {"w_rb", RAD_C_DIV, 32}};
+inline constexpr RadKernelInfo halo_i8a8_rb32{
+    "gemm_i8a8_rb32_tiled", "gemm_nt_q", "gemm",
+    "gemm_i8a8_rb8_tiled at a weight scale per 32 rows: the per-row tile's launch, as rb8",
+    "group 128, dtype i8a8 or i8a8h, any M, K and N a multiple of 128, w_rb a multiple of 32; the "
+    "weight in the stored form this row's relayout hook writes; ranks above gemm_i8a8_rb8_tiled "
+    "(67 against 66) so a w_rb band of 32 runs here",
+    "i8 A with an f32 scale per (row, 128 K), i8 W with a bf16 scale per 32 ROWS per 128 K (each row "
+    "of the plane holding its block's), bf16 y",
+    RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8 + 7, halo_i8a8_rb32_constraints, std::size(halo_i8a8_rb32_constraints), nullptr, 0, nullptr,
+    nullptr, nullptr, r3dh_rad_gemm_i8a8_rb32_tiled, nullptr, halo_rad_layout_i8_block, halo_rad_relayout_i8_block};
+/* ---- the container-form row (gemm_i8a8_row, libr4d's): the same prefill tile over the weight's
+ * own row-major bytes. libr4d ranks it at GEMM_I8_M16 + 1, above the fragment rows it competes with
+ * at w_rb 1; here that is GEMM_FP8 + 11, above the halo m16 (+ 10) and tiled (+ 5). Its layout hook
+ * is the identity -- the stored plane IS the container's row-major form -- so it carries no relayout
+ * and no unrelayout, and check_table names it for that. */
+inline constexpr RadConstraint container_row_constraints[]{
+    {"dtype", RAD_C_IN, 0, "i8a8"}, {"group", RAD_C_EQ, 128}, {"M", RAD_C_GE, 1},
+    {"K", RAD_C_GE, 128}, {"K", RAD_C_DIV, 128}, {"N", RAD_C_GE, 128}, {"N", RAD_C_DIV, 128},
+    {"w_rb", RAD_C_EQ, 1}};
+inline constexpr RadKernelInfo container_row{
+    "gemm_i8a8_row", "gemm_nt_q", "gemm",
+    "libr4d's gemm_i8a8_row: gemm_nt_q_i8a8_halo_tiled over the container's own bytes -- row-major int8 "
+    "codes and a bf16 scale per (row, 128 of K), the prefill tile's MMA and fold. Named by w_rb 1, which "
+    "the fragment rows do not read, so a text linear is unchanged. A per-request tower (vision-tower "
+    "placement ram) reads the weight where it lies; a fragment relayout cannot",
+    "any M; K and N multiples of 128; group 128; w_rb 1; dtype i8a8; the weight in the container's own "
+    "row-major form (this row's identity layout hook)",
+    "i8 A with an f32 scale per (row, 128 K), i8 W row-major with a bf16 scale per row per 128 K, bf16 C; "
+    "the 128-K sub-sum is an exact int32 folded as quant_dot's, so the bytes are gemm_nt_q_i8a8_halo_tiled's "
+    "over the same weight",
+    RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8 + 11, container_row_constraints, std::size(container_row_constraints), nullptr, 0, nullptr,
+    nullptr, nullptr, r3dh_rad_gemm_i8a8_row, nullptr, halo_rad_layout_i8_rowmajor, nullptr};
+
+/* ---- the K-parallel multi-slice row (gemm_i8a8_multi_m16, libr4d's): up to five int8 linears in
+ * one launch, a block a 16-row tile of one slice's weight. libr4d ranks it R4D_PRIO_ONLY; its weight
+ * hooks are the i8_multi wrappers over the i8_block hooks, so it carries the full layout/relayout/
+ * unrelayout trio and joins kChained (libr4d chains it). M <= 16 is one token tile, so the kpar
+ * body runs at NT = 1. */
+inline constexpr RadConstraint multi_constraints[]{
+    {"M", RAD_C_GE, 1}, {"M", RAD_C_LE, 16}, {"K", RAD_C_DIV, 128}, {"N0", RAD_C_DIV, 16},
+    {"group", RAD_C_EQ, 128}, {"dtype", RAD_C_IN, 0, "i8a8 i8a8h"}};
+inline constexpr RadKernelInfo multi_m16{
+    "gemm_i8a8_multi_m16", "gemm_nt_q_multi", "gemm",
+    "libr4d's gemm_i8a8_multi_m16: up to five gemm_nt_q_i8a8_halo_m16 K-parallel tiles in one launch, "
+    "a block a 16-row tile of one slice's weight; each slice's output is that linear's K-parallel bytes",
+    "M <= 16; K a multiple of 128; each N a multiple of 16; every y 16-byte aligned; the weights in "
+    "gemm_nt_q's stored form at each slice's N (this row's i8_multi hooks)",
+    "gemm_nt_q_i8a8_halo_m16's: i8 A with an f32 scale per (row, 128 K), i8 W with a bf16 scale per "
+    "ROW per 128 K, bf16 C; the K-parallel tile's fold is within f32 rounding of the product",
+    RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, multi_constraints, std::size(multi_constraints), nullptr, 0, nullptr,
+    nullptr, nullptr, r3dh_rad_gemm_i8a8_multi, nullptr, halo_rad_layout_i8_multi,
+    halo_rad_relayout_i8_multi, nullptr, halo_rad_unrelayout_i8_multi};
 #ifdef R3D_DENSE_IQR
 extern "C" int r3d_rad_gemm_iqr(const RadArgs*, RadStream);
 extern "C" int r3d_shape_gemm_iqr(const RadParam*, int, int, RadOpdDesc*);

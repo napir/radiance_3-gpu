@@ -1674,7 +1674,12 @@ static void quantize_row_iq2_xxs_impl(const float * GGML_RESTRICT x, void * GGML
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
+                    /* rad: not llama.cpp's `x >= 0`. An exact -0 (an FP4 or FP8 release's
+                     * negative zero) keeps its sign: these grids have no zero level, so a zero
+                     * lands on +-grid_min, and `>= 0` sent every one to +grid_min -- a constant
+                     * offset in each row (DeepSeek-V4.1-Flash-1214's FP4 experts are 11.6 %
+                     * zeros, half of them -0). A +0 still takes +grid_min. */
+                    if (!std::signbit(xb[8*k + i])) xval[8*k + i] = xb[8*k + i];
                     else {
                         xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
                     }
@@ -1855,7 +1860,7 @@ static void quantize_row_iq2_xs_impl(const float * GGML_RESTRICT x, void * GGML_
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
+                    if (!std::signbit(xb[8*k + i])) xval[8*k + i] = xb[8*k + i];  /* rad: -0 keeps its sign (iq2_xxs) */
                     else {
                         xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
                     }
@@ -2338,7 +2343,7 @@ static void quantize_row_iq3_xxs_impl(int grid_size, const float * GGML_RESTRICT
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
+                    if (!std::signbit(xb[8*k + i])) xval[8*k + i] = xb[8*k + i];  /* rad: -0 keeps its sign (iq2_xxs) */
                     else {
                         xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
                     }
@@ -2553,7 +2558,7 @@ static void quantize_row_iq3_s_impl(int block_size, const float * GGML_RESTRICT 
             for (int k = 0; k < bs8; ++k) {
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
+                    if (!std::signbit(xb[8*k + i])) xval[8*k + i] = xb[8*k + i];  /* rad: -0 keeps its sign (iq2_xxs) */
                     else {
                         xval[8*k + i] = -xb[8*k + i]; s |= (1 << i);
                     }
@@ -3419,7 +3424,7 @@ static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_R
             for (int k = 0; k < 2; ++k) {
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
+                    if (!std::signbit(xb[8*k + i])) xval[8*k + i] = xb[8*k + i];  /* rad: -0 keeps its sign (iq2_xxs) */
                     else {
                         xval[8*k + i] = -xb[8*k + i]; s |= (1 << i);
                     }

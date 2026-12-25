@@ -741,4 +741,56 @@ TEST(declares_into_its_own_slot) {
     CHECK_EQ(bailing_hybrid::g_model[4].s.n_layer, 24);
 }
 
+/* Group-limited sigmoid routing fuses selection, scatter, and the ungated shared gate fill on
+ * decode passes (M * top_k <= 1024), falls back cleanly on larger prefill passes, and falls back
+ * when no loaded library declares router_sigmoid_group_topk_scatter. */
+TEST(group_router_fuses_scatter_and_falls_back_when_undeclared) {
+    auto count_in = [](const RadBuilder& b, const std::vector<std::unique_ptr<RadCtx>>& v,
+                       const char* name) {
+        int n = 0;
+        for (const auto& p : v)
+            for (const std::string& op : issued_ops(b, *p))
+                if (op == name) ++n;
+        return n;
+    };
+
+    MetaKV mk = tiny_meta();
+    RadBuilder b_fused;
+    iq8r_encs(&b_fused);
+    RadBuildCtx ctx = ling_ctx();
+    REQUIRE_EQ(bailing_hybrid::declare(&b_fused, mk.meta(), &ctx), RAD_OK);
+    CHECK_EQ(count_op(b_fused, "router_sigmoid_group_topk_scatter"), 23);
+
+    auto dec = kit(b_fused, { 1 }, {});
+    auto v_dec = run_passes(b_fused, bailing_hybrid::step, { dec.get() }, 0, 1);
+    CHECK_PASSES(b_fused, v_dec);
+    CHECK_EQ(count_in(b_fused, v_dec, "router_sigmoid_group_topk_scatter"), 23);
+    CHECK_EQ(count_in(b_fused, v_dec, "router_sigmoid_group_topk"), 0);
+    CHECK_EQ(count_in(b_fused, v_dec, "moe_scatter"), 0);
+    CHECK_EQ(count_in(b_fused, v_dec, "moe_scatter_inv"), 0);
+
+    /* Past the single-workgroup sort bound (M * 8 > 1024 -> M = 140), separate ops serve. */
+    auto pre = kit(b_fused, {}, { 140 }, 0);
+    auto v_pre = run_passes(b_fused, bailing_hybrid::step, { pre.get() }, 0, 1);
+    CHECK_PASSES(b_fused, v_pre);
+    CHECK_EQ(count_in(b_fused, v_pre, "router_sigmoid_group_topk_scatter"), 0);
+    CHECK_EQ(count_in(b_fused, v_pre, "router_sigmoid_group_topk"), 23);
+    CHECK_EQ(count_in(b_fused, v_pre, "moe_scatter") +
+             count_in(b_fused, v_pre, "moe_scatter_inv"), 23);
+
+    /* Without router_sigmoid_group_topk_scatter declared, decode uses the separate pair. */
+    RadBuilder b_plain;
+    iq8r_encs(&b_plain);
+    b_plain.undeclared.insert("router_sigmoid_group_topk_scatter");
+    REQUIRE_EQ(bailing_hybrid::declare(&b_plain, mk.meta(), &ctx), RAD_OK);
+    CHECK_EQ(count_op(b_plain, "router_sigmoid_group_topk_scatter"), 0);
+    auto dec_p = kit(b_plain, { 1 }, {});
+    auto v_plain = run_passes(b_plain, bailing_hybrid::step, { dec_p.get() }, 0, 1);
+    CHECK_PASSES(b_plain, v_plain);
+    CHECK_EQ(count_in(b_plain, v_plain, "router_sigmoid_group_topk_scatter"), 0);
+    CHECK_EQ(count_in(b_plain, v_plain, "router_sigmoid_group_topk"), 23);
+    CHECK_EQ(count_in(b_plain, v_plain, "moe_scatter") +
+             count_in(b_plain, v_plain, "moe_scatter_inv"), 23);
+}
+
 RAD_TEST_MAIN()

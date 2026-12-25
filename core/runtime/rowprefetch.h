@@ -43,6 +43,7 @@
  * --row-prefetch off (CtxDesc::row_prefetch) turns it off, for an A/B of the gather's cost.
  */
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -82,7 +83,16 @@ using PageRun = std::pair<uintptr_t, uintptr_t>;
 struct RowPrefetchScratch {
     std::vector<PageRun> runs;
     size_t               cap = 0;
-    void reserve(size_t n) { runs.reserve(n); cap = n; }
+    /* A large synchronous gather can span many flushes. Remember recent row ids across
+     * flushes within that call only, so repeated n-grams need no more sorting or hints.
+     * The cancellable worker keeps flushing at the original cadence to observe stop_. */
+    static constexpr unsigned kRecentBits = 14;   /* 128 KiB per enabled context */
+    std::vector<int64_t> recent;
+    void reserve(size_t n, bool remember = false) {
+        runs.reserve(n);
+        cap = n;
+        recent.resize(remember ? (1u << kRecentBits) : 0);
+    }
 };
 
 /* Rows [0, m) of `ids` (I32, U32, I64 or I16; any strides), read through `rp` against the bound
@@ -188,11 +198,21 @@ int64_t row_page_runs_range(const RowPrefetch& rp, const RadTensor& ids, int64_t
         s->runs.clear();
     };
     const size_t cap = s->cap ? s->cap : 1024;
+    const bool remember = !s->recent.empty() && (uint64_t)(i1 - i0) > cap / (unsigned)rp.n;
+    if (remember) std::fill(s->recent.begin(), s->recent.end(), -1);
     for (int64_t i = i0; i < i1 && go; ++i) {
         int64_t id;
         row_id_at(ids, i, &id);
         id -= rp.voff;
         if (id < 0 || id >= rp.rows) continue;
+        if (remember) {
+            /* All planes and their addresses are fixed during this walk. Only a full id
+             * match skips a row. A collision can at worst repeat its hint later. */
+            const uint64_t h = (uint64_t)id * 0x9e3779b97f4a7c15ULL;
+            auto& prior = s->recent[h >> (64 - RowPrefetchScratch::kRecentBits)];
+            if (prior == id) continue;
+            prior = id;
+        }
         for (int k = 0; k < rp.n; ++k) {
             const uint8_t* base = (const uint8_t*)t[rp.opd[k]].data;
             if (!base || rp.row_bytes[k] <= 0) continue;

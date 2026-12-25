@@ -42,6 +42,10 @@ int zip_entries(const uint8_t* b, uint64_t n, std::unordered_map<std::string, En
             eocd = (int64_t)at;
             break;
         }
+    /* torch.save before torch 1.6 wrote pickles back to back, the first a protocol-2 long. */
+    if (eocd < 0 && b[0] == 0x80 && b[1] == 0x02 && b[2] == 0x8a)
+        return no("a torch.save from before torch 1.6, which is read only as a zip archive: load "
+                  "it with torch and save it again, or as safetensors");
     if (eocd < 0) return no("no zip end-of-central-directory record");
     if (u16(b + eocd + 4) != 0 || u16(b + eocd + 6) != 0) return no("a multi-disk zip archive");
     uint64_t count = u16(b + eocd + 10), cd_size = u32(b + eocd + 12), cd_off = u32(b + eocd + 16);
@@ -584,6 +588,11 @@ int TorchZipFile::open(const std::string& path, std::string* why) {
         *why = std::strerror(errno);
         close();
         return RAD_E_IO;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        *why = "not a regular file";
+        close();
+        return RAD_E_FORMAT;
     }
     bytes_ = (uint64_t)st.st_size;
     void* m = bytes_ ? ::mmap(nullptr, (size_t)bytes_, PROT_READ, MAP_PRIVATE, fd_, 0) : MAP_FAILED;

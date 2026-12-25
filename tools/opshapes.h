@@ -45,9 +45,10 @@ struct OpdShape {
      * non-positive, so every GDN decay factor e^{g_i - g_j} (j <= i) is <= 1. With normals the
      * oracle overflows. fill_chunk is the chunk width where the cumsum resets (RAD_GDN_CHUNK).
      * FillSampleParams writes sampler rows (RAD_FILL_SAMPLE_PARAMS); for it fill_chunk is the
-     * history width and idx_max the bitmask's row count. */
+     * history width and idx_max the bitmask's row count. FillKvScales is a cache whose rows end
+     * in their own f16 scales (RAD_FILL_KV_SCALES). */
     enum Fill { FillNormal = 0, FillSigmoid, FillGateCumsum, FillTriLower, FillUnitRow,
-                FillSampleParams };
+                FillSampleParams, FillKvScales };
     int                  fill = FillNormal;
     int64_t              fill_chunk = 0;
     /* An optional operand this case does not pass; it is a null RadTensor (rad_abi.h), and the

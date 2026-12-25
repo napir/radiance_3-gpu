@@ -3194,6 +3194,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             d.duration_dtype = RAD_BF16;
         }
         RAD_ARCH_TRY(rad_declare_video_generator(b, &d));
+        /* The distilled release on its rungs without guidance; the base around its 30 at 3. */
+        if (distilled) RAD_ARCH_TRY(rad_gen_recommend(b, d.default_steps, d.default_steps, 1.0, 1.0));
+        else RAD_ARCH_TRY(rad_gen_recommend(b, 20, 40, 2.5, 4.0));
     }
     rad_note(b, "LTX-2.5%s: Gemma 4 text encoder %lld layers of %lld, connectors %zu + %zu blocks, "
                 "DiT %lld blocks (video %lld, audio %lld), %s linears; VAE %s, audio VAE + vocoder + "

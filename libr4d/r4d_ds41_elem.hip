@@ -27,6 +27,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -43,6 +44,11 @@ namespace {
  * waits are r4d_chain_wait_vec where tests/chain_scalar_audit.py finds no scalar load behind it. */
 bool ds_chain(const RadArgs* a, long rows) {
     return r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows);
+}
+
+bool pf_small_on() {
+    const char* v = std::getenv("RADIANCE_DS41_PF_SMALL");
+    return !(v && v[0] == '0' && v[1] == '\0');
 }
 
 /* ==================================================================== libref's scalar rules */
@@ -1116,7 +1122,8 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
     if (scratch && scratch_bytes >= need) {
         float* part = (float*)scratch;
         // Rows a wave keeps (its sums' registers), and the fastest split per height on gfx1201
-        // (n 5120, hc 4): one row up to 8, four rows 4 steps up to 24, then eight.
+        // (n 5120, hc 4): one row up to 8, four rows 4 steps up to 24, then eight (measured faster
+        // on gfx1201 silicon at rows=4096/8192 than LDS staging because L2 serves h at 3x occupancy).
         constexpr int RB = HC <= 4 ? 8 : HC <= 6 ? 4 : 2, RM = RB < 4 ? RB : 4;
 #define MIX_SPLIT(RS, TS)                                                                          \
     R4D_CH_EMIT(chain, stream, (mix_split_kernel<HC, RS, 8, TS, CH>),                              \
@@ -1124,8 +1131,8 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
                 (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,                 \
                 (long)fn.stride[0], part, o.width, (int)chunks, rows)
         const int rc = rows <= 8 ? MIX_SPLIT(1, kMixSteps)
-                       : rows <= 24 ? MIX_SPLIT(RM, 4)
-                                    : MIX_SPLIT(RB, 4);
+                     : rows <= 24 ? MIX_SPLIT(RM, 4)
+                                  : MIX_SPLIT(RB, 4);
 #undef MIX_SPLIT
         if (rc < 0) return rc;
         return R4D_CH_EMIT(chain, stream, (mix_finish_kernel<HC, CH>), dim3(fin), dim3(128), 0,
@@ -1423,7 +1430,7 @@ int entry_store_body(const RadArgs* a, RadStream stream) {
  * to the lower expert as libref's strict `>` scan takes them. A NaN or -inf rank is never taken.
  * The weights' sum runs in round order. */
 
-enum { kSigmoid = 0, kSqrtSoftplus = 1, kSoftmax = 2 };
+enum { kSigmoid = 0, kSqrtSoftplus = 1, kSoftmax = 2, kSigmoidLogit = 3 };
 
 __device__ __forceinline__ unsigned long long ds_rank_key(float rank, int e) {
     uint32_t u = __float_as_uint(rank);
@@ -1487,7 +1494,11 @@ __device__ __forceinline__ void router_scored_run(DS_ROUTER_SCORED_PARAMS) {
                     den += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(p[i]), l));
 #pragma unroll
         for (int i = 0; i < OWN; ++i) p[i] = p[i] / den;
-    } else if (SCORE == kSigmoid) {
+    } else if (SCORE == kSigmoid || SCORE == kSigmoidLogit) {
+        if constexpr (SCORE == kSigmoidLogit) {
+#pragma unroll
+            for (int i = 0; i < OWN; ++i) bv[i] += p[i];
+        }
         float t[OWN];
 #pragma unroll
         for (int i = 0; i < OWN; ++i) t[i] = -p[i];
@@ -1507,7 +1518,8 @@ __device__ __forceinline__ void router_scored_run(DS_ROUTER_SCORED_PARAMS) {
 #pragma unroll
     for (int i = 0; i < OWN; ++i) {
         const int e = lane + 32 * i;
-        key[i] = e < ne ? ds_rank_key(p[i] + bv[i], e) : 0ull;
+        const float rk = SCORE == kSigmoidLogit ? bv[i] : p[i] + bv[i];
+        key[i] = e < ne ? ds_rank_key(rk, e) : 0ull;
     }
     unsigned long long below = ~0ull, mine = 0;
     for (int j = 0; j < k; ++j) {
@@ -1573,6 +1585,7 @@ int router_scored_body(const RadArgs* a, RadStream stream) {
     if (!sc) return R4D_NO(RAD_E_UNSUPPORTED);
     int score;
     if (!std::strcmp(sc, "sigmoid")) score = kSigmoid;
+    else if (!std::strcmp(sc, "sigmoid_logit")) score = kSigmoidLogit;
     else if (!std::strcmp(sc, "sqrtsoftplus")) score = kSqrtSoftplus;
     else if (!std::strcmp(sc, "softmax")) score = kSoftmax;
     else return R4D_NO(RAD_E_UNSUPPORTED);
@@ -1594,6 +1607,9 @@ int router_scored_body(const RadArgs* a, RadStream stream) {
         case kSigmoid:
             return router_emit<kSigmoid>(stream, lg, bias, nullptr, 0, nullptr, 0, ids, w, (int)ne,
                                          (int)k, norm, factor, ch);
+        case kSigmoidLogit:
+            return router_emit<kSigmoidLogit>(stream, lg, bias, nullptr, 0, nullptr, 0, ids, w,
+                                              (int)ne, (int)k, norm, factor, ch);
         case kSqrtSoftplus:
             return router_emit<kSqrtSoftplus>(stream, lg, bias, nullptr, 0, nullptr, 0, ids, w,
                                               (int)ne, (int)k, norm, factor, ch);
@@ -1646,6 +1662,9 @@ int router_scored_vl_body(const RadArgs* a, RadStream stream) {
         case kSigmoid:
             return router_vl_emit<kSigmoid>(stream, lg, bias, vl, mask, ids, w, (int)ne, (int)k, norm,
                                             factor, ch);
+        case kSigmoidLogit:
+            return router_vl_emit<kSigmoidLogit>(stream, lg, bias, vl, mask, ids, w, (int)ne, (int)k,
+                                                 norm, factor, ch);
         case kSqrtSoftplus:
             return router_vl_emit<kSqrtSoftplus>(stream, lg, bias, vl, mask, ids, w, (int)ne, (int)k,
                                                  norm, factor, ch);
@@ -1670,13 +1689,14 @@ __device__ __forceinline__ void embed_planes_run(DS_EMBED_PLANES_PARAMS) {
             int code;
             if (cdt == RAD_I8) {
                 code = (int)(int8_t)row[i];
-            } else if (cdt == RAD_U8) {
+            } else if (cdt == RAD_U8 || cdt == RAD_F8E4M3) {
                 code = (int)row[i];
             } else {
                 const int u = (row[i >> 1] >> ((i & 1) * 4)) & 15;
                 code = cdt == RAD_I4 ? (u ^ 8) - 8 : u;
             }
-            const float v = table ? ds_ld(tdt, table, code) : (float)code;
+            const float v = table ? ds_ld(tdt, table, code)
+                : cdt == RAD_F8E4M3 ? ds_e4m3((uint32_t)code) : (float)code;
             val = v * ds_ld(sdt, scale, id * sp + (long)(i / G) * ss) * mult;
         }
         x[m * xp + i] = ds_bf16(val);
@@ -1712,9 +1732,11 @@ int embed_planes_body(const RadArgs* a, RadStream stream) {
         sc.shape[1] != E / G)
         return R4D_NO(RAD_E_SHAPE);
     const uint32_t cdt = cd.dtype;
-    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4 : (cdt == RAD_U8 || cdt == RAD_I8) ? 8 : 0;
+    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4
+        : (cdt == RAD_U8 || cdt == RAD_I8 || cdt == RAD_F8E4M3) ? 8 : 0;
     if (!bits) return R4D_NO(RAD_E_DTYPE);
-    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || rad_tensor_numel(&tb) < (int64_t)1 << bits))
+    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || cdt == RAD_F8E4M3 ||
+                rad_tensor_numel(&tb) < (int64_t)1 << bits))
         return R4D_NO(RAD_E_DTYPE);
     if (!float_plane_dt(sc.dtype) || (tab && !table_dt(tb.dtype)) || tok.dtype != RAD_I32 ||
         x.dtype != RAD_BF16)
@@ -1921,6 +1943,76 @@ __global__ __launch_bounds__(256) void rope_rt_kernel(uint16_t* x, long xp, int 
         a = a == a ? a : 0.0f;
         const float amax = r4d_xor_max<B>(a);
         if (in) row[col] = ds_bf16(roundtrip(v, block_scale(amax, fmt, sc), fmt));
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+/* Prefill fast path for rope_rows_roundtrip at block 32: one thread handles 8 adjacent bf16
+ * columns (one 16-byte load/store), so each gptj pair is local and a 32-column quantization group
+ * is four consecutive lanes. Every element's rope and rounding arithmetic is the old kernel's, in
+ * the same order; the max over 32 nonnegative finite values is bitwise independent of reduction
+ * tree order (fmaxf is exact and the inputs are normalized non-NaN), so the 4-lane local max over
+ * 8 values each gives the same scale bits as the old 32-lane xor tree. */
+template <class CH>
+__global__ __launch_bounds__(256) void rope_rt_vec_kernel(uint16_t* x, long xp, int n, long rows,
+                                                          FzRope r, int fmt, int sc) {
+    if (CH::on) r4d_chain_wait();
+    const long tid = (long)blockIdx.x * 256 + threadIdx.x;
+    const long col0 = tid * 8;
+    const bool in = col0 < n;
+    const int hh = (int)(col0 / r.hd), d0 = (int)(col0 - (long)hh * r.hd - r.off);
+    const bool rot = in && d0 >= 0 && d0 < 2 * r.half;
+    for (long g = blockIdx.y; g * 8 < rows; g += gridDim.y) {
+        const long m0 = g * 8;
+#pragma unroll 1
+        for (int rr = 0; rr < 8; ++rr) {
+            const long m = m0 + rr;
+            if (m >= rows) break;
+            uint16_t* row = x + m * xp;
+            const long p = r.pos[m * r.ps];
+            if (in) {
+                const uint4 raw = *reinterpret_cast<const uint4*>(row + col0);
+                const uint16_t h[8] = {
+                    (uint16_t)(raw.x & 0xffffu), (uint16_t)(raw.x >> 16),
+                    (uint16_t)(raw.y & 0xffffu), (uint16_t)(raw.y >> 16),
+                    (uint16_t)(raw.z & 0xffffu), (uint16_t)(raw.z >> 16),
+                    (uint16_t)(raw.w & 0xffffu), (uint16_t)(raw.w >> 16)};
+                float v[8];
+                if (rot && p >= 0 && p < r.tab_rows) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int i = (d0 >> 1) + j;
+                        const float c = r.cs[p * r.cp + (long)i * r.cst];
+                        const float sn = r.sign * r.cs[p * r.cp + (long)(r.half + i) * r.cst];
+                        const float va = ds_bf(h[2 * j]), vb = ds_bf(h[2 * j + 1]);
+                        v[2 * j] = ds_bf(ds_bf16(va * c - vb * sn));
+                        v[2 * j + 1] = ds_bf(ds_bf16(va * sn + vb * c));
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) v[j] = ds_bf(h[j]);
+                }
+                float amax = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float a = fabsf(v[j]);
+                    a = a == a ? a : 0.0f;
+                    amax = j == 0 ? a : fmaxf(amax, a);
+                }
+                amax = fmaxf(amax, r4d_xor_lane<1>(amax));
+                amax = fmaxf(amax, r4d_xor_lane<2>(amax));
+                const float scale = block_scale(amax, fmt, sc);
+                uint16_t o[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) o[j] = ds_bf16(roundtrip(v[j], scale, fmt));
+                uint4 out;
+                out.x = (uint32_t)o[0] | ((uint32_t)o[1] << 16);
+                out.y = (uint32_t)o[2] | ((uint32_t)o[3] << 16);
+                out.z = (uint32_t)o[4] | ((uint32_t)o[5] << 16);
+                out.w = (uint32_t)o[6] | ((uint32_t)o[7] << 16);
+                *reinterpret_cast<uint4*>(row + col0) = out;
+            }
+        }
     }
     if (CH::on) r4d_chain_done();
 }
@@ -2241,10 +2333,17 @@ int rope_rt_body(const RadArgs* a, RadStream stream) {
         q.n_p = a->n_p + 1;
         return quant_rt_body(&q, stream);
     }
-    const dim3 grid((unsigned)((n + 255) / 256), grid_rows(M));
     uint16_t* xd = (uint16_t*)x.data;
     const long xp = (long)x.stride[0];
     const bool chain = ds_chain(a, M);
+    if (pf_small_on() && M >= 64 && block == 32 && (n % 2048) == 0 && (r.hd % 8) == 0 &&
+        (r.off % 8) == 0 && ((2 * r.half) % 8) == 0 && (xp % 8) == 0 &&
+        (((uintptr_t)xd) & 15) == 0) {
+        const dim3 vg((unsigned)((n + 2047) / 2048), grid_rows((M + 7) / 8));
+        return R4D_CH_EMIT(chain, stream, (rope_rt_vec_kernel<CH>), vg, dim3(256), 0, xd, xp,
+                           (int)n, M, r, fmt, sc);
+    }
+    const dim3 grid((unsigned)((n + 255) / 256), grid_rows(M));
 #define FZ_RRT(B)                                                                                  \
     case B:                                                                                        \
         return R4D_CH_EMIT(chain, stream, (rope_rt_kernel<B, CH>), grid, dim3(256), 0, xd, xp,     \

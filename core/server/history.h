@@ -42,7 +42,7 @@ public:
     void fleet_sample(const json& fleet, double t, std::string body = std::string());
     /* A page asked for a body within the last `seconds`. */
     bool watched(double seconds) const;
-    /* A model that is not open right now: its history stays, its live object goes. */
+    /* A model that is not open right now: its history stays for kKeepS, its live object goes. */
     void model_closed(const std::string& id);
     /* A model the process no longer serves. */
     void forget(const std::string& id);
@@ -67,11 +67,15 @@ public:
     static Row fleet_row(const json& fleet);
 
 private:
-    /* A ring of rows in columns. */
+    /* A ring of rows in columns, grown on demand up to kRows. */
     struct Series {
-        std::vector<double> t;
-        std::map<std::string, std::vector<float>> c;
-        size_t head = 0, n = 0;
+        struct Col {
+            std::vector<float> v;
+            double             last = 0;   /* newest sample time that wrote a finite value */
+        };
+        std::vector<double>        t;
+        std::map<std::string, Col> c;
+        size_t                     head = 0;
         void push(double at, const Row& row);
         void write(json& out, double since) const;
     };
@@ -79,6 +83,7 @@ private:
         Series series;
         json   prev;                 /* the last /stats object */
         double prev_t = 0;
+        bool   closed = false;
         /* Requests seen and not yet finished, by id, and the finished ones, oldest first. */
         std::map<std::string, json> live;
         std::set<std::string>       done;

@@ -89,23 +89,51 @@ __global__ __launch_bounds__(256) void xp_logits(const uint16_t* __restrict__ h,
 }
 #pragma clang diagnostic pop
 
+/* logits[r, e] = h[r, :] . w[e, :] for an f32 router (the sigmoid routers declare theirs f32): one
+ * 32-lane group an expert, eight experts a block, the weight row read once as float4 and every row
+ * of h (bf16, at most kXpMaxRows, cached) against it. */
+__global__ __launch_bounds__(256) void xp_logits_f32(const uint16_t* __restrict__ h,
+                                                     const float* __restrict__ w, float* __restrict__ lg,
+                                                     uint32_t rows, uint32_t n_embd, uint32_t ne) {
+    const uint32_t lane = threadIdx.x % 32u, e = blockIdx.x * 8u + threadIdx.x / 32u;
+    if (e >= ne) return;
+    float acc[rad::kXpMaxRows];
+#pragma unroll
+    for (int r = 0; r < rad::kXpMaxRows; ++r) acc[r] = 0.f;
+    const float4* wr = (const float4*)(w + (size_t)e * n_embd);
+    for (uint32_t i = lane; i < n_embd / 4u; i += 32u) {
+        const float4 wv = wr[i];
+        for (uint32_t r = 0; r < rows; ++r) {
+            const uint2 hv = ((const uint2*)(h + (size_t)r * n_embd))[i];
+            acc[r] += wv.x * xp_bf(hv.x & 0xffffu) + wv.y * xp_bf(hv.x >> 16) +
+                      wv.z * xp_bf(hv.y & 0xffffu) + wv.w * xp_bf(hv.y >> 16);
+        }
+    }
+    for (uint32_t r = 0; r < rows; ++r) {
+        float v = acc[r];
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+        if (lane == 0) lg[(size_t)r * ne + e] = v;
+    }
+}
+
 /* One block. Counts whether the step routed the group's previous records, takes each row's top-k
- * with softmax probabilities, keeps distinct experts whose entries all sit in one pinned pool slot,
- * scores each by its highest probability (x1.5 if the previous pass routed it at this layer), and
- * writes the kXpSlots best as jobs, then the mailbox number. xp_step has already restored the
- * previous records' entries. */
+ * with softmax probabilities, keeps distinct experts whose entries sit in one pinned pool slot
+ * (xp_unit_slot), scores each by its highest probability (x1.5 if the previous pass routed it at
+ * this layer), and writes the kXpSlots best as jobs, then the mailbox number. xp_step has already
+ * restored the previous records' entries. */
 constexpr float kXpPrevBoost = 0.5f;
 __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uint32_t rows, uint32_t ne,
                                                uint32_t k, void** const* __restrict__ map,
                                                const int32_t* __restrict__ place,
                                                const int32_t* __restrict__ cnt, rad::XpPools pools,
                                                uint64_t ring, uint64_t rs, rad::XpRec* rec, int32_t* nrec,
-                                               rad::XpBox* box, uint32_t seq, rad::XpStats* stats) {
+                                               rad::XpBox* box, uint32_t seq, rad::XpStats* stats,
+                                               int sig, const float* __restrict__ bias) {
     constexpr int NC = rad::kXpMaxRows * rad::kXpMaxK;
     __shared__ int      s_e[NC];
     __shared__ float    s_pr[NC];
     __shared__ int      s_pool[NC];
-    __shared__ uint64_t s_p[NC];
+    __shared__ uint64_t s_p[NC];       /* the start of the candidate's pool slot */
     __shared__ float    s_sc[NC];      /* the candidate's score, or -1 */
     __shared__ int      s_sel[rad::kXpSlots];
     __shared__ int      s_n;
@@ -129,6 +157,8 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
         for (uint32_t i = 0; i < 16; ++i) {
             const uint32_t e = lane + i * warpSize;
             v[i] = e < ne ? lg[(size_t)r * ne + e] : -INFINITY;
+            /* A sigmoid router selects by sigmoid + its correction bias (the bias for selection only). */
+            if (sig && e < ne) v[i] = 1.f / (1.f + __expf(-v[i])) + (bias ? bias[e] : 0.f);
             m = fmaxf(m, v[i]);
         }
         for (int o = warpSize / 2; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o));
@@ -152,7 +182,7 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
             }
             if (lane == 0) {
                 s_e[j * rows + r] = re;
-                s_pr[j * rows + r] = __expf(rv - m) / sum;
+                s_pr[j * rows + r] = sig ? rv - (bias && re < (int)ne ? bias[re] : 0.f) : __expf(rv - m) / sum;
             }
 #pragma unroll
             for (int i = 0; i < 16; ++i)
@@ -167,27 +197,11 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
         s_pool[o] = -1;
         s_p[o] = 0;
         if (e >= 0 && (uint32_t)e < ne) {
-            void** ent = map[(size_t)e * rad::kXpParts];
-            if (ent) {
-                const uint64_t p = (uint64_t)*(void* volatile*)ent;
-                s_p[o] = p;
-                int pi = -1;
-                for (int i = 0; i < pools.n; ++i)
-                    if (p >= pools.lo[i] && p < pools.hi[i]) { pi = i; break; }
-                /* All entries of the unit must sit in one pool slot: the mover patches tables one
-                 * at a time, so skip a unit caught between two of its patches. */
-                if (pi >= 0) {
-                    const uint64_t lo = pools.lo[pi], st = pools.stride[pi];
-                    const uint64_t base = lo + ((p - lo) / st) * st;
-                    for (int q = 1; q < rad::kXpParts && pi >= 0; ++q) {
-                        void** eq = map[(size_t)e * rad::kXpParts + q];
-                        if (!eq) continue;
-                        const uint64_t v = (uint64_t)*(void* volatile*)eq;
-                        if (v < base || v >= base + st) pi = -1;
-                    }
-                }
-                s_pool[o] = pi;
-            }
+            /* The unit's entries must sit in one pool slot: the mover patches tables one at a
+             * time, so skip a unit caught between two of its patches. */
+            uint64_t base = 0;
+            s_pool[o] = rad::xp_unit_slot(map + (size_t)e * rad::kXpEnts, pools, &base);
+            s_p[o] = base;
         }
     }
     __syncthreads();
@@ -222,10 +236,9 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
     }
     __syncthreads();
     const int n = s_n;
-    for (int t = (int)tid; t < n * rad::kXpParts; t += (int)blockDim.x) {
-        const int j = t / rad::kXpParts, q = t % rad::kXpParts, o = s_sel[j], e = s_e[o], pi = s_pool[o];
-        const uint64_t lo = pools.lo[pi], st = pools.stride[pi];
-        const uint64_t base = lo + ((s_p[o] - lo) / st) * st;
+    for (int t = (int)tid; t < n * rad::kXpEnts; t += (int)blockDim.x) {
+        const int j = t / rad::kXpEnts, q = t % rad::kXpEnts, o = s_sel[j], e = s_e[o], pi = s_pool[o];
+        const uint64_t st = pools.stride[pi], base = s_p[o];
         const uint64_t dst = ring + (uint64_t)j * rs;
         if (q == 0) {
             /* System-scope stores write through to host memory, so the tag needs only their
@@ -237,10 +250,13 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
             rec[j].cnt = cnt;
             rec[j].place = place ? place[e] : -1;
         }
-        void** ent = map[(size_t)e * rad::kXpParts + q];
-        rec[j].ent[q] = ent;
-        if (ent) {
-            const uint64_t old = (uint64_t)*(void* volatile*)ent;
+        /* Only an entry that names the slot is redirected; another table's entry of the same weight
+         * that names something else (its op not issued since a move, or ever) is left as it is. */
+        void** ent = map[(size_t)e * rad::kXpEnts + q];
+        const uint64_t old = ent ? (uint64_t)*(void* volatile*)ent : 0;
+        const bool in = ent && rad::xp_in_slot(old, base, st);
+        rec[j].ent[q] = in ? ent : nullptr;
+        if (in) {
             rec[j].oldv[q] = (void*)old;
             rec[j].newv[q] = (void*)(dst + (old - base));
         }
@@ -267,18 +283,19 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
 __global__ __launch_bounds__(128) void xp_step(const rad::XpRec* __restrict__ rrec, const int32_t* __restrict__ rn,
                                                const rad::XpRec* __restrict__ prec, const int32_t* __restrict__ pn,
                                                const uint32_t* done, uint32_t seq) {
+    static_assert(rad::kXpSlots * rad::kXpEnts <= 128, "one thread an entry of a group's records");
     const int t = (int)threadIdx.x;
-    if (rrec && t < *rn * rad::kXpParts) {
-        const rad::XpRec& r = rrec[t / rad::kXpParts];
-        const int q = t % rad::kXpParts;
+    if (rrec && t < *rn * rad::kXpEnts) {
+        const rad::XpRec& r = rrec[t / rad::kXpEnts];
+        const int q = t % rad::kXpEnts;
         if (r.ent[q])
             atomicCAS((unsigned long long*)r.ent[q], (unsigned long long)r.newv[q], (unsigned long long)r.oldv[q]);
     }
     if (!prec) return;
     if (__hip_atomic_load((uint32_t*)done, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != seq) return;
-    if (t >= *pn * rad::kXpParts) return;
-    const rad::XpRec& r = prec[t / rad::kXpParts];
-    const int q = t % rad::kXpParts;
+    if (t >= *pn * rad::kXpEnts) return;
+    const rad::XpRec& r = prec[t / rad::kXpEnts];
+    const int q = t % rad::kXpEnts;
     if (r.ent[q])
         atomicCAS((unsigned long long*)r.ent[q], (unsigned long long)r.oldv[q], (unsigned long long)r.newv[q]);
 }
@@ -293,14 +310,22 @@ extern "C" int rad_xp_logits_launch(const uint16_t* h, const uint16_t* w, float*
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
+extern "C" int rad_xp_logits_f32_launch(const uint16_t* h, const float* w, float* logits, uint32_t rows,
+                                        uint32_t n_embd, uint32_t ne, void* stream) {
+    if (rows == 0 || rows > (uint32_t)rad::kXpMaxRows || n_embd % 4u) return -1;
+    hipLaunchKernelGGL(xp_logits_f32, dim3((ne + 7u) / 8u), dim3(256), 0, (hipStream_t)stream, h, w, logits,
+                       rows, n_embd, ne);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
 extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t ne, uint32_t k,
                                   void** const* map, const int32_t* place, const int32_t* cnt,
                                   rad::XpPools pools, uint64_t ring, uint64_t ring_stride, rad::XpRec* rec,
                                   int32_t* nrec, rad::XpBox* box, uint32_t seq, rad::XpStats* stats,
-                                  void* stream) {
+                                  int sig, const float* bias, void* stream) {
     if (k == 0 || k > (uint32_t)rad::kXpMaxK || ne > (uint32_t)rad::kXpMaxNe) return -1;
     hipLaunchKernelGGL(xp_plan, dim3(1), dim3(256), 0, (hipStream_t)stream, logits, rows, ne, k, map, place,
-                       cnt, pools, ring, ring_stride, rec, nrec, box, seq, stats);
+                       cnt, pools, ring, ring_stride, rec, nrec, box, seq, stats, sig, bias);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 

@@ -147,14 +147,15 @@ static inline void gate_bf16(const float* gv, const float* uv, float* out, int64
  * be short), and v itself into `ob` when given. `codes` holds n floats. An int8 `q` takes
  * quant_act_i8g's codes (libref/ref_quant.cpp: fp8_row). */
 static inline void fp8_emit(const float* v, float* codes, int64_t n, int64_t g, const RadTensor* q,
-                            const RadTensor* s, const RadTensor* ob, int64_t r) {
+                            const RadTensor* s, const RadTensor* ob, int64_t r,
+                            bool ue8m0 = false) {
     if (ob) out_row(ob, rowoff(ob, r, n), n, v);
     const int64_t ngrp = (n + g - 1) / g;
     const float top = q->dtype == RAD_I8 ? 127.0f : 448.0f;
     for (int64_t gi = 0; gi < ngrp; ++gi) {
         const int64_t k0 = gi * g, k1 = (k0 + g < n) ? k0 + g : n;
         float sc;
-        fp8_group(v, codes, k0, k1, &sc, top);
+        fp8_group(v, codes, k0, k1, &sc, top, ue8m0);
         stt(s, rowoff(s, r, ngrp) + gi * laststride(s), sc);
     }
     out_row(q, rowoff(q, r, n), n, codes);

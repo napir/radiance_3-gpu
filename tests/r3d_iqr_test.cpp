@@ -1,5 +1,6 @@
 #include "rad_test.h"
 #include "r3d_iqr.h"
+#include "r3dh_hsimd.h"
 #include "rad_plugin.h"
 #include "rad_encoding.h"
 
@@ -16,6 +17,7 @@ extern "C" int r3dh_rad_relayout_iqr(const RadParam*, int, int, const RadEncodin
 extern "C" int r3dh_rad_unrelayout_iqr(const RadParam*, int, int, const RadEncoding*,
                                       const int*, const void*, int64_t, const RadTensor*, int);
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -333,6 +335,33 @@ TEST(r3d_iqr_layout_roundtrip_and_strict_rejection) {
 
 TEST(r3dh_iqr_layout_roundtrip_and_strict_rejection) {
     run_row_scale_roundtrip(kR3dhOps);
+}
+
+TEST(r3dh_hsimd_trellis_levels_agree) {
+    const int top = r3dh_hsimd::detect_level();
+    for (int bits = 2; bits <= 7; ++bits) {
+        for (int64_t units : {1ll, 2ll, 3ll}) {
+            const int64_t row_bytes = units * 16 * bits;
+            const int64_t output_bytes = units * 256 * bits;
+            std::vector<uint8_t> rows(static_cast<size_t>(16 * row_bytes));
+            uint32_t state = 0x91e10da5u ^ static_cast<uint32_t>(bits * 97 + units);
+            for (uint8_t& value : rows) {
+                state = state * 1664525u + 1013904223u;
+                value = static_cast<uint8_t>(state >> 24);
+            }
+            std::vector<uint8_t> want(static_cast<size_t>(output_bytes));
+            std::vector<uint8_t> got(static_cast<size_t>(output_bytes));
+            REQUIRE_EQ(r3dh_hsimd::force_level(0), 0);
+            r3dh_hsimd::iqr_trellis_tile(rows.data(), row_bytes, bits, units, want.data());
+            for (int level = 1; level <= top; ++level) {
+                REQUIRE_EQ(r3dh_hsimd::force_level(level), level);
+                std::fill(got.begin(), got.end(), 0xA5);
+                r3dh_hsimd::iqr_trellis_tile(rows.data(), row_bytes, bits, units, got.data());
+                REQUIRE_EQ(std::memcmp(got.data(), want.data(), want.size()), 0);
+            }
+        }
+    }
+    r3dh_hsimd::force_level(top);
 }
 
 RAD_TEST_MAIN()

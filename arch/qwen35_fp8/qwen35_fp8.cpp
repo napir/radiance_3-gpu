@@ -231,6 +231,13 @@ struct Model {
     rad_op   op_tap = 0;
 
     rad_weight w_tok = 0, w_out_norm = 0, w_lm_head = 0;
+    /* Matilda Quokka 1's relay, x = W x + b in f32 after layer `relay_layer` (-1: none): the
+     * product in f32, rounded to bf16, the f32 bias added and rounded again. Each rank holds the
+     * whole map. */
+    int64_t    relay_layer = -1;
+    rad_weight w_relay = 0, w_relay_b = 0;
+    rad_buf    b_relay = 0;
+    rad_op     op_relay = 0, op_relay_cast = 0, op_relay_bias = 0;
     /* A vocabulary-weighted head (logits_gemm_vocab): its width classes' codes, scales and rows'
      * vocabulary ids, and this rank's rows of each. */
     enum { MAX_VCLS = 4 };
@@ -395,6 +402,44 @@ struct TrunkOptions {
     bool layer_types_schedule = false;
 };
 
+/* The relay's weights and ops, declared after its layer so its buffer lives between the layers. */
+static int declare_relay(RadBuilder* b, Model& m) {
+    const Geom& g = m.g;
+    Names& nm = m.nm;
+    RAD_ARCH_TRY(map_copy(b, nm.f("relay.weight"), nm.ckpt("model.language_model.relay.weight")));
+    RAD_ARCH_TRY(map_copy(b, nm.f("relay.bias"), nm.ckpt("model.language_model.relay.bias")));
+    m.w_relay   = decl_w(b, nm.f("relay.weight"), RAD_F32, {g.n_embd, g.n_embd},
+                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+    m.w_relay_b = decl_w(b, nm.f("relay.bias"), RAD_F32, {g.n_embd}, RAD_ACCESS_PER_TOKEN,
+                         RAD_SHARD_NONE, grp_model());
+    m.b_relay   = decl_b(b, nm.f("relay"), RAD_F32, {g.max_tok, g.n_embd});
+    m.op_relay  = rw(b, RAD_OP(b, "gemm_nt_f32",
+                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", g.n_embd),
+                                    RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype),
+                                    RAD_STR("w_dtype", "f32")),
+                         RAD_WEIGHTS(m.w_relay)),
+                     {m.b_x}, {m.b_relay});
+    m.op_relay_cast = cast_op(b, g.max_tok, g.n_embd, "f32", g.dtype, m.b_relay, m.b_x);
+    m.op_relay_bias = rw(b, RAD_OP(b, "table_add",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                         RAD_INT("L", 1), RAD_STR("dtype", g.dtype)),
+                              RAD_WEIGHTS(m.w_relay_b)),
+                          {m.b_x}, {m.b_x});
+    if (!m.w_relay || !m.w_relay_b || !m.b_relay || !m.op_relay || !m.op_relay_cast ||
+        !m.op_relay_bias)
+        return RAD_E_INVAL;
+    rad_note(b, "relay: an f32 affine map of the residual stream after layer %lld",
+             (long long)m.relay_layer);
+    return RAD_OK;
+}
+
+static void step_relay(RadCtx* c, const Model& m, int64_t li, int64_t T) {
+    if (li != m.relay_layer) return;
+    RAD_ISSUE(c, m.op_relay, brows(m.b_x, T), RAD_W(m.w_relay), brows(m.b_relay, T));
+    RAD_ISSUE(c, m.op_relay_cast, brows(m.b_relay, T), brows(m.b_x, T));
+    RAD_ISSUE(c, m.op_relay_bias, brows(m.b_x, T), RAD_W(m.w_relay_b), brows(m.b_x, T));
+}
+
 static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                          const TrunkOptions& opt) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
@@ -459,6 +504,12 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
      * `model.language_model.layers.N` and its MTP block separately under `mtp.`; subtracting it
      * would drop full-attention layer 63 and silently run a trunk one layer short. */
     m.n_main = g.n_layer;
+    m.relay_layer = rad_meta_geti(meta, "relay_after_layer", -1);
+    if (m.relay_layer >= m.n_main) {
+        fprintf(stderr, "radiance: qwen35: relay_after_layer %lld is past the %lld layers\n",
+                (long long)m.relay_layer, (long long)m.n_main);
+        return RAD_E_INVAL;
+    }
 #if !QWEN35_BF16
     const bool calib_requested = ctx->calib_dir && *ctx->calib_dir;
     const bool calib_mtp_layer = QWEN35_W8A8 && !QWEN35_MOE && calib_requested && nextn > 0 &&
@@ -803,19 +854,14 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
                  * layer's own LinearQ (which then maps it once): a recipe keeps it at a 128
                  * where a rank's share of its width is not whole 256s. */
                 LinearQ& sd = m.layers[0].mlp.sh_down;
-                /* MoeQ takes the plain BF16 view of this projection only when a runtime
-                 * adapter targets it, and its own probe is skipped once this one has mapped
-                 * the weight. Make the same choice here, before the first probe: the probe's
-                 * result also decides whether the gate writes the BF16 activation the view
-                 * reads. */
+                /* MoeQ's own probe is skipped once this one has mapped the weight. */
                 const std::string sd_src =
                     nm.ckpt("model.language_model.layers.0.mlp.shared_expert.down_proj.weight");
-                sd.plain_bf16_view = rad_lora_source_targeted(b, sd_src.c_str());
                 RAD_ARCH_TRY(sd.probe(b, nm, g, nm.f("blk.0.ffn_down_shexp"),
                                       { sd_src.c_str() }));
-                /* The view still reserves a code pair. Keep the weight's own group so a
-                 * group-128 shared shard need not be divisible by the trunk's 256. */
-                const int64_t sg = sd.probed_i8 || sd.viewed ? sd.probed_g8 : m.trunk_g8;
+                /* The weight's own group, so a group-128 shared shard need not be divisible
+                 * by the trunk's 256. */
+                const int64_t sg = sd.probed_i8 ? sd.probed_g8 : m.trunk_g8;
                 RAD_ARCH_TRY(m.a_sff.declare_pair(b, nm, g, "shexp_ffn", mc.n_ff_shared, R, true,
                                                   sg, "gated_had_quant_i8g"));
             } else {
@@ -1023,10 +1069,11 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         lay.full = layer_is_full(m, l, interval) ? 1 : 0;
         lay.attn.bf16_pack = lay.gdn.bf16_pack = lay.mlp.bf16_pack = true;
         /* The drafter's taps and the plugin's whole-`x` layers (TrunkOptions) both end a fold. */
-        int fold_at[Model::MAX_TAPS + 8];
+        int fold_at[Model::MAX_TAPS + 9];
         int n_fold_at = 0;
         for (int t = 0; t < m.n_taps; ++t) fold_at[n_fold_at++] = m.tap_layer[t];
         for (int t = 0; t < opt.n_whole_x; ++t) fold_at[n_fold_at++] = opt.whole_x[t];
+        if (m.relay_layer >= 0) fold_at[n_fold_at++] = (int)m.relay_layer;
         const LayerFold f = fold_ar ? layer_fold(g, l, m.n_main, fold_at, n_fold_at, false)
                                     : LayerFold{};
         lay.attn.bidir = lay.gdn.fresh_state = opt.whole_prompts;
@@ -1088,6 +1135,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
                                      fold_ar ? kArAny : kArNone, fold_ar && f.mlp_ar_out));
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
                                       m.b_proj_on, m.b_x, 1, 0, row_gates));
+        if (l == m.relay_layer) RAD_ARCH_TRY(declare_relay(b, m));
         if (m.calib.records(l)) {
             const std::string L = std::string(pre) + "." + std::to_string(l);
             lay.cs_mlp = (int)m.calib.sites.size();
@@ -1172,23 +1220,14 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
      * serial. The second lane touches the residual stream, the normed input in both forms and the
      * bounds, so those leave the sharing pool (Ctx::lane1_; the drafter taps are copied on the
      * first lane, pipe_taps); the bounds also because no declared op reads them, which would leave
-     * a transient dead before the kernels that take them raw.
-     *
-     * Not on a trunk whose norms write rotated int8 codes (qwen35_w8a8 where libr4d serves the
-     * `_had_quant_i8g` forms, a_h.q8_fed): the boundary norms on the second lane
-     * (NormQuant::step_plain) issue the E4M3 pair only, so such a trunk prefills serially. */
-    if (m.a_h.q8_fed) {
-        if (g.world == 2 && g.max_tok >= kPipeMinRows && ctx->rank == 0)
-            fprintf(stderr, "radiance: qwen35: the pipelined prefill stays off on this trunk: its norms "
-                            "write rotated int8 codes, which the pipeline's boundary norms do not\n");
-    } else {
-        m.pipe_on = g.world == 2 && g.max_tok >= kPipeMinRows && !m.b_proj_on;
-    }
+     * a transient dead before the kernels that take them raw. */
+    m.pipe_on = g.world == 2 && g.max_tok >= kPipeMinRows && !m.b_proj_on &&
+                m.relay_layer < 0;
     if (m.pipe_on) {
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_x));
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.a_h.x));
-        RAD_ARCH_TRY(rad_buf_concurrent(b, m.a_h.q));
-        RAD_ARCH_TRY(rad_buf_concurrent(b, m.a_h.s));
+        if (m.a_h.cq()) RAD_ARCH_TRY(rad_buf_concurrent(b, m.a_h.cq()));
+        if (m.a_h.cs()) RAD_ARCH_TRY(rad_buf_concurrent(b, m.a_h.cs()));
         m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {4});
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_pipe_cu));
     }
@@ -1266,10 +1305,11 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
 #endif
 
         /* The drafter's taps and the plugin's whole-`x` layers (TrunkOptions) both end a fold. */
-        int fold_at[Model::MAX_TAPS + 8];
+        int fold_at[Model::MAX_TAPS + 9];
         int n_fold_at = 0;
         for (int t = 0; t < m.n_taps; ++t) fold_at[n_fold_at++] = m.tap_layer[t];
         for (int t = 0; t < opt.n_whole_x; ++t) fold_at[n_fold_at++] = opt.whole_x[t];
+        if (m.relay_layer >= 0) fold_at[n_fold_at++] = (int)m.relay_layer;
         LayerFold f = layer_fold(g, l, m.n_main, fold_at, n_fold_at, m.op_embed_ar != 0);
         if (m.b_proj_on && ctx->cvec) {
             const bool steered      = HcProject::layer_active(ctx->cvec, l);
@@ -1340,6 +1380,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
                                      f.mlp_ar_in, f.mlp_ar_out));
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
                                       m.b_proj_on, m.b_x, 1, 0, row_gates));
+        if (l == m.relay_layer) RAD_ARCH_TRY(declare_relay(b, m));
 #if !QWEN35_MOE
         if (m.calib.records(l)) {
             /* The codes each int8 GEMM reads, in the domain its weight is stored in (i8_rot). */
@@ -1955,6 +1996,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         l.mlp.step(c, batch);
         if (l.cs_down >= 0) m.calib.tap(c, (size_t)l.cs_down, T);
+        step_relay(c, m, li, T);
         l.proj.step(c, batch, 0, T);
         for (int t = 0; t < m.n_taps; ++t) {
             if (m.tap_layer[t] != (int)li) continue;
@@ -2000,6 +2042,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.cs_down >= 0) m.calib.tap(c, (size_t)l.cs_down, batch->n_tok);
         prefetch_beside(c, l.op_pf_next, l.pf_next_w, pf_h);
         dbg_resid(c, (int)li, "ffn", m.g.n_embd, m.b_x, m.a_h.x);
+        step_relay(c, m, li, batch->n_tok);
         l.proj.step(c, batch, 0, batch->n_tok);
 
         /* The tap, after the layer: the drafter conditions on this layer's output, which the next

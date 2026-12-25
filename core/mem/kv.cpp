@@ -1017,6 +1017,27 @@ int KVManager::grow_for(int32_t g, int64_t blocks, bool* waiting_for_fleet) {
     return free_usable_[(size_t)g] >= blocks ? RAD_OK : RAD_E_FULL;
 }
 
+int KVManager::prereclaim(uint64_t id, int64_t n_tokens) {
+    if (loan_ <= 0) return RAD_OK;
+    const Seq* s = find(id);
+    if (!s || n_tokens <= s->n_tokens) return RAD_OK;
+    for (size_t g = 0; g < plans_.size(); ++g) {
+        const auto& p = plans_[g];
+        if (!p.paged() || !lendable((int32_t)g)) continue;
+        const int64_t first = s->first_block_pos[g] / p.block_size;
+        const int64_t want = s->win[g].set
+            ? window_table_len(p, s->win[g], n_tokens) - first
+            : ceil_div(n_tokens, p.block_size) - first;
+        const int64_t need = want - (int64_t)s->blocks[g].size();
+        if (need <= 0 || need > available_blocks((int32_t)g)) continue;
+        if (need > free_usable_[g]) {
+            const int rc = grow_for((int32_t)g, need);
+            if (rc < 0 && rc != RAD_E_FULL) return rc;
+        }
+    }
+    return RAD_OK;
+}
+
 int64_t KVManager::spare_tokens() {
     int64_t spare = -1;
     for (size_t i = 0; i < plans_.size(); ++i) {

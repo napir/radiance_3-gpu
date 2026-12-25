@@ -8,13 +8,17 @@
  * and composited on white by the conditioning network's; a model may size each copy by its short
  * edge instead. A model with a minimum generation area makes a smaller image on a canvas of that
  * area at its aspect and resizes it back. With a mask, the first picture is repainted where the
- * mask is transparent; the rest is restored exactly after decoding.
+ * mask is transparent; the rest is restored exactly after decoding. `mask_feather` blurs the
+ * mask's edge by that many of the picture's pixels, and the seam is blended over it instead.
+ * `mask_crop` makes only the mask's bounding box (grown by `mask_crop_padding`) at the model's
+ * area and puts it back into the picture at its own size, so pixels outside the box are exact.
  *
  * Extensions, under vLLM-Omni's names: `seed`, `negative_prompt` with `true_cfg_scale`
  * (guidance, in the model card's terms; `guidance_scale` is the same field under diffusers' name),
  * `num_inference_steps`, and `width` / `height` instead of `size`. A fixed-schedule (distilled)
  * model accepts only its own step count. A model whose card guides by default does so with its
- * own negative prompt unless the request names one or turns guidance off.
+ * own negative prompt unless the request names one or turns guidance off. `strength` below 1 on
+ * an edit starts the image from the first picture (masked or not), as ComfyUI's denoise.
  *
  * Refused: `response_format: url`, since no image is stored to serve later; only b64_json.
  *
@@ -57,6 +61,33 @@ namespace {
  * not exactly 255, so this model's own output stays opaque when edited. */
 constexpr uint8_t kTransparentBelow = 128;
 
+/* Per pixel of a mask, how much of it is repainted, 0..255: 255 where its alpha is below
+ * kTransparentBelow, else 0; with `feather`, box-blurred at that radius, so a straight edge fades
+ * linearly over 2 * feather + 1 pixels and a pixel farther than that from the mask stays 0. */
+std::vector<uint8_t> repaint_weights(const mm::FrameRGBA& m, int32_t feather) {
+    std::vector<uint8_t> out((size_t)m.w * m.h);
+    for (size_t i = 0; i < out.size(); ++i)
+        out[i] = m.rgba[i * 4 + 3] < kTransparentBelow ? 255 : 0;
+    if (feather <= 0) return out;
+    std::vector<uint32_t> sum((size_t)std::max(m.w, m.h) + 1);
+    /* One direction: `lines` lines of `n` pixels, `step` apart within a line. The window shrinks
+     * at the picture's edge rather than reading past it. */
+    auto blur = [&](int32_t n, int32_t lines, size_t step, size_t line_step) {
+        for (int32_t l = 0; l < lines; ++l) {
+            uint8_t* p = out.data() + (size_t)l * line_step;
+            for (int32_t i = 0; i < n; ++i) sum[(size_t)i + 1] = sum[(size_t)i] + p[(size_t)i * step];
+            for (int32_t i = 0; i < n; ++i) {
+                const int32_t a = std::max(0, i - feather), b = std::min(n, i + feather + 1);
+                p[(size_t)i * step] = (uint8_t)((sum[(size_t)b] - sum[(size_t)a] +
+                                                 (uint32_t)(b - a) / 2) / (uint32_t)(b - a));
+            }
+        }
+    };
+    blur(m.w, m.h, 1, (size_t)m.w);
+    blur(m.h, m.w, (size_t)m.w, 1);
+    return out;
+}
+
 struct ImgReq {
     bool        edit = false;
     std::string prompt, negative;
@@ -74,16 +105,25 @@ struct ImgReq {
     std::vector<mm::FrameRGBA> images;
     bool        has_mask = false;
     mm::FrameRGBA mask;
+    int64_t     mask_feather = 0;   /* the blur radius, in the first picture's pixels */
+    bool        mask_crop = false;
+    int64_t     mask_crop_padding = 32;
+    /* With mask_crop: the window of the first picture made, and the picture and mask uncut. */
+    struct { int32_t x = 0, y = 0, w = 0, h = 0; } crop;
+    mm::FrameRGBA full, full_mask;
+    double      strength = 1.0;   /* gen::Request::strength */
 };
 
 /* A multipart field's text as the JSON value the same field takes in a JSON body. */
 json form_value(const std::string& key, const std::string& v) {
     static const char* ints[] = { "n", "seed", "num_inference_steps", "partial_images",
-                                  "output_compression", "width", "height", "priority" };
+                                  "output_compression", "width", "height", "priority",
+                                  "mask_feather", "mask_crop_padding" };
     for (const char* k : ints) if (key == k) return form_to_int(v);
-    if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost")
+    if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost" ||
+        key == "strength")
         return form_to_double(v);
-    if (key == "stream" || key == "rebalance") return form_to_bool(v);
+    if (key == "stream" || key == "rebalance" || key == "mask_crop") return form_to_bool(v);
     if ((key == "loras" || key == "lora" || key == "outfill") && !v.empty() &&
         (v[0] == '[' || v[0] == '{')) {
         json j;
@@ -159,18 +199,22 @@ gen::Pixels to_pixels(const mm::FrameRGBA& f, int ch) {
     return p;
 }
 
-/* The centred w x h window of a picture (diffusers' resize_mode "crop" after its resize), or with
- * `top_left` the window at its top-left corner. */
-mm::FrameRGBA crop_centre(const mm::FrameRGBA& f, int32_t w, int32_t h, bool top_left = false) {
+/* The w x h window of a picture at (x0, y0). */
+mm::FrameRGBA crop_at(const mm::FrameRGBA& f, int32_t x0, int32_t y0, int32_t w, int32_t h) {
     mm::FrameRGBA o;
     o.w = w;
     o.h = h;
     o.rgba.resize((size_t)w * h * 4);
-    const int32_t x0 = top_left ? 0 : (f.w - w) / 2, y0 = top_left ? 0 : (f.h - h) / 2;
     for (int32_t y = 0; y < h; ++y)
         std::memcpy(&o.rgba[(size_t)y * w * 4], &f.rgba[((size_t)(y0 + y) * f.w + x0) * 4],
                     (size_t)w * 4);
     return o;
+}
+
+/* The centred w x h window of a picture (diffusers' resize_mode "crop" after its resize), or with
+ * `top_left` the window at its top-left corner. */
+mm::FrameRGBA crop_centre(const mm::FrameRGBA& f, int32_t w, int32_t h, bool top_left = false) {
+    return top_left ? crop_at(f, 0, 0, w, h) : crop_at(f, (f.w - w) / 2, (f.h - h) / 2, w, h);
 }
 
 /* The decoded RGBA flattened on white (no alpha), for a jpeg or an opaque background. */
@@ -289,7 +333,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             "output_compression", "response_format", "stream", "partial_images", "moderation",
             "style", "user", "input_fidelity", "seed", "negative_prompt", "true_cfg_scale",
             "guidance_scale", "num_inference_steps", "width", "height", "loras", "lora",
-            "sampler", "scheduler", "rebalance", "ref_boost", "outfill", "priority" }, ep, &verr))
+            "sampler", "scheduler", "rebalance", "ref_boost", "outfill", "priority",
+            "strength", "mask_feather", "mask_crop", "mask_crop_padding" }, ep, &verr))
         return error_response(verr, req.peer);
     auto str = [&](const char* k, std::string* out) -> int { return opt_media_str(body, k, out); };
     auto num = [&](const char* k, int64_t lo, int64_t hi, int64_t* out) -> int {
@@ -314,6 +359,14 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             return error_response(err_unsupported(field.c_str(), "this server was started without "
                                                                  "adapters (--lora, --lora-dir)"),
                                   req.peer);
+        if (edit && !opt_.gen_edit_loras.empty()) {
+            if (!loras.empty())
+                return error_response(err_unsupported(field.c_str(),
+                                                      "edits run with the server's edit adapter "
+                                                      "(--edit-lora) alone"),
+                                      req.peer);
+            loras = opt_.gen_edit_loras;
+        }
     }
     /* An empty prompt becomes " ", as in the diffusers pipelines, unless the model pads a short
      * prompt itself (ImageGenInfo::min_tokens), as ComfyUI's tokenizers do. */
@@ -414,6 +467,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                 return error_response(e, req.peer);
             }
         }
+        /* Membership in the global table only. Which schedulers a model serves is the driver's
+         * policy (a flow-matching model that declares samplers takes `simple` or `beta` alone, and
+         * a discrete model never `beta`; core/gen/driver.cpp), so a name in the table but not
+         * served by this model passes here and is refused at submit, without this list. */
         if (!kname.empty()) {
             r.scheduler = gen::scheduler_id(kname);
             if (r.scheduler < 0) {
@@ -442,12 +499,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
      * (RAD_GEN_COND_REBALANCE_PRESET). `false` is accepted everywhere. */
     if (body.contains("rebalance") && !body["rebalance"].is_null()) {
         const json& rb = body["rebalance"];
-        static const char* const kPresets[] = { "legacy", "balanced", "detail", "subtle" };
         bool ok = rb.is_boolean();
         if (ok) r.rebalance = rb.get<bool>() ? RAD_GEN_COND_REBALANCE : 0;
         else if (rb.is_string())
-            for (int i = 0; i < 4; ++i)
-                if (rb.get<std::string>() == kPresets[i]) {
+            for (int i = 0; i < (int)std::size(kRebalancePresets); ++i)
+                if (rb.get<std::string>() == kRebalancePresets[i]) {
                     r.rebalance = RAD_GEN_COND_REBALANCE | (i << RAD_GEN_COND_REBALANCE_PRESET_SHIFT);
                     ok = true;
                 }
@@ -463,6 +519,19 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             return error_response(err_unsupported("rebalance", "this model's rebalance has no "
                                                                "presets; use true"),
                                   req.peer);
+    }
+    /* An edit's first picture as the start of the image, noised to `strength` of the way. */
+    if (body.contains("strength") && !body["strength"].is_null()) {
+        const json& st = body["strength"];
+        if (!st.is_number() || !(st.get<double>() > 0.0 && st.get<double>() <= 1.0))
+            return error_response(err_bad("strength", "expected a number in (0, 1]"), req.peer);
+        r.strength = st.get<double>();
+        if (r.strength < 1.0 && !edit)
+            return error_response(err_bad("strength", "a picture to start from goes to "
+                                                      "/v1/images/edits"), req.peer);
+        if (r.strength < 1.0 && !(info.cond_opts & RAD_GEN_COND_INIT))
+            return error_response(err_unsupported("strength", "this model does not start an "
+                                                              "image from a picture"), req.peer);
     }
     if (str("negative_prompt", &r.negative) < 0)
         return error_response(err_bad("negative_prompt", "expected a string"), req.peer);
@@ -534,6 +603,47 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     } else if (!files.empty() || have_mask) {
         return error_response(err_bad("image", "pictures go to /v1/images/edits"), req.peer);
     }
+    if (num("mask_feather", 0, 1024, &r.mask_feather) < 0)
+        return error_response(err_bad("mask_feather", "expected an integer in 0..1024"), req.peer);
+    if (r.mask_feather > 0 && !r.has_mask)
+        return error_response(err_bad("mask_feather", "a feather needs a mask"), req.peer);
+    /* `mask_crop`: the window is the box around the mask's transparent pixels, grown by the
+     * padding and the feather and kept inside the picture; it stands in for the first picture. */
+    if (body.contains("mask_crop") && !body["mask_crop"].is_null()) {
+        if (!body["mask_crop"].is_boolean())
+            return error_response(err_bad("mask_crop", "expected a boolean"), req.peer);
+        r.mask_crop = body["mask_crop"].get<bool>();
+    }
+    if (num("mask_crop_padding", 0, 4096, &r.mask_crop_padding) < 0)
+        return error_response(err_bad("mask_crop_padding", "expected an integer in 0..4096"),
+                              req.peer);
+    if (body.contains("mask_crop_padding") && !body["mask_crop_padding"].is_null() &&
+        !r.mask_crop)
+        return error_response(err_bad("mask_crop_padding", "goes with mask_crop"), req.peer);
+    if (r.mask_crop) {
+        if (!r.has_mask)
+            return error_response(err_bad("mask_crop", "a crop needs a mask"), req.peer);
+        int32_t x0 = r.mask.w, y0 = r.mask.h, x1 = -1, y1 = -1;
+        for (int32_t y = 0; y < r.mask.h; ++y)
+            for (int32_t x = 0; x < r.mask.w; ++x)
+                if (r.mask.rgba[((size_t)y * r.mask.w + x) * 4 + 3] < kTransparentBelow) {
+                    x0 = std::min(x0, x);
+                    y0 = std::min(y0, y);
+                    x1 = std::max(x1, x);
+                    y1 = std::max(y1, y);
+                }
+        if (x1 < 0)
+            return error_response(err_bad("mask", "nothing is transparent to crop to"), req.peer);
+        const int64_t pad = r.mask_crop_padding + r.mask_feather;
+        r.crop.x = (int32_t)std::max<int64_t>(0, x0 - pad);
+        r.crop.y = (int32_t)std::max<int64_t>(0, y0 - pad);
+        r.crop.w = (int32_t)std::min<int64_t>(r.mask.w, x1 + 1 + pad) - r.crop.x;
+        r.crop.h = (int32_t)std::min<int64_t>(r.mask.h, y1 + 1 + pad) - r.crop.y;
+        r.full = std::move(r.images[0]);
+        r.full_mask = std::move(r.mask);
+        r.images[0] = crop_at(r.full, r.crop.x, r.crop.y, r.crop.w, r.crop.h);
+        r.mask = crop_at(r.full_mask, r.crop.x, r.crop.y, r.crop.w, r.crop.h);
+    }
     /* `auto`: an edit of a picture with transparency keeps it; anything else is opaque, since an
      * image generated without transparency has only decoder noise in its alpha. */
     if (r.background == "auto") {
@@ -559,6 +669,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     if ((bw > 0) != (bh > 0))
         return error_response(err_bad(bw ? "height" : "width", "width and height go together"),
                               req.peer);
+    if (r.mask_crop && (bw > 0 || size != "auto"))
+        return error_response(err_bad("mask_crop", "a cropped edit comes back at the picture's "
+                                                   "own size; leave the size out"), req.peer);
     if (bw > 0) {
         r.w = (int32_t)bw;
         r.h = (int32_t)bh;
@@ -572,7 +685,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         r.w = (int32_t)a;
         r.h = (int32_t)b;
     } else if (edit) {
-        const mm::FrameRGBA& last = r.images.back();
+        const mm::FrameRGBA& last = r.mask_crop ? r.images[0] : r.images.back();
         dims_for((double)info.default_width * info.default_height,
                  (double)last.w / (double)last.h, mult, &r.w, &r.h);
         /* Rounding the aspect-preserving size to the nearest grid can cross a tight
@@ -629,7 +742,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     g->seed = r.seed;
     g->priority = r.priority;
     g->previews = r.previews;
-    g->cond_opts = r.rebalance | (r.has_mask ? RAD_GEN_COND_INPAINT : 0);
+    g->cond_opts = r.rebalance | (r.has_mask ? RAD_GEN_COND_INPAINT : 0) |
+                   (r.strength < 1.0 ? RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT : 0);
+    g->strength = r.strength;
     if (body.contains("ref_boost")) {
         if (!edit || !info.refs_fit_output)
             return error_response(err_unsupported("ref_boost", "this model has no reference boost"),
@@ -651,7 +766,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     if (body.contains("outfill")) {
         if (!edit || !info.refs_fit_output)
             return error_response(err_unsupported("outfill", "this model has no registered outfill"), req.peer);
-        if (r.images.size() != 1 || r.has_mask || body.contains("ref_boost"))
+        if (r.images.size() != 1 || r.has_mask || r.strength < 1.0 ||
+            body.contains("ref_boost"))
             return error_response(err_bad("outfill", "expected one reference and no mask or ref_boost"),
                                   req.peer);
         if (r.w != 1024 || r.h != 1024 || (size == "auto" && !bw))
@@ -772,9 +888,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                                   req.peer);
         items.push_back(std::move(it));
     }
-    /* Repainting: the first picture at the output size, and per latent token the fraction of
-     * its ls x ls pixels the mask leaves transparent. Those are repainted, the rest kept. */
-    std::vector<uint8_t> keep_px, src_px;
+    /* Repainting: the first picture at the output size, and per latent token the mean of its
+     * ls x ls pixels' repaint weights (repaint_weights). Those are repainted, the rest kept. */
+    std::vector<uint8_t> paint_px, src_px;
     if (r.has_mask) {
         mm::FrameRGBA src, msk;
         mm::resize_lanczos_rgba(r.images[0], r.w, r.h, &src);
@@ -783,19 +899,31 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         g->inp_src = to_pixels(src, pch);
         const int32_t lw = r.w / (int32_t)ls, lh = r.h / (int32_t)ls;
         g->inp_mask.assign((size_t)lw * lh, 0.0f);
-        keep_px.assign((size_t)r.w * r.h, 0);
+        paint_px = repaint_weights(msk, (int32_t)std::lround((double)r.mask_feather * r.w /
+                                                              r.mask.w));
         for (int32_t y = 0; y < r.h; ++y)
-            for (int32_t x = 0; x < r.w; ++x) {
-                const bool edit_px = msk.rgba[((size_t)y * r.w + x) * 4 + 3] < kTransparentBelow;
-                keep_px[(size_t)y * r.w + x] = edit_px ? 0 : 1;
-                if (edit_px) g->inp_mask[(size_t)(y / ls) * lw + x / ls] += 1.0f;
-            }
+            for (int32_t x = 0; x < r.w; ++x)
+                g->inp_mask[(size_t)(y / ls) * lw + x / ls] +=
+                    paint_px[(size_t)y * r.w + x] / 255.0f;
         for (float& m : g->inp_mask) m /= (float)(ls * ls);
         src_px = std::move(src.rgba);
+        /* Cropped, the paste-back is into the whole picture, at its own size. */
+        if (r.mask_crop) {
+            paint_px = repaint_weights(r.full_mask, (int32_t)r.mask_feather);
+            src_px = r.full.rgba;
+        }
+    } else if (r.strength < 1.0) {
+        /* No mask: the whole picture is the start, nothing pasted back. */
+        mm::FrameRGBA src;
+        mm::resize_lanczos_rgba(r.images[0], r.w, r.h, &src);
+        g->inpaint = true;
+        g->inp_src = to_pixels(src, pch);
+        g->inp_mask.assign((size_t)(r.w / ls) * (r.h / ls), 1.0f);
     }
 
+    /* `cut`: the tokens the model's max_text_tokens drops from the end of the prompt. */
     auto render = [&](const std::string& prompt, const char* field, gen::Branch* out,
-                      ApiError* err) -> int {
+                      int64_t* cut, ApiError* err) -> int {
         /* A prompt spelling the media marker would be scanned for pictures this request never
          * uploaded, and the scan would walk off the item list: refuse the text, as the chat and
          * embeddings paths refuse marker text (oai.cpp). */
@@ -893,8 +1021,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         /* The reference tokenizer's truncation, before any length check reads the prompt (the
          * generator cuts again at submit, for a request that does not come through here). */
         if (info.max_text_tokens > 0 &&
-            (int64_t)out->tokens.size() - out->n_drop > info.max_text_tokens)
+            (int64_t)out->tokens.size() - out->n_drop > info.max_text_tokens) {
+            *cut = (int64_t)out->tokens.size() - out->n_drop - info.max_text_tokens;
             out->tokens.resize((size_t)out->n_drop + (size_t)info.max_text_tokens);
+        }
         if (info.aux_tokens) {
             if (deps_.images->encode_aux(prompt, &out->aux) < 0) {
                 *err = err_internal("the prompt could not be read by the model's second "
@@ -935,10 +1065,12 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         }
         return RAD_OK;
     };
+    int64_t cut_pos = 0, cut_neg = 0;
     {
         ApiError err;
-        if (render(r.prompt, "prompt", &g->pos, &err) < 0) return error_response(err, req.peer);
-        if (r.has_neg && render(r.negative, "negative_prompt", &g->neg, &err) < 0)
+        if (render(r.prompt, "prompt", &g->pos, &cut_pos, &err) < 0)
+            return error_response(err, req.peer);
+        if (r.has_neg && render(r.negative, "negative_prompt", &g->neg, &cut_neg, &err) < 0)
             return error_response(err, req.peer);
     }
 
@@ -1010,25 +1142,53 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     admission.release(); // The response now owns the admission count.
     std::string lora_s;
     for (const auto& [n, w] : loras) lora_s += (lora_s.empty() ? " loras=" : ",") + n + fmt(":%g", w);
-    RAD_INFO("images: %s %dx%d n=%d steps=%d seed=%llu%s%s%s%s", edit ? "edit" : "generation", r.w,
-             r.h, r.n, r.steps > 0 ? r.steps : (int)info.default_steps,
-             (unsigned long long)r.seed, r.has_neg ? " guided" : "",
-             r.has_mask ? " masked" : "", r.stream ? " streamed" : "", lora_s.c_str());
+    /* true and "legacy" are the same gains. */
+    const std::string rebalance_s =
+        r.rebalance ? std::string(" rebalance=") +
+                          kRebalancePresets[(r.rebalance & RAD_GEN_COND_REBALANCE_PRESET) >>
+                                            RAD_GEN_COND_REBALANCE_PRESET_SHIFT]
+                    : std::string();
+    RAD_INFO("images: %s %dx%d n=%d steps=%d guidance=%g seed=%llu%s%s%s%s%s",
+             edit ? "edit" : "generation", r.w, r.h, r.n,
+             r.steps > 0 ? r.steps : (int)info.default_steps, r.cfg, (unsigned long long)r.seed,
+             r.has_neg ? " guided" : "", r.has_mask ? " masked" : "", r.stream ? " streamed" : "",
+             rebalance_s.c_str(), lora_s.c_str());
 
     /* ---- one finished picture to a file */
-    const std::string size_s = std::to_string(r.w) + "x" + std::to_string(r.h);
+    const int32_t out_w = r.mask_crop ? r.full.w : r.w, out_h = r.mask_crop ? r.full.h : r.h;
+    const std::string size_s = std::to_string(out_w) + "x" + std::to_string(out_h);
     const bool flatten = r.format == "jpeg" || r.background == "opaque";
     const std::string fmt = r.format;
     const int32_t comp = r.compression;
-    auto encode = [fmt, comp, keep_px, src_px, flatten, outfill, out_w = r.w, out_h = r.h,
+    auto encode = [fmt, comp, paint_px, src_px, flatten, outfill, crop = r.crop, out_w, out_h,
                    outfill_source = std::move(outfill_source)](gen::Image& im, std::string* b64,
                                                         std::string* why) -> int {
-        if (im.w != out_w || im.h != out_h) resize_back(&im, out_w, out_h);
-        std::vector<uint8_t>& px = im.px;
         const size_t ch = (size_t)im.ch;
-        if (!keep_px.empty() && !im.preview)
-            for (size_t i = 0; i < keep_px.size(); ++i)
-                if (keep_px[i]) std::memcpy(&px[i * ch], &src_px[i * 4], ch);
+        if (crop.w) {
+            /* The window at its own size, into the picture's pixels. */
+            if (im.w != crop.w || im.h != crop.h) resize_back(&im, crop.w, crop.h);
+            std::vector<uint8_t> whole((size_t)out_w * out_h * ch);
+            for (size_t i = 0; i < (size_t)out_w * out_h; ++i)
+                std::memcpy(&whole[i * ch], &src_px[i * 4], ch);
+            for (int32_t y = 0; y < crop.h; ++y)
+                std::memcpy(&whole[((size_t)(crop.y + y) * out_w + crop.x) * ch],
+                            &im.px[(size_t)y * crop.w * ch], (size_t)crop.w * ch);
+            im.px = std::move(whole);
+            im.w = out_w;
+            im.h = out_h;
+        } else if (im.w != out_w || im.h != out_h) {
+            resize_back(&im, out_w, out_h);
+        }
+        std::vector<uint8_t>& px = im.px;
+        if (!paint_px.empty() && !im.preview)
+            for (size_t i = 0; i < paint_px.size(); ++i) {
+                const uint32_t a = paint_px[i];
+                if (a == 0) std::memcpy(&px[i * ch], &src_px[i * 4], ch);
+                else if (a < 255)
+                    for (size_t c = 0; c < ch; ++c)
+                        px[i * ch + c] = (uint8_t)((px[i * ch + c] * a +
+                                                    src_px[i * 4 + c] * (255 - a) + 127) / 255);
+            }
         if (outfill.w && !im.preview) {
             /* Fade only across sides that border generated area; a side on the canvas boundary
              * keeps the source pixels as they are. */
@@ -1075,6 +1235,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         u["input_tokens_details"] = json{ { "text_tokens", in - image_tok },
                                           { "image_tokens", image_tok } };
         return u;
+    };
+    /* A prompt the model read only the start of says how many tokens it did not read. */
+    auto truncated = [cut_pos, cut_neg](json& j) {
+        if (cut_pos > 0) j["prompt_truncated_tokens"] = cut_pos;
+        if (cut_neg > 0) j["negative_prompt_truncated_tokens"] = cut_neg;
     };
     const int64_t created = (int64_t)std::time(nullptr);
 
@@ -1154,6 +1319,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         out["quality"] = r.quality;
         out["size"] = size_s;
         out["usage"] = usage();
+        truncated(out);
         log_stages();
         metrics_.observe_http(200);
         return HttpResponse::json_body(200, json_dump(out));
@@ -1167,8 +1333,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     auto released = std::make_shared<bool>(false);
     const std::string quality = r.quality;
     auto closed = req.closed;
-    res.next = [this, ticket, kind, encode, created, size_s, bg_out, fmt, quality, usage, log_stages,
-                finished, released, pending, loras, closed](std::string& chunk) mutable -> bool {
+    res.next = [this, ticket, kind, encode, created, size_s, bg_out, fmt, quality, usage, truncated,
+                log_stages, finished, released, pending, loras, closed](std::string& chunk) mutable -> bool {
         if (*finished) return false;
         if (pending->g) {
             chunk.clear();
@@ -1210,7 +1376,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                 ev["output_format"] = fmt;
                 ev["index"] = im.index;
                 if (im.preview) ev["partial_image_index"] = im.preview_no;
-                else { ev["usage"] = usage(); ev["seed"] = im.seed; }
+                else { ev["usage"] = usage(); ev["seed"] = im.seed; truncated(ev); }
             }
             chunk = sse_typed_event(ev);
             return true;

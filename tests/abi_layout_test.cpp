@@ -3,7 +3,9 @@
  * Plugins are built apart from the engine, so a struct's layout is the contract: a field that moves
  * or changes size under one RAD_ABI_VERSION is read at the wrong offset by every plugin built
  * before it, and a field appended past a struct's end is read past the end of an older engine's
- * copy, so either bumps the version (rad_abi.h). The on-disk structs of rad_format.h (and the encoding records serialised into a
+ * copy, so either bumps the version (rad_abi.h) -- a change on a feature branch does not pick that
+ * number; the release that ships it assigns the number and regenerates abi_layout_table.h together
+ * with the bump. The on-disk structs of rad_format.h (and the encoding records serialised into a
  * container) are the .rad format itself.
  *
  * Checked: a C translation unit (abi_c_test.c, strict C11) lays every struct out as C++ does; every
@@ -58,8 +60,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 51 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 51, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 53 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 53, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -241,14 +243,16 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, ckpt_snap_ok), (size_t)124);
     CHECK_EQ(offsetof(RadArchProbe, gen_filter), (size_t)188);   /* ABI 49 */
     CHECK_EQ(offsetof(RadArchProbe, step_rows), (size_t)192);   /* after ABI 50 */
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)200);
+    CHECK_EQ(offsetof(RadArchProbe, control_vector_glp), (size_t)200);   /* after ABI 52 */
+    CHECK_EQ(sizeof(RadArchProbe), (size_t)208);
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
     CHECK_EQ(offsetof(RadBatch, vl_mask), (size_t)496);
     CHECK_EQ(offsetof(RadBatch, n_mm_aux), (size_t)504);
     CHECK_EQ(offsetof(RadBatch, mm_aux), (size_t)512);
     CHECK_EQ(offsetof(RadBatch, filt_b), (size_t)544);           /* ABI 49 */
-    CHECK_EQ(sizeof(RadBatch), (size_t)552);
+    CHECK_EQ(offsetof(RadBatch, mm_cu), (size_t)552);            /* ABI 51 */
+    CHECK_EQ(sizeof(RadBatch), (size_t)560);
     CHECK_EQ(offsetof(RadEncoderDecl, n_aux), (size_t)64);
     CHECK_EQ(offsetof(RadEncoderDecl, aux_out), (size_t)72);
 }
@@ -268,7 +272,8 @@ TEST(the_alignment_fields_are_appended_past_the_audio_formats_end) {
 TEST(the_reference_fields_are_appended_past_the_generator_batchs_end) {
     CHECK_EQ(offsetof(RadGenBatch, ref_log_bias), (size_t)408);
     CHECK_EQ(offsetof(RadGenBatch, mode_sigma), (size_t)416);
-    CHECK_EQ(sizeof(RadGenBatch), (size_t)424);
+    CHECK_EQ(offsetof(RadGenBatch, sigma_prev2), (size_t)424);
+    CHECK_EQ(sizeof(RadGenBatch), (size_t)432);
 }
 
 /* ABI 45/48: a schedule's own lower bound sits past the generator declaration's old end,
@@ -304,7 +309,8 @@ TEST(the_flux2_fields_are_appended_past_the_generator_declarations_end) {
     CHECK_EQ(offsetof(RadGeneratorDecl, vit_short_min), (size_t)512);
     CHECK_EQ(offsetof(RadGeneratorDecl, vit_short_max), (size_t)520);
     CHECK_EQ(offsetof(RadGeneratorDecl, ref_crop_top_left), (size_t)528);
-    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)536);
+    CHECK_EQ(offsetof(RadGeneratorDecl, text_rows), (size_t)536);
+    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)544);
 }
 
 /* Covered-mode flag on RadKVStream, appended past its ABI 50 72-byte end. */

@@ -639,7 +639,7 @@ static int halo_attn_ps_launch(const void* q, const void* k, const void* k8, con
 {
     constexpr int BQ = NQB * 16;
     // At most total / BQ full blocks plus one partial block per sequence.
-    dim3 grid((max_q + BQ - 1) / BQ + num_seqs, n_head_kv, 1);
+    dim3 grid((unsigned)(((int64_t)max_q + BQ - 1) / BQ + num_seqs), n_head_kv, 1);
     hipLaunchKernelGGL((halo_attn_ps_kernel<HD, GQA, NQB, TILE, I8, PV8>), grid,
                        dim3(NQB * GQA * 32), 0, s,
                        (const uint16_t*)q, (const uint16_t*)k, (const int8_t*)k8, ks,
@@ -650,7 +650,7 @@ static int halo_attn_ps_launch(const void* q, const void* k, const void* k8, con
     return e == hipSuccess ? 0 : -100 - (int)e;
 }
 
-/* head_dim 128 at gqa 1, 2, 4 and 8, and 64 (an audio stream's heads) without a prefix or the int8
+/* head_dim 128 at gqa 1..8, and 64 (an audio stream's heads) without a prefix or the int8
  * and fp8 forms. Null `used`/`bt`/`kvc` means no prefix (the dense form). `max_q` is the total query
  * rows over all sequences and bounds the flat grid. Non-null `k8` selects the int8 Q.K form, gqa 1
  * only. Non-null `vs` selects the fp8 P.V form, gqa 1 and no prefix only. */
@@ -710,7 +710,14 @@ static int halo_attn_ps(const void* q, const void* k, const void* k8, const floa
     switch (gqa) {
         case 1: HALO_PS(1, 16, 64, false);
         case 2: HALO_PS(2, 4, 64, false);
-        case 4: HALO_PS(4, 2, 64, false);
+        case 3:
+            if ((int64_t)max_q >= 2048LL * num_seqs) HALO_PS(3, 4, 64, false);
+            HALO_PS(3, 2, 64, false);
+        case 4:
+            if ((int64_t)max_q >= 2048LL * num_seqs) HALO_PS(4, 4, 64, false);
+            HALO_PS(4, 2, 64, false);
+        case 5: HALO_PS(5, 1, 64, false);
+        case 6: HALO_PS(6, 1, 64, false);
         case 7: HALO_PS(7, 1, 64, false);
         case 8: HALO_PS(8, 1, 64, false);
         default: return -1;

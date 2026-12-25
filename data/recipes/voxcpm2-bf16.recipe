@@ -1,0 +1,36 @@
+# voxcpm2-bf16.recipe -- VoxCPM2 (OpenBMB) served at bf16 trunks with f32 AudioVAE V2, matching
+# OpenBMB/VoxCPM's reference inference.
+#
+#   rad-convert <VoxCPM2 directory> --recipe data/recipes/voxcpm2-bf16.recipe -o voxcpm2-bf16.rad
+#
+# The directory holds config.json, model.safetensors, audiovae.pth and tokenizer files.
+# The checkpoint's bf16 LM, residual LM, LocalEncoder, LocalDiT and projection weights stay bf16.
+# RMSNorm gains are widened to f32 (exact). The converter's LongRoPE tables, Euler step sizes and
+# AudioVAE V2 48 kHz sample-rate conditioning slices stay f32, while dit.temb is cast to bf16.
+# AudioVAE V2 (encoder + decoder, weight norms folded at convert) stays f32 for exact 48 kHz
+# waveform synthesis parity.
+
+lm.*.attn_norm.weight                cast dtype=f32
+lm.*.ffn_norm.weight                 cast dtype=f32
+lm.norm.weight                       cast dtype=f32
+lm.rope                              cast dtype=f32
+lm.*                                 cast dtype=bf16
+res.*.attn_norm.weight               cast dtype=f32
+res.*.ffn_norm.weight                cast dtype=f32
+res.norm.weight                      cast dtype=f32
+res.*                                cast dtype=bf16
+enc.*.attn_norm.weight               cast dtype=f32
+enc.*.ffn_norm.weight                cast dtype=f32
+enc.norm.weight                      cast dtype=f32
+enc.*                                cast dtype=bf16
+dit.*.attn_norm.weight               cast dtype=f32
+dit.*.ffn_norm.weight                cast dtype=f32
+dit.norm.weight                      cast dtype=f32
+dit.rope                             cast dtype=f32
+dit.dt                               cast dtype=f32
+dit.*                                cast dtype=bf16
+fsq.*                                cast dtype=bf16
+fuse.*                               cast dtype=bf16
+stop.*                               cast dtype=bf16
+voc.*                                cast dtype=f32
+venc.*                               cast dtype=f32

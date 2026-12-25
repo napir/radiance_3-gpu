@@ -166,7 +166,7 @@ struct Pixtral {
                         {qkv}, {qkv});
             l.attn = rw(
                 b,
-                RAD_OP(b, "embed_attn",
+                RAD_OP(b, "attn_dense",
                        RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("head_dim", hd), RAD_INT("gqa", 1),
                                   RAD_INT("causal", 0), RAD_INT("max_seqlen", max_seg),
                                   RAD_F64("scale", 1 / std::sqrt((double)hd)),

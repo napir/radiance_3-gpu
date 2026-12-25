@@ -944,6 +944,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.cond_rows = m.store_rows;
         d.rope_hw_scale = 1.0;
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+        /* Around the container's defaults: a guided checkpoint a range about them, one that runs
+         * unguided (a step-distilled merge) its own steps. */
+        if (d.default_cfg > 1.0)
+            RAD_ARCH_TRY(rad_gen_recommend(b, std::max<int64_t>(1, d.default_steps * 3 / 4),
+                                           std::max<int64_t>(50, d.default_steps),
+                                           std::max(1.0, d.default_cfg - 1.5), d.default_cfg + 1.5));
+        else RAD_ARCH_TRY(rad_gen_recommend(b, d.default_steps, d.default_steps, 1.0, 1.0));
     }
     rad_note(b, "rank %d/%d: Qwen-Image-Edit-2511 -- Qwen2.5-VL-7B (%lldL %s) + 60L Dual-Stream MMDiT (%s)",
              ctx->rank, m.gt.world, (long long)m.gt.n_layer,

@@ -21,7 +21,7 @@ namespace rad {
  * bound. `want` is the request made for it this pass, which its step patches in. */
 struct XpLayer {
     RadPrefetchNext next{};
-    void**   map   = nullptr;    /* device [kXpMaxNe][kXpParts]: entry addresses, null for none */
+    void**   map   = nullptr;    /* device [kXpMaxNe][kXpEnts]: entry addresses, null for none */
     int32_t* place = nullptr;    /* device [kXpMaxNe]: the expert's place in the routing counts */
     bool     bound = false;
     bool     want  = false;
@@ -54,7 +54,7 @@ struct XpState {
     XpStats*     stats  = nullptr;     /* device */
     XpStats*     stats_h = nullptr;    /* pinned host, read at the end */
     float*       logits = nullptr;     /* [kXpGroups][kXpMaxRows][kXpMaxNe] */
-    void**       maps   = nullptr;     /* [layers][kXpMaxNe][kXpParts] */
+    void**       maps   = nullptr;     /* [layers][kXpMaxNe][kXpEnts] */
     int32_t*     places = nullptr;     /* [layers][kXpMaxNe] */
     std::vector<XpLayer> layers;
     uint32_t     seq[kXpGroups] = {};

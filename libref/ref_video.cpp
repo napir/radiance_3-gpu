@@ -524,6 +524,64 @@ int ref_group_norm(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ seg_groupnorm */
+/* One group over the whole segment: a clip-wide GroupNorm whose statistics leave the masked rows
+ * out, which is what an alignment head's norm does over a clip padded to whole rows. For every
+ * cu_seqlens segment (rows cu[s], cu[s+1)) and every row of it whose `mask` is not zero, the mean
+ * and biased variance of every channel of every kept row, in f64 in row-major order (two passes);
+ * then v = (x - mean) rstd w[c] + b[c] as group_norm's, rounded once into y. A masked row's output
+ * is zero, and a segment with no kept row leaves its rows zero. y may be x. */
+int ref_seg_groupnorm(const RadArgs* a, RadStream) {
+    if (a->n_t < 6 || !have(a, 3) || !t_in(a, 3) || !t_in(a, 5)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *w = &a->t[1], *b = &a->t[2], *cu = &a->t[3];
+    const RadTensor *mask = t_in(a, 4), *y = &a->t[5];
+    const int64_t n = p_int(a, "n", 0);
+    const float eps = p_f32(a, "eps", 1e-5f);
+    if (n <= 0 || numel(w) < n || numel(b) < n) return RAD_E_SHAPE;
+    const int64_t S = numel(cu) - 1;
+    if (S <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || rows_of(x, n) < rows) return RAD_E_SHAPE;
+    const int64_t xs = laststride(x), ys = laststride(y);
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t r0 = cu_at(cu, s), r1 = cu_at(cu, s + 1);
+        if (r1 < r0 || r1 > rows) return RAD_E_SHAPE;
+        int64_t kept = 0;
+        for (int64_t r = r0; r < r1; ++r)
+            if (!mask || ld_int(mask->dtype, mask->data, offlin(mask, r)) != 0) ++kept;
+        double mu = 0.0, q = 0.0;
+        if (kept > 0) {
+            const double cnt = (double)kept * (double)n;
+            double sum = 0.0;
+            for (int64_t r = r0; r < r1; ++r) {
+                if (mask && ld_int(mask->dtype, mask->data, offlin(mask, r)) == 0) continue;
+                const int64_t xb = rowoff(x, r, n);
+                for (int64_t c = 0; c < n; ++c) sum += (double)ldt(x, xb + c * xs);
+            }
+            mu = sum / cnt;
+            for (int64_t r = r0; r < r1; ++r) {
+                if (mask && ld_int(mask->dtype, mask->data, offlin(mask, r)) == 0) continue;
+                const int64_t xb = rowoff(x, r, n);
+                for (int64_t c = 0; c < n; ++c) {
+                    const double d = (double)ldt(x, xb + c * xs) - mu;
+                    q += d * d;
+                }
+            }
+        }
+        const float mn = (float)mu, rs = kept > 0 ? 1.0f / std::sqrt((float)(q / (double)kept / (double)n) + eps) : 0.0f;
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t xb = rowoff(x, r, n), yb = rowoff(y, r, n);
+            const bool on = !mask || ld_int(mask->dtype, mask->data, offlin(mask, r)) != 0;
+            for (int64_t c = 0; c < n; ++c) {
+                float v = 0.0f;
+                if (on && kept > 0) v = (ldt(x, xb + c * xs) - mn) * rs * ldt(w, c) + ldt(b, c);
+                stt(y, yb + c * ys, v);
+            }
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ tconv_dw */
 /* A depthwise convolution along a volume's frames (a Conv3d of kernel (k, 1, 1), padding k / 2
  * frames, one group a channel): geom = (T, H, W), P = H W rows a frame, x and y [>= T P, n], w

@@ -1,0 +1,48 @@
+# ukisai/Swift-Qwen4-35B-A3B (Qwen4-35B-A3B reasoning-efficient finetune) from BF16.
+# IQR-V4 projection formats, the same recipe the base Qwen4-35B-A3B container is converted with
+# (itself adapted from the Swift Qwen3.8-Flash-Next template:
+# https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4/blob/679c943216e5a33da5f458b5da378586219e874b/qwen4exp-iqr-v4.recipe).
+# CALIB must contain the Swift checkpoint's RADGRAM2 files, recorded from the BF16 container.
+# MTP uses logical block 40: the checkpoint ships its own MTP head as mtp.* tensors (same layout
+# as the base release, which this recipe converts).
+# First match wins. The PLE scale is the Swift checkpoint's exact-fit E4M3 scalar:
+# absmax(128 ngram_embedding shards) / 448 = 0.005126953125 (same fit as the base release).
+# Ten measured protected experts: per-expert down Grams from the calibration run (public-text
+# corpus), two per trunk layer, the five layer pairs with the largest share of their layer's
+# summed pre-down activation.
+blk.22.ffn_*_exps.140.weight cast dtype=bf16
+blk.22.ffn_*_exps.205.weight cast dtype=bf16
+blk.36.ffn_*_exps.17.weight cast dtype=bf16
+blk.36.ffn_*_exps.36.weight cast dtype=bf16
+blk.33.ffn_*_exps.94.weight cast dtype=bf16
+blk.33.ffn_*_exps.11.weight cast dtype=bf16
+blk.11.ffn_*_exps.154.weight cast dtype=bf16
+blk.11.ffn_*_exps.209.weight cast dtype=bf16
+blk.39.ffn_*_exps.128.weight cast dtype=bf16
+blk.39.ffn_*_exps.68.weight cast dtype=bf16
+
+blk.*.ple_key.weight   rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ple_value.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.40.attn_qg.weight            gptq codes=u3 tcq=16 tcq_gain=1.08 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 damp=0.01 tcq_order=1 calib=$CALIB
+blk.40.attn_k.weight             gptq codes=u3 tcq=16 tcq_gain=1.08 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 damp=0.01 tcq_order=1 calib=$CALIB
+blk.40.attn_v.weight             gptq codes=u3 tcq=16 tcq_gain=1.08 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 damp=0.01 tcq_order=1 calib=$CALIB
+blk.40.attn_output.weight        gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 group=128 scale=bf16 dyn=1 transform=fwht128 damp=0.01 tcq_gain=1.09 calib=$CALIB
+blk.40.ffn_gate_up_shexp.weight  gptq codes=u3 tcq=16 tcq_gain=1.08 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 damp=0.01 tcq_order=1 calib=$CALIB
+blk.40.ffn_*_exps.*.weight       gptq table=w4nl group=64 scale=fp8_e4m3 scale2=f32 block2=*x* scale2_value=0.0001220703125 transform=fwht128 rule=search cd=3 calib=$CALIB
+blk.*.attn_qg.weight             gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+blk.*.attn_k.weight              rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight              rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight         rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_inz.weight             gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+blk.*.ssm_out.weight             rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight   rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_exps.*.weight  gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+blk.*.ffn_down_exps.*.weight     gptq table=w4nl group=64 scale=fp8_e4m3 scale2=f32 block2=*x* scale2_value=0.0001220703125 transform=fwht128 rule=search cd=3 calib=$CALIB
+*_hc_down.weight                 rtn codes=fp8_e4m3 group=128 scale=f32
+*_hc_up.weight                   rtn codes=fp8_e4m3 group=64 scale=f32
+mtp.fc_hidden.weight             rtn codes=fp8_e4m3 group=128 scale=f32
+mtp.fc_embedding.weight          rtn codes=fp8_e4m3 group=128 scale=f32
+output.weight                    rtn codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.ple_ngram.weight           rtn codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=0.005126953125
+mtp.draft_head.weight            rtn codes=u2 zero=u8 group=128 scale=f16

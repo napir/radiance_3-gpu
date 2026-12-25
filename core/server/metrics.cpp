@@ -322,7 +322,7 @@ std::string Metrics::render() const {
             "Number of requests waiting to be processed.", L, g_waiting_.get());
     w.gauge("radiance:sched_aged_waiting",
             "Waiting requests served first in their priority: waited past --sched-max-wait-ms, "
-            "or an overdue preempted prefill (--sched-policy throughput).", L, g_aged_waiting_.get());
+            "or an overdue preempted prefill (throughput admission).", L, g_aged_waiting_.get());
     w.gauge("radiance:sched_oldest_wait_seconds",
             "How long the longest-waiting request has waited, since its arrival or its last "
             "preemption.", L, g_oldest_wait_.get());
@@ -455,10 +455,10 @@ std::string Metrics::render() const {
               "Decode-only steps run after a prefill chunk while other sequences decode "
               "(--prefill-interleave).", L, c_steps_held_.get());
     w.counter("radiance:mixed_step_target_steps_total",
-              "Mixed prefill/decode steps observed by --mixed-step-target-ms.",
+              "Mixed prefill/decode steps observed by the scheduler mixed-step target.",
               L, c_mixed_step_target_steps_.get());
     w.counter("radiance:mixed_step_target_misses_total",
-              "Mixed steps whose completed service time exceeded --mixed-step-target-ms.",
+              "Mixed steps whose completed service time exceeded the scheduler mixed-step target.",
               L, c_mixed_step_target_misses_.get());
     if (g_mixed_step_target_cap_.get() > 0)
         w.gauge("radiance:mixed_step_target_prefill_cap",

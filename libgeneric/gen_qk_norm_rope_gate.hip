@@ -34,7 +34,7 @@ enum { QK_KV_NONE = 0, QK_KV_FP8 = 1, QK_KV_BF16 = 2,
     long cs_rows, int nq, int nkv, int rot, float eps, float wadd, int qg_pitch,                \
     int k_pitch, int cs_f32, int pos_i64, int w_f32, QkKvStore kvs
 
-template <int HD, int KV = QK_KV_NONE>
+template <int HD, int KV = QK_KV_NONE, bool NORM = true>
 __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE_PARAMS) {
   constexpr int THR = 256;
   __shared__ float lds[THR / 32];
@@ -64,27 +64,34 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
   const int pt = rl ? (first ? t + half : t - half) : tc;
   const int ci = rl ? (first ? t : t - half) : 0;
   const size_t co = (size_t)(p < 0 ? 0 : (p < cs_rows ? p : cs_rows - 1)) * rot;
-  const float vt = __bfloat162float(in[tc]), gt = gain(tc);
-  const float vp = __bfloat162float(in[pt]), gp = gain(pt);
+  const float vt = __bfloat162float(in[tc]);
+  const float vp = __bfloat162float(in[pt]);
   const float c = cs_f32 ? csf[co + ci] : __bfloat162float(csb[co + ci]);
   const float s = cs_f32 ? csf[co + half + ci] : __bfloat162float(csb[co + half + ci]);
 
-  float ss = 0.0f;
-  if (t < HD) ss = vt * vt;
-  ss = gen_wave_sum32(ss);
-  if ((t & 31) == 0) lds[t >> 5] = ss;
-  __syncthreads();
-  float sum = 0.0f;
-#pragma unroll
-  for (int wv = 0; wv < THR / 32; ++wv) sum += lds[wv];
-  const float inv = rsqrtf(sum / (float)HD + eps);
-
   float res = 0.0f;
-  if (t < HD) {
-    res = normed(vt, gt, inv);
-    if (rl) {
-      const float xp = normed(vp, gp, inv);
-      res = first ? (res * c - xp * s) : (xp * s + res * c);
+  if constexpr (NORM) {
+    const float gt = gain(tc), gp = gain(pt);
+    float ss = 0.0f;
+    if (t < HD) ss = vt * vt;
+    ss = gen_wave_sum32(ss);
+    if ((t & 31) == 0) lds[t >> 5] = ss;
+    __syncthreads();
+    float sum = 0.0f;
+#pragma unroll
+    for (int wv = 0; wv < THR / 32; ++wv) sum += lds[wv];
+    const float inv = rsqrtf(sum / (float)HD + eps);
+    if (t < HD) {
+      res = normed(vt, gt, inv);
+      if (rl) {
+        const float xp = normed(vp, gp, inv);
+        res = first ? (res * c - xp * s) : (xp * s + res * c);
+      }
+    }
+  } else {
+    if (t < HD) {
+      res = vt;
+      if (rl) res = first ? (vt * c - vp * s) : (vp * s + vt * c);
     }
   }
   __syncthreads();
@@ -212,12 +219,13 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
   }
 }
 
-template <int HD, int KV, class CH>
+template <int HD, int KV, class CH, bool NORM = true>
 __global__ __launch_bounds__(256)
 void gen_qk_norm_rope_gate_kernel(GEN_QK_NORM_ROPE_GATE_PARAMS) {
   if (CH::on) gen_chain_wait();
-  gen_qk_norm_rope_gate_body<HD, KV>(QG, K, QO, KO, GO, WQ, WK, CS, POS, cs_rows, nq, nkv, rot,
-                                     eps, wadd, qg_pitch, k_pitch, cs_f32, pos_i64, w_f32, kvs);
+  gen_qk_norm_rope_gate_body<HD, KV, NORM>(
+      QG, K, QO, KO, GO, WQ, WK, CS, POS, cs_rows, nq, nkv, rot,
+      eps, wadd, qg_pitch, k_pitch, cs_f32, pos_i64, w_f32, kvs);
   if (CH::on) gen_chain_done();
 }
 #undef GEN_QK_NORM_ROPE_GATE_PARAMS
@@ -271,18 +279,20 @@ int qk_body(const RadArgs* args, RadStream stream, const QkKvStore& kvs) {
   const RadTensor* qo = gen_opt(args, QK_QOUT);
   const RadTensor* ko = gen_opt(args, QK_KOUT);
   const RadTensor* go = gen_opt(args, QK_GOUT);
-  if (!k || !cs || !po || !wk || !ko) return GEN_NO(RAD_E_INVAL);
-  if (!gen_contig(cs) || !gen_contig(po) || !gen_contig(wk)) return GEN_NO(RAD_E_STRIDE);
-  if (!gen_contig(ko)) return GEN_NO(RAD_E_STRIDE);
+  const bool no_norm = gen_geti_or(args, "no_norm", 0) != 0;
+  if (!k || !cs || !po || !ko) return GEN_NO(RAD_E_INVAL);
+  if (!gen_contig(cs) || !gen_contig(po) || !gen_contig(ko)) return GEN_NO(RAD_E_STRIDE);
   if (go && !gen_contig(go)) return GEN_NO(RAD_E_STRIDE);
+  if (no_norm && (wq || wk)) return GEN_NO(RAD_E_INVAL);
+  if (!no_norm && (!wk || !gen_contig(wk))) return GEN_NO(!wk ? RAD_E_INVAL : RAD_E_STRIDE);
 
   const long long hd  = gen_geti_or(args, "head_dim", 0);
   const long long nq  = gen_geti_or(args, "n_head", 0);
   const long long nkv = gen_geti_or(args, "n_head_kv", 0);
   const long long rot = gen_geti_or(args, "rot", 0);
   if (nq < 0 || nkv < 1) return GEN_NO(RAD_E_SHAPE);
-  if (nq >= 1 && (!qg || !wq || !qo)) return GEN_NO(RAD_E_INVAL);
-  if (qg && (!gen_contig(wq) || !gen_contig(qo))) return GEN_NO(RAD_E_STRIDE);
+  if (nq >= 1 && (!qg || !qo || (!no_norm && !wq))) return GEN_NO(RAD_E_INVAL);
+  if (qg && (!gen_contig(qo) || (!no_norm && !gen_contig(wq)))) return GEN_NO(RAD_E_STRIDE);
 
   const long long qg_pitch = qg ? gen_row_pitch(qg) : 0;
   const long long k_pitch  = gen_row_pitch(k);
@@ -299,20 +309,29 @@ int qk_body(const RadArgs* args, RadStream stream, const QkKvStore& kvs) {
   const float wadd = (float)gen_getf(args, "wadd", 0.0);
   const int cs_f32  = (cs->dtype == RAD_F32) ? 1 : 0;
   const int pos_i64 = (po->dtype == RAD_I64) ? 1 : 0;
-  if (wq && wq->dtype != wk->dtype) return GEN_NO(RAD_E_DTYPE);
-  if (wk->dtype != RAD_F32 && wk->dtype != RAD_BF16) return GEN_NO(RAD_E_DTYPE);
-  const int w_f32 = (wk->dtype == RAD_F32) ? 1 : 0;
+  int w_f32 = 0;
+  if (!no_norm) {
+    if (wq && wq->dtype != wk->dtype) return GEN_NO(RAD_E_DTYPE);
+    if (wk->dtype != RAD_F32 && wk->dtype != RAD_BF16) return GEN_NO(RAD_E_DTYPE);
+    w_f32 = (wk->dtype == RAD_F32) ? 1 : 0;
+  }
 
   const int nh = (int)(nq + nkv);
   const bool chain = gen_geti_or(args, "chain", 0) != 0 && M <= 64;
-#define GEN_QKG_E(H, CH_) emit_rc = GEN_EMIT(stream, (gen_qk_norm_rope_gate_kernel<H, KVF, CH_>), \
+#define GEN_QKG_E(H, CH_, NRM_) emit_rc = GEN_EMIT(stream, (gen_qk_norm_rope_gate_kernel<H, KVF, CH_, NRM_>), \
     dim3((int)M, nh), dim3(256), 0, (const __hip_bfloat16*)gen_p(qg), \
     (const __hip_bfloat16*)gen_p(k), (__hip_bfloat16*)gen_wp(qo), (__hip_bfloat16*)gen_wp(ko), \
     (__hip_bfloat16*)gen_wp(go), gen_p(wq), gen_p(wk), gen_p(cs), gen_p(po), (long)cs_rows, \
     (int)nq, (int)nkv, (int)rot, eps, wadd, (int)qg_pitch, (int)k_pitch, cs_f32, pos_i64, w_f32, \
     kvs)
-#define GEN_QKG_L(H) \
-    do { if (chain) GEN_QKG_E(H, r4dchain); else GEN_QKG_E(H, GenUnchained); } while (0)
+#define GEN_QKG_L(H)                                                                                \
+    do {                                                                                            \
+      if (no_norm) {                                                                                \
+        if (chain) GEN_QKG_E(H, r4dchain, false); else GEN_QKG_E(H, GenUnchained, false);          \
+      } else {                                                                                      \
+        if (chain) GEN_QKG_E(H, r4dchain, true);  else GEN_QKG_E(H, GenUnchained, true);           \
+      }                                                                                             \
+    } while (0)
   int emit_rc = RAD_OK;
   switch (hd) {
     case 64:  GEN_QKG_L(64); break;

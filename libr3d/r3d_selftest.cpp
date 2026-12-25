@@ -37,6 +37,7 @@
 
 #include "rad_abi.h"
 #include "rad_plugin.h"
+#include "rad_kv_i4r.h"   /* the rotated caches' host codec: the gq rot check's fill and reads */
 #include "r3d_codecs.h"
 #include "rad_planes.h"   /* the joined scale+zero plane, for the row no shape hook can describe */
 #include "r3d_plugin.h"   /* the entry points */
@@ -46,22 +47,27 @@
 
 #include <dlfcn.h>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cstdarg>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <csetjmp>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <future>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
+#include <functional>
 
 #ifdef RAD_HAVE_HIP
 #include <hip/hip_runtime.h>
@@ -84,6 +90,8 @@ static const RadOpSchema* (*P_sat)(int) = nullptr;
 static int (*P_gen_count)(void) = nullptr;
 static const RadKernelInfo* (*P_gen_at)(int) = nullptr;
 static int (*P_ref_scount)(void) = nullptr;
+static int (*P_gen_scount)(void) = nullptr;
+static const RadOpSchema* (*P_gen_sat)(int) = nullptr;
 static const RadOpSchema* (*P_ref_sat)(int) = nullptr;
 
 static int rows() { return P_count ? P_count() : 0; }
@@ -94,8 +102,10 @@ static const RadOpSchema* schema_at(int i) { return P_sat ? P_sat(i) : nullptr; 
 static void* sym_r3d_or_gen(const char* sym) {
     if (!sym) return nullptr;
     if (void* p = dlsym(g_h, sym)) return p;
-    if (g_h_gen && !std::strncmp(sym, "r3d_", 4)) {
-        const std::string gsym = std::string("gen_") + (sym + 4);
+    /* r3d_rad_x and libhalo's r3dh_rad_x are both gen_rad_x in libgeneric. */
+    const size_t pre = !std::strncmp(sym, "r3d_", 4) ? 4 : !std::strncmp(sym, "r3dh_", 5) ? 5 : 0;
+    if (g_h_gen && pre) {
+        const std::string gsym = std::string("gen_") + (sym + pre);
         if (void* p = dlsym(g_h_gen, gsym.c_str())) return p;
     }
     return nullptr;
@@ -140,12 +150,25 @@ static void fail(const char* fmt, ...) {
 static void skip(const char* fmt, ...) {
     va_list ap; va_start(ap, fmt); say("skip", fmt, ap); va_end(ap); ++g_skip;
 }
+/* The value-check sections' stage trace: one short line before each external call (library
+ * load, oracle fold, device launch, sync), so a hang in a device run pinpoints the stage --
+ * stdout is unbuffered (main's setvbuf), making the last line printed the last thing that
+ * worked. The row loop does not use it: 352 rows would drown it. */
+static void vtrace(const char* fmt, ...) {
+    va_list ap; va_start(ap, fmt); say("...", fmt, ap); va_end(ap);
+}
 
 static const RadOpSchema* find_schema(const char* op) {
     if (!op) return nullptr;
     for (int i = 0; i < schemas(); ++i) {
         const RadOpSchema* s = schema_at(i);
         if (s && s->op && !std::strcmp(s->op, op)) return s;
+    }
+    if (P_gen_scount && P_gen_sat) {
+        for (int i = 0; i < P_gen_scount(); ++i) {
+            const RadOpSchema* s = P_gen_sat(i);
+            if (s && s->op && !std::strcmp(s->op, op)) return s;
+        }
     }
     if (P_ref_scount && P_ref_sat) {
         for (int i = 0; i < P_ref_scount(); ++i) {
@@ -178,7 +201,7 @@ static bool is_expert_iqr_row(const char* name) {
 /* libhalo's grouped IQR GEMM (31a): canonical expert planes need the row's layout hooks, so the row loop
  * checks the hooks are there and skips the run; check_moe_iqr_numerics() (31a2) runs it by value. */
 static bool is_moe_gemm_iqr_row(const char* name) {
-    return name && !std::strcmp(name, "moe_gemm_iqr");
+    return name && (!std::strcmp(name, "moe_gemm_iqr") || !std::strcmp(name, "moe_gemm_iqr_mod4"));
 }
 
 /* The dense IQR rows: libr3d's scalar row and the two lane-layout rows ported from libhalo (20b, 20c). Each carries
@@ -190,7 +213,14 @@ static bool is_dense_iqr_row(const char* name) {
 }
 
 static bool is_head_iqr_row(const char* name) {
-    return name && (!std::strcmp(name, "embed_lookup_iqr") || !std::strcmp(name, "logits_gemm_vocab_iqr"));
+    return name && (!std::strcmp(name, "embed_lookup_iqr") || !std::strcmp(name, "logits_gemm_vocab_iqr")
+                    || !std::strcmp(name, "logits_gemm_iqr"));
+}
+
+static bool is_bf16x12_row(const char* name) {
+    return name && (!std::strcmp(name, "gemm_bf16x12_nt_m16") ||
+                    !std::strcmp(name, "gemm_bf16x12_nt_m64") ||
+                    !std::strcmp(name, "gemm_bf16x12_nt_tiled"));
 }
 
 static void check_table() {
@@ -227,6 +257,10 @@ static void check_table() {
                          || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_halo_tiled")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_i8a8_halo_m16")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_i8a8_halo_tiled")
+                         || 0 == std::strcmp(k->name, "gemm_i8a8_rb8_tiled")
+                         || 0 == std::strcmp(k->name, "gemm_i8a8_rb32_tiled")
+                         || 0 == std::strcmp(k->name, "moe_gemm_w4a8_mod4")
+                         || 0 == std::strcmp(k->name, "moe_gemm_w4a8i8_mod4")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w2a8_halo");
         if (0 == std::strcmp(k->name, "prefetch")) {
             /* Reads the stored bytes whatever their form: a layout hook (RAD_LAYOUT_ANY) only. */
@@ -239,7 +273,10 @@ static void check_table() {
             if (!k->layout || !k->relayout || !k->unrelayout || !k->opd_shape)
                 fail("row '%s' lacks a packed weight or operand description hook", k->name);
         } else if (is_head_iqr_row(k->name)) {
-            const bool vocab = !std::strcmp(k->name, "logits_gemm_vocab_iqr");
+            /* The two lm-head rows carry the full trio (layout, relayout, unrelayout) as libhalo's
+             * do; the embed row carries layout and relayout only. */
+            const bool vocab = !std::strcmp(k->name, "logits_gemm_vocab_iqr")
+                            || !std::strcmp(k->name, "logits_gemm_iqr");
             if (!k->layout || !k->relayout || vocab != (k->unrelayout != nullptr))
                 fail("row '%s' lacks its packed weight hooks", k->name);
         } else if (!std::strcmp(k->name, "hc_read_e4m3") || !std::strcmp(k->name, "mtp_enter_e4m3") ||
@@ -248,9 +285,31 @@ static void check_table() {
             /* Reversible layout hooks (libhalo E4M3 mixing / tap-major NHWC conv2d). */
             if (!k->layout || !k->relayout || !k->unrelayout)
                 fail("row '%s' lacks its reversible weight hooks", k->name);
+        } else if (is_bf16x12_row(k->name)) {
+            /* The bf16x12 weight's three hooks as a set: the stored form is the hooks' own, and
+             * the inverse must give the planes back (r3dh_bf16x12_layout.cpp). */
+            if (!k->layout || !k->relayout || !k->unrelayout)
+                fail("row '%s' lacks its bf16x12 weight hooks", k->name);
+        } else if (!std::strcmp(k->name, "gemm_i8a8_row")) {
+            /* The container-form row: the identity layout hook (r3dh_rad_layout_i8_rowmajor)
+             * describes the stored row-major plane as it lies, so there is no relayout and no
+             * unrelayout -- the one row whose layout hook is not one of a rewriting set. */
+            if (!k->layout || k->relayout || k->unrelayout)
+                fail("row '%s' has unexpected container-form hooks", k->name);
+        } else if (!std::strcmp(k->name, "gemm_i8a8_multi_m16")) {
+            /* The K-parallel multi-slice row: the i8_multi weight hooks as a set -- layout,
+             * relayout and its inverse, the thin wrappers over the i8_block hooks (r3dh_i8_layout.cpp)
+             * -- like the bf16x12 trio, so it is named here rather than through `joined`. */
+            if (!k->layout || !k->relayout || !k->unrelayout)
+                fail("row '%s' lacks its i8_multi weight hooks", k->name);
         } else if ((k->layout && !joined) || (k->layout && !k->relayout) || (k->relayout && !joined)
                    || (k->relayout && !k->layout)
-                   || (k->unrelayout && 0 != std::strcmp(k->name, "moe_gemm_w4nl"))) {
+                   /* The w4 mod 4 rows carry the same packed-weight hook family moe_gemm_w4nl
+                    * does -- the four-class view of one storage -- so the unrelayout exemption
+                    * covers them too. */
+                   || (k->unrelayout && 0 != std::strcmp(k->name, "moe_gemm_w4nl")
+                       && 0 != std::strcmp(k->name, "moe_gemm_w4a8_mod4")
+                       && 0 != std::strcmp(k->name, "moe_gemm_w4a8i8_mod4"))) {
             fail("row '%s' declares a layout hook; libr3d stores weights in order", k->name);
         }
         if (!k->computes || !*k->computes || !k->shape || !*k->shape || !k->dtypes ||
@@ -490,6 +549,118 @@ static void check_band_reach() {
     dlclose(h);
 }
 
+/* ---- attn_paged row selection at Nemotron-H's gqa 16, by the table ----------------------------
+ * The core's selector (core/plugin/select.cpp) scans the plugin's rows for the op, keeps those
+ * whose constraints hold over the geometry, and takes the highest priority -- a tie goes to the
+ * row declared first. Nemotron-H's 32 over 2 (gqa 16, head_dim 128, bf16 cache) used to resolve
+ * to the native generic rows, declared first at the same priority as the ported gqa-16 rows, and
+ * the native shims refuse every gqa outside {1,2,4,8} -- the prefill died at issue. This repeats
+ * the scan over the row table for the model's exact geometries (prefill and decode, bf16 and i8
+ * caches), the gqa-8 guards the native rows must still win so the band fix cannot over-exclude,
+ * and the fp8 geometry the band fix deliberately leaves alone (no ported fp8 gqa-16 row exists,
+ * so the native fp8 row is the sole candidate whatever the ratio). A table check: no device. */
+static void check_attn_gqa16_selection() {
+    std::printf("== attn_paged row selection at Nemotron-H's gqa 16\n");
+
+    /* constraint_holds (core/util/rad_util.cpp) over the supplied geometry. */
+    auto holds = [](const RadConstraint& c, const std::vector<RadParam>& g) {
+        const RadParam* v = nullptr;
+        for (const RadParam& p : g)
+            if (p.key && c.key && !std::strcmp(p.key, c.key)) { v = &p; break; }
+        if (!v) return false;   /* a constraint on a key the geometry lacks does not hold */
+        if (c.op == RAD_C_IN) {
+            char buf[32];
+            const char* s = v->kind == RAD_P_STR ? v->sval
+                          : (v->kind == RAD_P_INT
+                                 ? (std::snprintf(buf, sizeof buf, "%lld", v->ival), buf)
+                                 : nullptr);
+            if (!s) return false;
+            const std::string want(s);
+            for (const char* t = c.sval ? c.sval : ""; *t;) {
+                const char* e = t;
+                while (*e && *e != ' ') ++e;
+                if (std::string(t, (size_t)(e - t)) == want) return true;
+                t = *e ? e + 1 : e;
+            }
+            return false;
+        }
+        if (v->kind != RAD_P_INT) return false;
+        switch (c.op) {
+            case RAD_C_EQ:  return v->ival == c.ival;
+            case RAD_C_LE:  return v->ival <= c.ival;
+            case RAD_C_GE:  return v->ival >= c.ival;
+            case RAD_C_DIV: return c.ival != 0 && (v->ival % c.ival) == 0;
+            default:        return false;
+        }
+    };
+
+    /* scan_rows (core/plugin/select.cpp) within one plugin: every device row of the op whose
+     * constraints hold, the highest priority wins, a tie to the row declared first. */
+    auto select = [&](const std::vector<RadParam>& g) -> const RadKernelInfo* {
+        const RadKernelInfo* best = nullptr;
+        for (int i = 0; i < rows(); ++i) {
+            const RadKernelInfo* k = row_at(i);
+            if (!k || !k->op || std::strcmp(k->op, "attn_paged")) continue;
+            if (k->domain != RAD_DOMAIN_DEVICE) continue;
+            bool m = true;
+            for (int c = 0; c < k->n_constraints && m; ++c) {
+                const RadConstraint& x = k->constraints[c];
+                /* A "device." key is a machine fact, not a geometry key (rad_types.h); no attn
+                 * row carries one, and the scan here has no measured facts to check it against. */
+                if (x.key && !std::strncmp(x.key, RAD_DEVICE_FACT_PREFIX,
+                                           std::strlen(RAD_DEVICE_FACT_PREFIX)))
+                    continue;
+                m = holds(x, g);
+            }
+            if (!m) continue;
+            if (!best || k->priority > best->priority) best = k;
+        }
+        return best;
+    };
+
+    /* Nemotron-H's declared geometry: head_dim 128, block 16, causal, no window, 2 KV heads over
+     * which the query heads are grouped (n_head = 2 * gqa), one sequence of up to 8192 keys. */
+    auto geom = [](long long ql, long long gqa, const char* kv) {
+        return std::vector<RadParam>{ st_pi("q_len", ql), st_pi("head_dim", 128),
+                                      st_pi("gqa", gqa), st_pi("block_size", 16),
+                                      st_pi("causal", 1), st_pi("window", 0),
+                                      st_pi("n_head", 2 * gqa), st_pi("max_seqs", 4),
+                                      st_pi("max_ctx", 8192), st_ps("q_dtype", "bf16"),
+                                      st_ps("kv_dtype", kv) };
+    };
+    struct Case { const char* what; std::vector<RadParam> g; const char* want; };
+    const Case cases[] = {
+        { "Nemotron-H prefill, bf16 cache", geom(658, 16, "bf16"),
+          "attn_prefill_h128_gqa16_bf16kv" },
+        { "Nemotron-H decode, bf16 cache", geom(1, 16, "bf16"),
+          "attn_decode_h128_gqa16_bf16kv" },
+        { "Nemotron-H decode at an 8-row verify, bf16 cache", geom(8, 16, "bf16"),
+          "attn_decode_h128_gqa16_bf16kv" },
+        { "Nemotron-H prefill, i8 cache", geom(658, 16, "i8"),
+          "attn_prefill_h128_gqa16_i8" },
+        { "Nemotron-H decode, i8 cache", geom(1, 16, "i8"),
+          "attn_decode_h128_gqa16_i8" },
+        /* The guards: at gqa 8 the band fix takes nothing from the rows that already serve it
+         * (the bf16 prefill goes to the WMMA row, decode to the native row; the band fix excludes
+         * only what the native shims refuse), and the fp8 rows keep their unbounded band. */
+        { "gqa 8 prefill keeps its bf16 row", geom(658, 8, "bf16"),
+          "attn_prefill_h128_gqa8_wmma_bf16" },
+        { "gqa 8 decode keeps the native bf16 row", geom(1, 8, "bf16"),
+          "attn_paged_bf16_decode" },
+        { "gqa 16 fp8 prefill stays on the native fp8 row (no ported fp8 gqa-16 row exists)",
+          geom(658, 16, "fp8_e4m3"), "attn_paged_fp8_prefill" },
+    };
+    for (const Case& c : cases) {
+        const RadKernelInfo* k = select(c.g);
+        if (!k) { fail("%s: no attn_paged row resolves", c.what); continue; }
+        if (std::strcmp(k->name, c.want))
+            fail("%s: resolved to '%s' (priority %d), expected '%s'", c.what, k->name,
+                 k->priority, c.want);
+        else
+            ok("%s: '%s' (priority %d)", c.what, k->name, k->priority);
+    }
+}
+
 /* ================================================================== the operand descriptions
  *
  * Against the schemas, for one geometry per op at real model widths (4096 hidden, 128 head, 11008
@@ -666,6 +837,23 @@ static void check_shapes() {
                   PI("causal", 1), PI("window", 2048), PS("q_dtype", "bf16"),
                   PS("kv_dtype", "i8"), PI("n_head", 16), PI("max_seqs", 1),
                   PI("max_ctx", 132096) } },
+        /* The DFlash2 drafter's band: head_dim 128, gqa 8, window 2048 over the int8 cache
+         * (rows attn_prefill_h128_gqa8w_i8 / attn_decode_h128_gqa8w_i8). */
+        { "attn_paged", { PI("q_len", 8), PI("head_dim", 128), PI("gqa", 8), PI("block_size", 16),
+                          PI("causal", 1), PI("window", 2048), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "i8"), PI("n_head", 16), PI("ctx", 4096),
+                          PI("max_ctx", 4096), PI("max_seqs", 4) } },
+        /* The h128 i8 lattice's other ratios: gqa 1 (Unlimited-OCR's MHA decoder, window 0) and
+         * gqa 2 windowed (Qwen3-ASR's decoder family); the gqa 4 windowed band is the geometry
+         * above the int8 one. */
+        { "attn_paged", { PI("q_len", 1), PI("head_dim", 128), PI("gqa", 1), PI("block_size", 16),
+                          PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "i8"), PI("n_head", 10), PI("max_seqs", 4),
+                          PI("max_ctx", 4096) } },
+        { "attn_paged", { PI("q_len", 5), PI("head_dim", 128), PI("gqa", 2), PI("block_size", 16),
+                          PI("causal", 0), PI("window", 2048), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "i8"), PI("n_head", 16), PI("max_seqs", 8),
+                          PI("max_ctx", 262144) } },
         { "row_topk", { PI("M", 1792), PI("N", 130560), PI("R", 16), PS("dtype", "bf16") } },
         { "sample_argmax", { PI("M", 2048), PI("n_vocab", 130560) } },
         { "sample_temp", { PI("M", 2048), PI("n_vocab", 130560) } },
@@ -694,6 +882,89 @@ static void check_shapes() {
         { "dflash_tree", { PI("M", 256), PI("steps", 7), PI("top_k", 16), PI("rank", 256),
                            PI("n_vocab", 130560), PI("anchor_stride", 7), PI("nodes", 7),
                            PF("temp", 1.0), PS("dtype", "bf16") } },
+        /* Inkling 2's drafter-side fusions (worker H's port): the controller's band at a decode
+         * height, the two clip+norm+store fusions at a small head count, and the Q/R clip at the
+         * drafter's group widths. */
+        { "loop_ctl", { PI("M", 4), PI("n", 256), PI("rank", 64), PF("eps", 1e-5),
+                        PS("dtype", "bf16") } },
+        { "loop_ctl_blend", { PI("M", 8), PI("n", 256), PS("dtype", "bf16") } },
+        { "plane_copy", { PI("M", 8), PI("n", 256), PS("dtype", "bf16") } },
+        { "kv_clip_norm_store", { PI("M", 8), PI("head_dim", 128), PI("n_head_kv", 8),
+                                  PI("block_size", 16), PF("threshold", 0.0), PF("eps", 1e-6),
+                                  PS("kv_dtype", "bf16") } },
+        { "kv_clip_norm_store", { PI("M", 8), PI("head_dim", 128), PI("n_head_kv", 8),
+                                  PI("block_size", 16), PF("threshold", 0.0), PF("eps", 1e-6),
+                                  PS("kv_dtype", "i8") } },
+        { "qr_l2_clip", { PI("M", 8), PI("nq", 256), PI("gq", 64), PF("thrq", 0.9),
+                          PI("nr", 128), PI("gr", 32), PF("thrr", 0.9), PS("dtype", "bf16"),
+                          PF("floor", 1.0), PF("alpha", 0.0) } },
+        /* mla_attn's three forms over the shared latent cache: the wave band, and the E4M3 cache
+         * at the same band. The matrix and rows rows share this description (their bands narrow
+         * `heads`, which the engine's constraint check does, not the description). */
+        { "mla_attn", { PI("M", 8), PI("latent_dim", 512), PI("heads", 8), PI("blocks", 16),
+                        PI("block_size", 4), PF("scale", 0.0625), PS("dtype", "bf16") } },
+        { "mla_attn", { PI("M", 8), PI("latent_dim", 512), PI("heads", 8), PI("blocks", 16),
+                        PI("block_size", 4), PF("scale", 0.0625), PS("dtype", "bf16"),
+                        PS("kv_dtype", "fp8_e4m3") } },
+        /* The decompressed chain's expand, gate and pack rows (worker H's port): the block's rows
+         * at a small head count and page size, the gate at the widest input, the pack at the same
+         * band, and the dense expand at one sequence. */
+        { "mla_expand_paged", { PI("M", 8), PI("latent_dim", 512), PI("rope_dim", 64),
+                                PI("heads", 8), PI("block_size", 16), PI("n_seq", 1),
+                                PI("slots", 1), PS("dtype", "bf16") } },
+        { "mla_gate_slice", { PI("M", 8), PI("heads", 8), PI("in_dim", 512),
+                              PS("dtype", "bf16") } },
+        { "mla_q_pack", { PI("M", 8), PI("heads", 8), PS("dtype", "bf16") } },
+        { "mla_expand_rows", { PI("M", 8), PI("latent_dim", 512), PI("rope_dim", 64),
+                               PI("heads", 8), PI("block_size", 16), PI("n_seq", 1),
+                               PI("slots", 1), PS("dtype", "bf16") } },
+        /* The Lightning Indexer and sparse MLA rows (worker H's port): the block score at two
+         * sequences, the scatter, the token score at 16 heads with a window, the radix select,
+         * and the sparse attention at a decode geometry with rope, bf16 and i8 caches. */
+        { "dsa_score", { PI("M", 4), PI("n", 128), PI("heads", 32), PI("blocks", 8),
+                         PI("seqs", 2), PS("dtype", "fp8_e4m3") } },
+        { "dsa_index_store", { PI("M", 8), PI("n", 128), PI("block_size", 16) } },
+        { "dsa_token_score", { PI("M", 4), PI("n", 128), PI("heads", 16), PI("window", 8),
+                               PI("block_size", 16), PI("seqs", 2), PS("dtype", "fp8_e4m3") } },
+        { "dsa_token_select", { PI("M", 4), PI("topk", 8), PI("window", 4),
+                                PI("block_size", 16), PI("seqs", 2) } },
+        { "mla_attn_sparse", { PI("M", 4), PI("latent_dim", 512), PI("heads", 8),
+                               PI("rope_dim", 64), PI("block_size", 16), PF("scale", 0.0625),
+                               PS("dtype", "bf16") } },
+        { "mla_attn_sparse", { PI("M", 4), PI("latent_dim", 512), PI("heads", 8),
+                               PI("rope_dim", 64), PI("block_size", 16), PF("scale", 0.0625),
+                               PS("dtype", "bf16"), PS("kv_dtype", "i8") } },
+        /* The DSpark walk at a two-sequence, two-rank geometry with a mid-block step. */
+        { "dspark_walk_step", { PI("M", 2), PI("steps", 3), PI("step", 1), PI("rank", 64),
+                                PI("n_vocab", 512), PI("N", 256), PI("vocab_off", 0),
+                                PI("world", 2), PI("anchor_stride", 1), PI("form", 0),
+                                PI("succ_sharded", 0), PS("dtype", "f32") } },
+        /* DeepSeek-V4.1's elem ops, each inside its own shape hook's declines. */
+        { "token_map", { PI("M", 8), PI("n_vocab", 64) } },
+        { "ds41_rope_rows", { PI("M", 4), PI("n_head", 8), PI("head_dim", 64), PI("rot", 16),
+                              PI("off", 0), PI("inverse", 0), PS("mode", "neox"),
+                              PS("dtype", "bf16") } },
+        { "softmax_pool", { PI("M", 4), PI("n", 64), PI("ratio", 4), PS("dtype", "bf16") } },
+        { "entry_store", { PI("M", 4), PI("n", 64), PI("block_size", 16), PS("dtype", "bf16") } },
+        { "embed_lookup_planes", { PI("M", 4), PI("n_embd", 64), PI("n_vocab", 128),
+                                   PI("group", 8), PI("vocab_offset", 0), PS("dtype", "bf16") } },
+        { "ds41_vit_rope2d", { PI("M", 4), PI("head_dim", 64), PI("n_head", 8),
+                               PS("dtype", "bf16") } },
+        { "ds41_pack3x3", { PI("M", 9), PI("n", 3), PI("merge", 3), PS("dtype", "bf16") } },
+        { "ds41_span_rows", { PI("n", 64), PS("dtype", "bf16") } },
+        /* The mHC family: hc 4 at a modest n, the mixing's iterations inside 1..256. */
+        { "mhc_mix", { PI("M", 4), PI("n", 64), PI("hc", 4), PI("iterations", 2),
+                       PS("dtype", "bf16") } },
+        { "mhc_collapse", { PI("M", 4), PI("n", 64), PI("hc", 4), PS("dtype", "bf16") } },
+        { "mhc_collapse_rmsnorm", { PI("M", 4), PI("n", 64), PI("hc", 4), PS("dtype", "bf16") } },
+        { "mhc_post_collapse_rmsnorm", { PI("M", 4), PI("n", 64), PI("hc", 4),
+                                         PS("dtype", "bf16") } },
+        /* DeepSeek-V4.1's sparse indexer, inside each shape hook's declines. */
+        { "index_score", { PI("M", 4), PI("heads", 8), PI("dim", 128), PI("ratio", 4),
+                          PI("width", 64), PS("dtype", "bf16") } },
+        { "index_candidates", { PI("M", 4), PI("width", 64), PI("block", 4), PI("topk_blocks", 2),
+                                PI("ratio", 1) } },
+        { "index_topk", { PI("M", 4), PI("width", 64), PI("topk", 8), PI("ratio", 1) } },
     };
 #undef PI
 #undef PF
@@ -720,6 +991,11 @@ static void check_shapes() {
         RadShapeFn hook = nullptr;
         for (int i = 0; i < rows() && !row; ++i) {
             const RadKernelInfo* k = row_at(i);
+            if (k && k->op && !std::strcmp(k->op, gm.op) && k->opd_shape) row = k;
+        }
+        /* An op libr3d serves no longer: libgeneric's row describes it. */
+        for (int i = 0; !row && P_gen_count && P_gen_at && i < P_gen_count(); ++i) {
+            const RadKernelInfo* k = P_gen_at(i);
             if (k && k->op && !std::strcmp(k->op, gm.op) && k->opd_shape) row = k;
         }
         if (row) hook = row->opd_shape;
@@ -1039,6 +1315,27 @@ static void fill_plane(const RadOpdDesc& d, uint8_t* p, size_t nel, uint32_t see
     }
 }
 
+/* A cumulative-index plane (RAD_OPD_F_IDX_CU) is a sequence-boundary array, not a draw:
+ * cu[0] = 0, non-decreasing, cu[n-1] = the row count (idx_max). A random draw in [0, idx_max)
+ * leaves most rows outside every sequence, and the paged row then answers its contract's
+ * dead-history value (-inf), which the finiteness audit rightly refuses. The boundaries between
+ * zero and the row count are still drawn, so the fill exercises ragged sequences. Gated on the
+ * row at the call site: the other CU-flagged rows sweep ok today on the random draw, and this
+ * wave changes no row's device behaviour without evidence. */
+static void fill_cu_seqlens(uint8_t* p, size_t nel, long long total, uint32_t seed) {
+    uint32_t s = seed ? seed : 1u;
+    if (!nel) return;
+    int32_t* cu = (int32_t*)p;
+    if (total < 0) total = 0;
+    cu[0] = 0;
+    for (size_t i = 1; i + 1 < nel; ++i) {
+        const int32_t lo = cu[i - 1];
+        const int32_t span = (int32_t)total - lo;
+        cu[i] = lo + (span > 0 ? (int32_t)(xorshift(s) % (uint32_t)(span + 1)) : 0);
+    }
+    cu[nel - 1] = (int32_t)total;
+}
+
 /* The geometry a row runs at: the row's constraint values where it has them, real model widths
  * elsewhere, so the constraint table itself is what is tested. */
 static void make_params(Case& c, const RadKernelInfo* k, const RadOpSchema* s) {
@@ -1098,6 +1395,212 @@ static void make_params(Case& c, const RadKernelInfo* k, const RadOpSchema* s) {
             }
         }
         c.p[c.n_p++] = out;
+    }
+    /* The sink/rel/gate_quant shape hooks read n_head (rel also d_rel and extent) with a 0
+     * default, and those rows leave the keys unconstrained, so the pass above skips them and
+     * the shim declines the synthesized geometry (-18 at operand 7/8). Emit values inside the
+     * band the by-value checks verify -- nh = 2*gqa, d_rel 32, extent 256, every shape in D's
+     * 24-case table exercises -- gated on the op so no other row's synthesis changes.
+     * Precedent: 584c9d8d8 taught the moe_gemm_q builders the optional `split` operand. */
+    if (k->op && (!std::strcmp(k->op, "attn_paged_sink") || !std::strcmp(k->op, "attn_paged_rel") ||
+                  !std::strcmp(k->op, "attn_paged_gate_quant"))) {
+        long long gqa = 1;
+        for (int ci = 0; ci < k->n_constraints; ++ci) {
+            const RadConstraint& x = k->constraints[ci];
+            if (x.key && x.op == RAD_C_EQ && !std::strcmp(x.key, "gqa")) gqa = x.ival;
+        }
+        for (int i = 0; i < c.n_p; ++i)
+            if (c.p[i].key && !std::strcmp(c.p[i].key, "gqa") && c.p[i].kind == RAD_P_INT) gqa = c.p[i].ival;
+        struct Extra { const char* key; long long v; };
+        const Extra extra[] = { { "n_head", 2 * gqa }, { "d_rel", 32 }, { "extent", 256 } };
+        for (const Extra& e : extra) {
+            bool have = false;
+            for (int i = 0; i < c.n_p; ++i)
+                if (c.p[i].key && !std::strcmp(c.p[i].key, e.key)) have = true;
+            if (have || c.n_p >= 32) continue;
+            /* Only emitted when the schema declares the key, so sink never gains d_rel. */
+            for (int q = 0; q < s->n_params; ++q) {
+                const RadParamSpec& sp = s->params[q];
+                if (sp.key && !std::strcmp(sp.key, e.key)) {
+                    RadParam out{}; out.key = sp.key; out.kind = sp.type; out.ival = e.v;
+                    c.p[c.n_p++] = out;
+                    break;
+                }
+            }
+        }
+    }
+
+    /* scale_rows' kernel reads `act` as a name and serves "sigmoid" or "none" only -- an unknown
+     * name is refused -- but the synthesis default for the key is "silu" (the shared arm's
+     * activation), so the shim would decline the synthesized geometry at its act check. Emit the
+     * plain form for this op only, gated so no other row's synthesis changes. Precedent: the pass
+     * above. */
+    if (k->op && !std::strcmp(k->op, "scale_rows")) {
+        for (int i = 0; i < c.n_p; ++i)
+            if (c.p[i].key && !std::strcmp(c.p[i].key, "act") && c.p[i].kind == RAD_P_STR)
+                c.p[i].sval = "none";
+    }
+    /* The inkling rows (worker H's port from libr4d): the generic pass lands on each constraint's
+     * floor (M=1, n=1, rank=1, block_size=1), which is valid but degenerate -- every vectorised
+     * arm of the fused kernels stays cold. Raise them inside the rows' own bands (the same ones
+     * check_shapes' geometries describe), gated on the op so no other row's synthesis changes.
+     * A key the row's schema does not declare is never touched; only already-emitted int params
+     * are adjusted, so nothing new appears. Precedent: the sink/rel/gate_quant pass above. */
+    if (k->op && (!std::strcmp(k->op, "loop_ctl") || !std::strcmp(k->op, "loop_ctl_blend") ||
+                  !std::strcmp(k->op, "plane_copy") || !std::strcmp(k->op, "kv_clip_norm_store") ||
+                  !std::strcmp(k->op, "qr_l2_clip"))) {
+        struct Override { const char* key; long long v; };
+        const Override ov[] = {
+            { "M", 4 }, { "n", 256 }, { "rank", 64 },                        /* loop_ctl */
+            { "head_dim", 128 }, { "n_head_kv", 8 }, { "block_size", 16 },   /* kv_clip_norm_store */
+            { "nq", 256 }, { "gq", 64 }, { "nr", 128 }, { "gr", 32 },        /* qr_l2_clip */
+        };
+        for (const Override& o : ov)
+            for (int i = 0; i < c.n_p; ++i)
+                if (c.p[i].key && !std::strcmp(c.p[i].key, o.key) && c.p[i].kind == RAD_P_INT)
+                    c.p[i].ival = o.v;
+    }
+    /* The DSpark walk (worker H's port): the generic pass lands on the constraints' floors
+     * (M=1, steps=1, step=0, rank=32, n_vocab=1, N=0, world=1), which is valid but degenerate --
+     * an empty shard's merge-only step. Raise it to a two-sequence, two-rank walk at a mid-block
+     * step, inside the row's own bands, gated on the op so no other row's synthesis changes. */
+    if (k->op && !std::strcmp(k->op, "dspark_walk_step")) {
+        struct Override { const char* key; long long v; };
+        const Override ov[] = {
+            { "M", 2 }, { "steps", 3 }, { "step", 1 }, { "rank", 64 },
+            { "n_vocab", 512 }, { "N", 256 }, { "world", 2 },
+        };
+        for (const Override& o : ov)
+            for (int i = 0; i < c.n_p; ++i)
+                if (c.p[i].key && !std::strcmp(c.p[i].key, o.key) && c.p[i].kind == RAD_P_INT)
+                    c.p[i].ival = o.v;
+    }
+    /* The Lightning Indexer's block score (worker H's port): the generic pass lands on the
+     * constraints' floors (M=1, blocks=1, seqs=1), which is valid but degenerate -- one row,
+     * one block, one sequence. Raise it to the band the by-value check verifies (M=4, blocks=8,
+     * seqs=2, the geometry check_dsa_numerics' dsa_score case runs), gated on the op so no
+     * other row's synthesis changes. */
+    if (k->op && !std::strcmp(k->op, "dsa_score")) {
+        struct Override { const char* key; long long v; };
+        const Override ov[] = { { "M", 4 }, { "blocks", 8 }, { "seqs", 2 } };
+        for (const Override& o : ov)
+            for (int i = 0; i < c.n_p; ++i)
+                if (c.p[i].key && !std::strcmp(c.p[i].key, o.key) && c.p[i].kind == RAD_P_INT)
+                    c.p[i].ival = o.v;
+    }
+    /* mhc_mix's body refuses eps <= 0 (its Sinkhorn denominators); the generic pass emits the
+     * schema's required floats as 0.0. Set the libref contract's own values (the body's defaults
+     * in the fused norms read the same), gated on the op. */
+    if (k->op && !std::strcmp(k->op, "mhc_mix")) {
+        struct FOver { const char* key; double v; };
+        const FOver ov[] = { { "eps", 1e-6 }, { "hc_eps", 1e-6 } };
+        for (const FOver& o : ov)
+            for (int i = 0; i < c.n_p; ++i)
+                if (c.p[i].key && !std::strcmp(c.p[i].key, o.key) && c.p[i].kind == RAD_P_F64)
+                    c.p[i].dval = o.v;
+    }
+
+    /* scale_rows' kernel reads `act` as a name and serves "sigmoid" or "none" only -- an unknown
+     * name is refused -- but the synthesis default for the key is "silu" (the shared arm's
+     * activation), so the shim would decline the synthesized geometry at its act check. Emit the
+     * plain form for this op only, gated so no other row's synthesis changes. Precedent: the pass
+     * above. */
+    if (k->op && !std::strcmp(k->op, "scale_rows")) {
+        for (int i = 0; i < c.n_p; ++i)
+            if (c.p[i].key && !std::strcmp(c.p[i].key, "act") && c.p[i].kind == RAD_P_STR)
+                c.p[i].sval = "none";
+    }
+    /* The inkling rows (worker H's port from libr4d): the generic pass lands on each constraint's
+     * floor (M=1, n=1, rank=1, block_size=1), which is valid but degenerate -- every vectorised
+     * arm of the fused kernels stays cold. Raise them inside the rows' own bands (the same ones
+     * check_shapes' geometries describe), gated on the op so no other row's synthesis changes.
+     * A key the row's schema does not declare is never touched; only already-emitted int params
+     * are adjusted, so nothing new appears. Precedent: the sink/rel/gate_quant pass above. */
+    if (k->op && (!std::strcmp(k->op, "loop_ctl") || !std::strcmp(k->op, "loop_ctl_blend") ||
+                  !std::strcmp(k->op, "plane_copy") || !std::strcmp(k->op, "kv_clip_norm_store") ||
+                  !std::strcmp(k->op, "qr_l2_clip"))) {
+        struct Override { const char* key; long long v; };
+        const Override ov[] = {
+            { "M", 4 }, { "n", 256 }, { "rank", 64 },                        /* loop_ctl */
+            { "head_dim", 128 }, { "n_head_kv", 8 }, { "block_size", 16 },   /* kv_clip_norm_store */
+            { "nq", 256 }, { "gq", 64 }, { "nr", 128 }, { "gr", 32 },        /* qr_l2_clip */
+        };
+        for (const Override& o : ov)
+            for (int i = 0; i < c.n_p; ++i)
+                if (c.p[i].key && !std::strcmp(c.p[i].key, o.key) && c.p[i].kind == RAD_P_INT)
+                    c.p[i].ival = o.v;
+    }
+    /* The DSpark walk (worker H's port): the generic pass lands on the constraints' floors
+     * (M=1, steps=1, step=0, rank=32, n_vocab=1, N=0, world=1), which is valid but degenerate --
+     * an empty shard's merge-only step. Raise it to a two-sequence, two-rank walk at a mid-block
+     * step, inside the row's own bands, gated on the op so no other row's synthesis changes. */
+    if (k->op && !std::strcmp(k->op, "dspark_walk_step")) {
+        struct Override { const char* key; long long v; };
+        const Override ov[] = {
+            { "M", 2 }, { "steps", 3 }, { "step", 1 }, { "rank", 64 },
+            { "n_vocab", 512 }, { "N", 256 }, { "world", 2 },
+        };
+        for (const Override& o : ov)
+            for (int i = 0; i < c.n_p; ++i)
+                if (c.p[i].key && !std::strcmp(c.p[i].key, o.key) && c.p[i].kind == RAD_P_INT)
+                    c.p[i].ival = o.v;
+    }
+    /* The Lightning Indexer's block score (worker H's port): the generic pass lands on the
+     * constraints' floors (M=1, blocks=1, seqs=1), which is valid but degenerate -- one row,
+     * one block, one sequence. Raise it to the band the by-value check verifies (M=4, blocks=8,
+     * seqs=2, the geometry check_dsa_numerics' dsa_score case runs), gated on the op so no
+     * other row's synthesis changes. */
+    if (k->op && !std::strcmp(k->op, "dsa_score")) {
+        struct Override { const char* key; long long v; };
+        const Override ov[] = { { "M", 4 }, { "blocks", 8 }, { "seqs", 2 } };
+        for (const Override& o : ov)
+            for (int i = 0; i < c.n_p; ++i)
+                if (c.p[i].key && !std::strcmp(c.p[i].key, o.key) && c.p[i].kind == RAD_P_INT)
+                    c.p[i].ival = o.v;
+    }
+    /* mhc_mix's body refuses eps <= 0 (its Sinkhorn denominators); the generic pass emits the
+     * schema's required floats as 0.0. Set the libref contract's own values (the body's defaults
+     * in the fused norms read the same), gated on the op. */
+    if (k->op && !std::strcmp(k->op, "mhc_mix")) {
+        struct FOver { const char* key; double v; };
+        const FOver ov[] = { { "eps", 1e-6 }, { "hc_eps", 1e-6 } };
+        for (const FOver& o : ov)
+            for (int i = 0; i < c.n_p; ++i)
+                if (c.p[i].key && !std::strcmp(c.p[i].key, o.key) && c.p[i].kind == RAD_P_F64)
+                    c.p[i].dval = o.v;
+    }
+    /* The sink/rel/gate_quant shape hooks read n_head (rel also d_rel and extent) with a 0
+     * default, and those rows leave the keys unconstrained, so the pass above skips them and
+     * the shim declines the synthesized geometry (-18 at operand 7/8). Emit values inside the
+     * band the by-value checks verify -- nh = 2*gqa, d_rel 32, extent 256, every shape in D's
+     * 24-case table exercises -- gated on the op so no other row's synthesis changes.
+     * Precedent: 584c9d8d8 taught the moe_gemm_q builders the optional `split` operand. */
+    if (k->op && (!std::strcmp(k->op, "attn_paged_sink") || !std::strcmp(k->op, "attn_paged_rel") ||
+                  !std::strcmp(k->op, "attn_paged_gate_quant"))) {
+        long long gqa = 1;
+        for (int ci = 0; ci < k->n_constraints; ++ci) {
+            const RadConstraint& x = k->constraints[ci];
+            if (x.key && x.op == RAD_C_EQ && !std::strcmp(x.key, "gqa")) gqa = x.ival;
+        }
+        for (int i = 0; i < c.n_p; ++i)
+            if (c.p[i].key && !std::strcmp(c.p[i].key, "gqa") && c.p[i].kind == RAD_P_INT) gqa = c.p[i].ival;
+        struct Extra { const char* key; long long v; };
+        const Extra extra[] = { { "n_head", 2 * gqa }, { "d_rel", 32 }, { "extent", 256 } };
+        for (const Extra& e : extra) {
+            bool have = false;
+            for (int i = 0; i < c.n_p; ++i)
+                if (c.p[i].key && !std::strcmp(c.p[i].key, e.key)) have = true;
+            if (have || c.n_p >= 32) continue;
+            /* Only emitted when the schema declares the key, so sink never gains d_rel. */
+            for (int q = 0; q < s->n_params; ++q) {
+                const RadParamSpec& sp = s->params[q];
+                if (sp.key && !std::strcmp(sp.key, e.key)) {
+                    RadParam out{}; out.key = sp.key; out.kind = sp.type; out.ival = e.v;
+                    c.p[c.n_p++] = out;
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -2000,6 +2503,251 @@ static int build_expert_scale(Case& c, const RadOpSchema* s) {
     return 0;
 }
 
+/* mla_expand_paged's row-loop case: the op reads its offset operand on the HOST (the engine
+ * issues it as `praw(&block_arg)`), so the generic pass -- which hipMallocs every operand --
+ * would hand the launcher a device pointer to dereference at home. This builds the case by hand:
+ * one sequence, one slot, a block of rows starting at an offset, one dead row past the sequence's
+ * live rows, pitched tensors and poisoned guards, and the offset/rows pair in host memory. The
+ * launch below proves the row runs; check_mla_expand_paged carries the value checks against the
+ * host fold, libref having no row for this op. */
+static int build_mla_expand_paged(Case& c, const RadOpSchema* s) {
+    if (s->n_operands != 7) {
+        fail("mla_expand_paged: the schema has %d operands, not 7", s->n_operands);
+        return 1;
+    }
+    const long long heads = 8, bs = 16, Mband = 8, rows = 5, offset = 2, seqused = 6;
+    const long long D = 512, RD = 64, W = 576;
+    const long long blocks = (offset + rows + bs - 1) / bs, pages = blocks + 2;
+    const long long slots = 1, pps = (rows + bs - 1) / bs, P = slots * pps;
+    const long long krow = W + 5, kpage = bs * krow + 11, wrow = D + 7, orr = 512 + 7,
+                    ohs = bs * orr + 11, ospg = heads * ohs + 13;
+    c.n_p = 0;
+    const RadParam pp[] = { { "M", RAD_P_INT, Mband, 0, nullptr, 0.0 },
+                            { "heads", RAD_P_INT, heads, 0, nullptr, 0.0 },
+                            { "latent_dim", RAD_P_INT, D, 0, nullptr, 0.0 },
+                            { "rope_dim", RAD_P_INT, RD, 0, nullptr, 0.0 },
+                            { "block_size", RAD_P_INT, bs, 0, nullptr, 0.0 },
+                            { "offset", RAD_P_INT, offset, 0, nullptr, 0.0 },
+                            { "n_seq", RAD_P_INT, slots, 0, nullptr, 0.0 },
+                            { "slots", RAD_P_INT, slots, 0, nullptr, 0.0 },
+                            { "dtype", RAD_P_STR, 0, 0, (const char*)"bf16", 0.0 } };
+    for (const RadParam& q : pp) c.p[c.n_p++] = q;
+
+    uint32_t st = 0x5EED1235u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u;
+                       return (float)((int)(st >> 8) % 2001 - 1000) / 8000.0f; };
+    std::vector<uint16_t> kv((size_t)pages * kpage), w((size_t)heads * 256 * wrow);
+    for (auto& x : kv) x = f32_to_bf16(rnd());
+    for (auto& x : w)  x = f32_to_bf16(rnd());
+    std::vector<int32_t> table(blocks), su = { (int32_t)seqused };
+    for (long long b = 0; b < blocks; ++b) table[b] = (int32_t)((b + 1) % pages);
+    std::vector<uint16_t> out((size_t)P * ospg, 0);
+    std::vector<int32_t> eo(1, 0);
+    /* The praw pair outlives the builder: the launch reads it after this function returns. */
+    static int32_t off_h[2];
+    off_h[0] = (int32_t)offset; off_h[1] = (int32_t)rows;
+
+    struct { uint32_t dt; long long nel; long long rank; long long sh[4]; long long str[4]; } qd[6] = {
+        { RAD_BF16, pages * kpage, 4, { pages, 1, bs, W },    { kpage, kpage, krow, 1 } },
+        { RAD_I32,  blocks,        2, { 1, blocks },          { blocks, 1, 0, 0 } },
+        { RAD_I32,  1,             1, { 1 },                  { 1, 0, 0, 0 } },
+        { RAD_BF16, heads * 256 * wrow, 2, { heads * 256, D }, { wrow, 1, 0, 0 } },
+        { RAD_BF16, P * ospg,      4, { P, heads, bs, 512 },  { ospg, ohs, orr, 1 } },
+        { RAD_I32,  1,             1, { 1 },                  { 1, 0, 0, 0 } },
+    };
+    const void* src[6] = { kv.data(), table.data(), su.data(), w.data(), out.data(), eo.data() };
+    /* Schema order (kRadSo_277): kv, block_table, seqused, kv_b, out, offset, extent. qd[5] is
+     * the extent, which the schema puts at operand 6; the offset (operand 5) is the host praw
+     * pair, built after the loop. */
+    const int slot[6] = { 0, 1, 2, 3, 4, 6 };
+    for (int o = 0; o < 6; ++o) {
+        const size_t bytes = (size_t)qd[o].nel * dt_bytes(qd[o].dt);
+        void* d = nullptr;
+        if (hipMalloc(&d, bytes + 256) != hipSuccess) {
+            fail("mla_expand_paged: hipMalloc(%zu) failed", bytes + 256);
+            return 1;
+        }
+        c.dev.push_back(d);
+        char* base = (char*)d + 128;
+        std::memset(base, 0xa5, (size_t)qd[o].nel * dt_bytes(qd[o].dt));
+        std::memcpy(base, src[o], (size_t)qd[o].nel * dt_bytes(qd[o].dt));
+        RadTensor& t = c.t[slot[o]];
+        t = RadTensor{};
+        t.data = base; t.dtype = qd[o].dt; t.rank = (uint32_t)qd[o].rank;
+        for (long long r = 0; r < qd[o].rank; ++r) { t.shape[r] = qd[o].sh[r]; t.stride[r] = qd[o].str[r]; }
+    }
+    /* The offset operand: the host praw pair, exactly as the engine issues it. The launcher
+     * reads it on the host, so it is never a device allocation. */
+    c.t[5] = RadTensor{};
+    c.t[5].data = off_h; c.t[5].dtype = RAD_I32; c.t[5].rank = 1;
+    c.t[5].shape[0] = 2; c.t[5].stride[0] = 1;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ the DSA token score
+ *
+ * The token scorers' paged cache is a U8 plane whose last four columns of every row are an
+ * f32 key scale (the kernel reads it at column 128), and a column past pos - window + 1 is a
+ * dead column the row answers with its contract's -INFINITY. A byte-wise fill draws neither:
+ * random bytes in the scale columns are random f32 scales, and a random pos leaves dead
+ * columns. So the row is built by hand at an all-live geometry -- window 0, every row's pos at
+ * the last column -- with the value check's own fills (check_dsa_numerics' dsa_token_score
+ * case): E4M3 codes, positive powers of two as the scales, a valid ragged cu. The score output
+ * is NaN-poisoned, so a shim that returns RAD_OK without launching leaves NaN behind. */
+static int build_dsa_token_score(Case& c, const RadOpSchema* s, long long H) {
+    if (s->n_operands != 9) {
+        fail("dsa_token_score: the schema has %d operands, not 9", s->n_operands);
+        return 1;
+    }
+    const long long M = 4, n = 128, win = 0, bs = 16, seqs = 2;
+    const long long ctx = std::max<long long>(M, win + bs + 16);
+    const long long blocks = (ctx + bs - 1) / bs, cols = blocks * bs;
+    const long long pages = std::max<long long>(1, seqs * blocks);
+    c.n_p = 0;
+    const RadParam pp[] = { st_pi("M", M), st_pi("n", n), st_pi("heads", H), st_pi("window", win),
+                            st_pi("block_size", bs), st_pi("seqs", seqs),
+                            st_ps("dtype", "fp8_e4m3") };
+    for (const RadParam& q : pp) c.p[c.n_p++] = q;
+
+    uint32_t st = 0xD5A1235u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u;
+                       return (float)((int)((st >> 8) % 2001u) - 1000) / 1000.0f; };
+    std::vector<uint8_t> q((size_t)M * H * n), cache((size_t)pages * bs * (n + 4));
+    for (auto& x : q) x = f32_to_e4m3(rnd() * 16.0f);
+    for (long long p = 0; p < pages; ++p)
+        for (long long r = 0; r < bs; ++r) {
+            uint8_t* row = &cache[(size_t)(p * bs + r) * (n + 4)];
+            for (long long col = 0; col < n; ++col) row[col] = f32_to_e4m3(rnd() * 16.0f);
+            const float sc = std::ldexp(1.0f, -5 - (int)(p % 3));
+            std::memcpy(row + n, &sc, 4);
+        }
+    std::vector<float> qs((size_t)M * H, 1.0f), gate((size_t)M * H);
+    for (auto& x : gate) x = rnd();
+    std::vector<int32_t> bt((size_t)seqs * blocks), pos(M), cu((size_t)seqs + 1);
+    for (size_t e = 0; e < bt.size(); ++e) bt[e] = (int32_t)((e * 5 + 1) % pages);
+    for (long long m = 0; m < M; ++m) pos[m] = (int32_t)(cols - 1);   /* every column live */
+    cu[0] = 0; cu[seqs] = (int32_t)M;
+    for (size_t e = 1; e < (size_t)seqs; ++e) cu[e] = (int32_t)(M / 2);
+    std::vector<uint32_t> out((size_t)M * cols, 0x7fc00000u);          /* the NaN poison */
+
+    auto put = [&](int slot, uint32_t dt, std::initializer_list<long long> shape,
+                   const void* src) -> bool {
+        long long nel = 1;
+        for (long long dim : shape) nel *= dim;
+        const size_t bytes = (size_t)nel * dt_bytes(dt);
+        void* d = nullptr;
+        if (hipMalloc(&d, bytes ? bytes : 4) != hipSuccess) {
+            fail("dsa_token_score: hipMalloc(%zu) failed", bytes ? bytes : 4);
+            return false;
+        }
+        c.dev.push_back(d);
+        if (hipMemcpy(d, src, bytes, hipMemcpyHostToDevice) != hipSuccess) {
+            fail("dsa_token_score: hipMemcpy in failed");
+            return false;
+        }
+        RadTensor& t = c.t[slot];
+        t = RadTensor{};
+        t.data = d; t.dtype = dt; t.rank = (uint32_t)shape.size();
+        int r = 0;
+        for (long long dim : shape) t.shape[r++] = dim;
+        rad_tensor_pack(&t);
+        return true;
+    };
+    if (!put(0, RAD_F8E4M3, { M, H, n }, q.data()) ||
+        !put(1, RAD_F32, { M, H }, qs.data()) ||
+        !put(2, RAD_F32, { M, H }, gate.data()) ||
+        !put(3, RAD_U8, { pages, 1, bs, n + 4 }, cache.data()) ||
+        !put(4, RAD_I32, { seqs, blocks }, bt.data()) ||
+        !put(5, RAD_I32, { M }, pos.data()) ||
+        !put(6, RAD_I32, { seqs + 1 }, cu.data()) ||
+        !put(7, RAD_F32, { M, cols }, out.data()))
+        return 1;
+    c.t[8] = RadTensor{};   /* cu_part: absent */
+    return 0;
+}
+
+/* ------------------------------------------------------------------ the sparse MLA's i8 cache
+ *
+ * mla_attn_sparse_i8's cache row carries its dequant scales inside the row: the last four bytes
+ * are two f16 half scales (K and V) the kernel reads at row + latent_dim + rope_dim, and a
+ * byte-wise fill writes random bytes there -- random f16 patterns are NaN or Inf some 2% of the
+ * time per half, and one NaN scale poisons every output of the online softmax (the bf16 row has
+ * no embedded scales, which is why only this row fails). Built by hand with the value check's
+ * own fills (check_dsa_numerics' mla_attn_sparse i8 case): the codes random, both half scales
+ * 1.0 (0x3C00) so the dequant is the code itself, slots including dead entries, the output
+ * NaN-poisoned. */
+static int build_mla_attn_sparse_i8(Case& c, const RadOpSchema* s) {
+    if (s->n_operands != 7) {
+        fail("mla_attn_sparse: the schema has %d operands, not 7", s->n_operands);
+        return 1;
+    }
+    const long long M = 4, H = 8, L = 512, R = 64, bs = 16, max_sel = 32, pages = 4;
+    const long long row_elems = L + R + 4;
+    c.n_p = 0;
+    const RadParam pp[] = { st_pi("M", M), st_pi("latent_dim", L), st_pi("heads", H),
+                            st_pi("rope_dim", R), st_pi("block_size", bs),
+                            st_pf("scale", 0.0625), st_ps("dtype", "bf16"),
+                            st_ps("kv_dtype", "i8") };
+    for (const RadParam& q : pp) c.p[c.n_p++] = q;
+
+    uint32_t st = 0x1A2B3C4Du;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u;
+                       return (float)((int)((st >> 8) % 2001u) - 1000) / 1000.0f; };
+    std::vector<uint16_t> q((size_t)M * H * L), qr((size_t)M * H * R);
+    for (auto& x : q)  x = f32_to_bf16(rnd() * 0.25f);
+    for (auto& x : qr) x = f32_to_bf16(rnd());
+    std::vector<uint8_t> kv((size_t)pages * bs * row_elems);
+    for (long long p = 0; p < pages; ++p)
+        for (long long r = 0; r < bs; ++r) {
+            uint8_t* row = &kv[(size_t)(p * bs + r) * row_elems];
+            for (long long col = 0; col < L + R; ++col)
+                row[col] = (uint8_t)(int8_t)((int)(rnd() * 240.0f) - 120);
+            row[L + R] = 0x00; row[L + R + 1] = 0x3C;   /* both half scales 1.0 */
+            row[L + R + 2] = 0x00; row[L + R + 3] = 0x3C;
+        }
+    std::vector<int32_t> slots((size_t)M * max_sel), len(M);
+    for (size_t e = 0; e < slots.size(); ++e) {
+        const long long col = e % max_sel;
+        slots[e] = col % 5 == 4 ? -1 : (int32_t)(((e / max_sel) * 13 + col * 7) % (pages * bs));
+    }
+    for (long long m = 0; m < M; ++m) len[m] = (int32_t)(max_sel / 2 + (m % 3) * 2);
+    std::vector<float> sinks(H, 0.25f);
+    std::vector<uint16_t> out((size_t)M * H * L, 0x7fc0u);   /* the NaN poison */
+
+    auto put = [&](int slot, uint32_t dt, std::initializer_list<long long> shape,
+                   const void* src) -> bool {
+        long long nel = 1;
+        for (long long dim : shape) nel *= dim;
+        const size_t bytes = (size_t)nel * dt_bytes(dt);
+        void* d = nullptr;
+        if (hipMalloc(&d, bytes ? bytes : 4) != hipSuccess) {
+            fail("mla_attn_sparse_i8: hipMalloc(%zu) failed", bytes ? bytes : 4);
+            return false;
+        }
+        c.dev.push_back(d);
+        if (hipMemcpy(d, src, bytes, hipMemcpyHostToDevice) != hipSuccess) {
+            fail("mla_attn_sparse_i8: hipMemcpy in failed");
+            return false;
+        }
+        RadTensor& t = c.t[slot];
+        t = RadTensor{};
+        t.data = d; t.dtype = dt; t.rank = (uint32_t)shape.size();
+        int r = 0;
+        for (long long dim : shape) t.shape[r++] = dim;
+        rad_tensor_pack(&t);
+        return true;
+    };
+    if (!put(0, RAD_BF16, { M, H, L }, q.data()) ||
+        !put(1, RAD_BF16, { M, H, R }, qr.data()) ||
+        !put(2, RAD_I8, { pages, 1, bs, row_elems }, kv.data()) ||
+        !put(3, RAD_I32, { M, max_sel }, slots.data()) ||
+        !put(4, RAD_I32, { M }, len.data()) ||
+        !put(5, RAD_F32, { H }, sinks.data()) ||
+        !put(6, RAD_BF16, { M, H, L }, out.data()))
+        return 1;
+    return 0;
+}
+
 /* iota: one output plane, its length the row's M. The check below proves the values. */
 static int build_iota(Case& c, const RadOpSchema* s) {
     const long long M = 1000;
@@ -2060,6 +2808,61 @@ static int build_moe_scatter(Case& c, const RadOpSchema* s) {
     return 0;
 }
 
+/* moe_scatter_inv: the same sort and the same geometry, and the fifth operand is the inverse
+ * table the kernel also writes (-1 for a slot the sort dropped). */
+static int build_moe_scatter_inv(Case& c, const RadOpSchema* s) {
+    const long long M = 16, TK = 8, NE = 32, T = M * TK;
+    if (s->n_operands != 5) {
+        fail("moe_scatter_inv: the schema has %d operands, not 5", s->n_operands);
+        return 1;
+    }
+    case_set_params(c, { st_pi("M", M), st_pi("n_expert", NE), st_pi("top_k", TK) });
+    StLcg32 rng(0x5CA7u);
+    std::vector<int32_t> hids((size_t)T), hsorted((size_t)T, -1), hoff((size_t)(NE + 1), -1),
+        hcnt((size_t)NE, -1), hinv((size_t)T, -1);
+    for (auto& x : hids) x = (int32_t)(rng.next_u16() % (uint32_t)NE);
+    if (case_put_tensor(c, 0, "moe_scatter_inv", RAD_I32, { T }, hids.data()) ||
+        case_put_tensor(c, 1, "moe_scatter_inv", RAD_I32, { T }, hsorted.data()) ||
+        case_put_tensor(c, 2, "moe_scatter_inv", RAD_I32, { NE + 1 }, hoff.data()) ||
+        case_put_tensor(c, 3, "moe_scatter_inv", RAD_I32, { NE }, hcnt.data()) ||
+        case_put_tensor(c, 4, "moe_scatter_inv", RAD_I32, { T }, hinv.data()))
+        return 1;
+    return 0;
+}
+
+/* gemm_bf16_nt_multi: two slices over one activation (src absent -> both slices read a0), the m64
+ * leg's geometry (M = 16, K = 256); the row's own dispatcher splits the slices. The absent third
+ * slice stays an empty tensor, as the generic path leaves an absent operand. */
+static int build_gemm_nt_multi(Case& c, const RadOpSchema* s) {
+    const long long M = 16, K = 256, N0 = 128, N1 = 64;
+    if (s->n_operands != 8) {
+        fail("gemm_nt_multi: the schema has %d operands, not 8", s->n_operands);
+        return 1;
+    }
+    case_set_params(c, { st_pi("M", M), st_pi("K", K), st_pi("N0", N0), st_pi("N1", N1),
+                         st_ps("dtype", "bf16") });
+    uint32_t st = 0x6A17u;
+    auto rndf = [&]() { st = st * 1664525u + 1013904223u;
+                        return (float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
+    std::vector<uint16_t> ha0((size_t)(M * K)), ha1((size_t)(M * K)), hw0((size_t)(N0 * K)),
+        hw1((size_t)(N1 * K));
+    for (auto& x : ha0) x = f32_to_bf16(rndf());
+    for (auto& x : ha1) x = f32_to_bf16(rndf());
+    for (auto& x : hw0) x = f32_to_bf16(rndf());
+    for (auto& x : hw1) x = f32_to_bf16(rndf());
+    if (case_put_tensor(c, 0, "gemm_nt_multi", RAD_BF16, { M, K }, ha0.data()) ||
+        case_put_tensor(c, 1, "gemm_nt_multi", RAD_BF16, { N0, K }, hw0.data()) ||
+        case_put_tensor(c, 2, "gemm_nt_multi", RAD_BF16, { N1, K }, hw1.data()))
+        return 1;
+    c.t[3] = RadTensor{};   /* b2: absent */
+    if (case_put_tensor(c, 4, "gemm_nt_multi", RAD_BF16, { M, N0 }, nullptr) ||
+        case_put_tensor(c, 5, "gemm_nt_multi", RAD_BF16, { M, N1 }, nullptr) ||
+        case_put_tensor(c, 7, "gemm_nt_multi", RAD_BF16, { M, K }, ha1.data()))
+        return 1;
+    c.t[6] = RadTensor{};   /* y2: absent */
+    return 0;
+}
+
 static void moe_identity_route(long long T, long long NE, std::vector<int32_t>& hs,
                                std::vector<int32_t>& ho) {
     hs.resize((size_t)T);
@@ -2083,6 +2886,7 @@ static int build_moe_gemm_fp8_common(Case& c, const RadOpSchema* s, bool is_mxfp
     case_set_params(c, { st_pi("M", T), st_pi("N", N), st_pi("K", K), st_pi("n_expert", NE),
                          st_pi("top_k", TK), st_pi("group", 128), st_ps("a_order", "token"),
                          st_ps("dtype", is_mxfp4 ? "mxfp4a8" : "fp8a8f32") });
+    if (is_mxfp4) c.p[c.n_p++] = st_pi("a_group", 128);
 
     StLcg32 rng(is_mxfp4 ? 0x7A6B5C4Du : 0x0E0E5A1Cu);
     auto rnd = [&]() { return rng.next_u8(); };
@@ -2459,7 +3263,10 @@ static int build_moe_router_sigmoid(Case& c, const RadOpSchema* s) {
 }
 
 
-static int build_moe_gather(Case& c, const RadOpSchema* s, int inv) {
+/* inv: operand 2 is moe_gather_inv's inverse table rather than moe_gather's sorted_tok.
+ * act: the shared arm's activation; the r3dh gather serves "none" and "sigmoid" and declines
+ * anything else, so the inverse row's hand build passes "none" and its launch runs. */
+static int build_moe_gather(Case& c, const RadOpSchema* s, int inv, const char* act = "silu") {
     const long long M = 8, n = 128, TK = 2;   // T = 16
     const long long T = M * TK;
     if (s->n_operands != 6) { fail("moe_gather%s: the schema has %d operands, not 6",
@@ -2469,7 +3276,7 @@ static int build_moe_gather(Case& c, const RadOpSchema* s, int inv) {
                             { "n", RAD_P_INT, n, 0, nullptr, 0.0 },
                             { "top_k", RAD_P_INT, TK, 0, nullptr, 0.0 },
                             { "dtype", RAD_P_STR, 0, 0, (const char*)"bf16", 0.0 },
-                            { "act", RAD_P_STR, 0, 0, (const char*)"silu", 0.0 } };
+                            { "act", RAD_P_STR, 0, 0, act, 0.0 } };
     for (const RadParam& q : pp) c.p[c.n_p++] = q;
 
     uint32_t st = 0x0B0C0Du;
@@ -2885,11 +3692,16 @@ static int run_row(int i) {
         return 0;
     }
     if (is_moe_gemm_iqr_row(k->name)) {
-        skip("IQR expert tables need the row's relayout hooks; run by value in check_moe_iqr_numerics()");
+        if (!std::strcmp(k->name, "moe_gemm_iqr_mod4"))
+            skip("IQR expert tables need the row's relayout hooks; run by value in check_moe_mod4_numerics()");
+        else
+            skip("IQR expert tables need the row's relayout hooks; run by value in check_moe_iqr_numerics()");
         return 0;
     }
     if (is_head_iqr_row(k->name)) {
-        skip("packed tables need the IQR relayout; covered by r3dh_iqr_head_device_test_card");
+        skip(std::strcmp(k->name, "logits_gemm_iqr")
+                 ? "packed tables need the IQR relayout; covered by r3dh_iqr_head_device_test_card"
+                 : "packed codes need the IQR relayout; run by value in check_gemm_logits_numerics()");
         return 0;
     }
 #ifndef RAD_HAVE_HIP
@@ -2907,7 +3719,15 @@ static int run_row(int i) {
         skip("canonical operands require trellis relayout; covered by r3d_iqr_device_test_card and r3dh_iqr_layout_test");
         return 0;
     }
-    const int hand = k->opd_shape && 0 != std::strcmp(k->name, "dflash_conv_t2_g16_bf16") ? 0
+    /* The rows whose operand content the generic pass cannot draw are built by hand: the
+     * dflash conv's packed taps, the mla_expand_paged host praw (its launcher reads the offset
+     * operand on the host), the DSA token score's embedded f32 cache scales and all-live window
+     * geometry, and the sparse MLA's i8 cache with its embedded f16 half scales. */
+    const int hand = k->opd_shape && 0 != std::strcmp(k->name, "dflash_conv_t2_g16_bf16")
+                  && 0 != std::strcmp(k->name, "mla_expand_paged_bf16")
+                  && 0 != std::strcmp(k->name, "dsa_token_score_fp8")
+                  && 0 != std::strcmp(k->name, "dsa_token_score_lanes_fp8")
+                  && 0 != std::strcmp(k->name, "mla_attn_sparse_i8") ? 0
         : (0 == std::strcmp(k->name, "gemm_nt_q_w2a8_m16")) ? 1
         : (0 == std::strcmp(k->name, "gemm_nt_q_w4a16asym_m64")) ? 3
         : (0 == std::strcmp(k->name, "gemm_nt_q_w5a16_m64")) ? 4
@@ -2940,7 +3760,14 @@ static int run_row(int i) {
         : (0 == std::strcmp(k->name, "iota")) ? 27
         : (0 == std::strcmp(k->name, "moe_gemm_w4nl")) ? 28
         : (0 == std::strcmp(k->name, "dflash_conv_t2_g16_bf16")) ? 29
-        : (0 == std::strcmp(k->name, "gemm_nt_q_w2a8_halo")) ? 30 : 2;
+        : (0 == std::strcmp(k->name, "gemm_nt_q_w2a8_halo")) ? 30
+        : (0 == std::strcmp(k->name, "mla_expand_paged_bf16")) ? 31
+        : (0 == std::strncmp(k->name, "dsa_token_score_", 16)) ? 32
+        : (0 == std::strcmp(k->name, "mla_attn_sparse_i8")) ? 33
+        : (0 == std::strcmp(k->name, "moe_scatter_inv_i32")) ? 34
+        : (0 == std::strcmp(k->name, "moe_gather_inv_bf16")) ? 35
+        : (0 == std::strcmp(k->name, "gemm_bf16_nt_multi")) ? 36
+        : 2;
     if (hand == 2) { skip("no operand description, so no buffers to build"); return 0; }
     const RadOpSchema* s = find_schema(k->op);
     if (!s) { fail("no schema for '%s'", k->op); return 1; }
@@ -2979,6 +3806,12 @@ static int run_row(int i) {
                         : hand == 28 ? build_moe_gemm_w4nl(c, s)
                         : hand == 29 ? build_dflash_conv(c, s)
                         : hand == 30 ? build_w2a8_halo(c, s)
+                        : hand == 31 ? build_mla_expand_paged(c, s)
+                        : hand == 32 ? build_dsa_token_score(c, s, std::strcmp(k->name, "dsa_token_score_lanes_fp8") ? 16 : 4)
+                        : hand == 33 ? build_mla_attn_sparse_i8(c, s)
+                        : hand == 34 ? build_moe_scatter_inv(c, s)
+                        : hand == 35 ? build_moe_gather(c, s, 1, "none")
+                        : hand == 36 ? build_gemm_nt_multi(c, s)
                         : build_gdn_chunk_scan(c, s);
         if (rc) return 1;
         /* A hand builder sets its own parameter list (the model's band, or a form the row
@@ -3004,16 +3837,35 @@ static int run_row(int i) {
                              ? (size_t)(nel / 2)
                          : (size_t)nel * dt_bytes(d.dtype);
         std::vector<uint8_t> h(bytes ? bytes : 1);
-        fill_plane(d, h.data(), (size_t)nel, 0x9E3779B9u + (uint32_t)o * 7919u);
+        if (d.fill == RAD_FILL_INDEX && (d.flags & RAD_OPD_F_IDX_CU) &&
+            k->op && !std::strcmp(k->op, "dsa_score"))
+            fill_cu_seqlens(h.data(), (size_t)nel, d.idx_max, 0x9E3779B9u + (uint32_t)o * 7919u);
+        else
+            fill_plane(d, h.data(), (size_t)nel, 0x9E3779B9u + (uint32_t)o * 7919u);
+        /* The DSpark walk's keys plane is zeroed before the step by the row's own contract (the
+         * kernel atomicMax-es each sequence's best key into it); a random fill would race the
+         * keys against garbage instead of testing the step. */
+        if (k->op && !std::strcmp(k->op, "dspark_walk_step") &&
+            s->operands[o].name && !std::strcmp(s->operands[o].name, "keys"))
+            std::memset(h.data(), 0, bytes);
         /* TODO: pre-fill output planes with the dtype's NaN, to catch a shim that returns RAD_OK
          * without launching. Doing so makes `quant_act_i8_bf16` and `sample_logprobs_f32` die on
          * signal 11 in the spawned child (both pass with `--case`); both write planes the
          * reference pads. build_w2a8 already NaN-fills its output. */
+        const bool pinned = (k->layout || k->relayout) && s->operands[o].role != RAD_OPD_OUT;
         void* p = nullptr;
-        if (hipMalloc(&p, bytes) != hipSuccess) { fail("hipMalloc(%zu) failed", bytes); return 1; }
-        c.dev.push_back(p);
-        if (hipMemcpy(p, h.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
-            fail("hipMemcpy in failed"); return 1;
+        if (pinned) {
+            if (hipHostMalloc(&p, bytes ? bytes : 1, 0) != hipSuccess) {
+                fail("hipHostMalloc(%zu) failed", bytes); return 1;
+            }
+            c.host.push_back(p);
+            if (bytes) std::memcpy(p, h.data(), bytes);
+        } else {
+            if (hipMalloc(&p, bytes) != hipSuccess) { fail("hipMalloc(%zu) failed", bytes); return 1; }
+            c.dev.push_back(p);
+            if (hipMemcpy(p, h.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
+                fail("hipMemcpy in failed"); return 1;
+            }
         }
         t.data = p;
         long long acc = 1;
@@ -3086,6 +3938,30 @@ launched:
             if (hipMemcpy(h.data(), t.data, bytes, hipMemcpyDeviceToHost) != hipSuccess) {
                 fail("hipMemcpy out failed: operand %d ('%s'), %zu bytes", o, s->operands[o].name,
                      bytes); ret = 1; break;
+            }
+            /* The DSpark walk's keys plane holds u64 key slots (ordered score bits << 32 |
+             * ~id), not floats: read back as f32, the ~id word of every written key is a NaN
+             * pattern (an id below 2^23 has every exponent bit set), and the finiteness audit
+             * would flag the row's own contract. Zeroed before the launch, the canary here is
+             * that the step wrote: every sequence's key slot must come back non-zero. */
+            if (k->op && !std::strcmp(k->op, "dspark_walk_step") &&
+                s->operands[o].name && !std::strcmp(s->operands[o].name, "keys")) {
+                long long unwritten = 0;
+                for (long long r = 0; r < t.shape[0]; ++r) {
+                    unsigned long long u = 0;
+                    std::memcpy(&u, h.data() + (size_t)r * t.stride[0] * dt_bytes(t.dtype), 8);
+                    if (!u) ++unwritten;
+                }
+                if (unwritten) {
+                    fail("operand %d ('%s'): %lld of %lld sequence key slots unwritten",
+                         o, s->operands[o].name, unwritten, (long long)t.shape[0]);
+                    ret = 1;
+                } else {
+                    ok("ran, '%s' read back as %lld u64 key slots, every sequence's written "
+                       "(a u64 payload plane, so the f32 finiteness read-back does not apply)",
+                       s->operands[o].name, (long long)t.shape[0]);
+                }
+                continue;
             }
             int nan = 0, big = 0;
             for (long long e = 0; e < nel; ++e) {
@@ -3344,7 +4220,11 @@ inline long long dev_byte_diffs(const void* a0, const void* a1, size_t bytes,
                                 bool log_first = false) {
     std::vector<uint8_t> h0(bytes), h1(bytes);
     if (hipMemcpy(h0.data(), a0, bytes, hipMemcpyDeviceToHost) != hipSuccess ||
-        hipMemcpy(h1.data(), a1, bytes, hipMemcpyDeviceToHost) != hipSuccess) return -1;
+        hipMemcpy(h1.data(), a1, bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+        /* Clear the thread's last error, which a later case's launcher would read as its own. */
+        (void)hipGetLastError();
+        return -1;
+    }
     long long d = 0;
     for (size_t i = 0; i < bytes; ++i)
         if (h0[i] != h1[i]) {
@@ -3854,8 +4734,12 @@ static void check_moe_numerics() {
         return;
     }
 
-    const long long M = 12, TK = 2, NE = 6, N = 192;
-    for (int sorted_a = 0; sorted_a < 2; ++sorted_a) {
+    const long long TK = 2, NE = 6, N = 192;
+    /* 24 routed rows, then 160: a decode step's row count and a prefill's, which some rows serve
+     * with different kernels (moe_gemm_q at mxfp4a8 turns at 48). */
+    for (int leg = 0; leg < 4; ++leg) {
+        const int sorted_a = leg & 1;
+        const long long M = leg < 2 ? 12 : 80;
         const char* order = sorted_a ? "sorted" : "token";
         uint32_t st = 0x5EED0000u + (uint32_t)sorted_a;
         const Route r = route(M, TK, NE, st);
@@ -3906,17 +4790,22 @@ static void check_moe_numerics() {
                     ref[i * N + n] = acc;
                 }
             }
-            std::string what = std::string("moe_gemm bf16, a_order ") + order;
+            std::string what = std::string("moe_gemm bf16, a_order ") + order + (leg < 2 ? "" : ", 160 rows");
             if (rc != 0) fail("%s: the launch returned %d", what.c_str(), rc);
             else compare(what.c_str(), ref, y, 1e-2);
         }
 
-        /* ---- moe_gemm_q at fp8a8f32 (every impl arm) and mxfp4a8: the even and odd classes. */
-        for (int mx = 0; mx < 2; ++mx) {
+        /* ---- moe_gemm_q at fp8a8f32 (every impl arm) and mxfp4a8: the even and odd classes.
+         * mxfp4a8 runs at a_group 128, 64 and 32 (ERNIE-5.5's per-32 expert activations): the
+         * activation scale of k is column k / a_group. */
+        static const int kVar[][2] = { { 0, 128 }, { 1, 128 }, { 1, 64 }, { 1, 32 } };
+        for (const auto& var : kVar) {
+            const int mx = var[0];
+            const long long ag = var[1];
             const long long K = 256, NB = (N + 127) / 128;
             Dev dv;
             std::vector<uint8_t> ha(AR * K);
-            std::vector<float> has(AR * (K / 128));
+            std::vector<float> has(AR * (K / ag));
             for (auto& x : ha) x = e4();
             for (auto& x : has) x = 0.25f + std::fabs(rndf());
             /* Expert e's codes and scales, and their values for the reference. */
@@ -3954,7 +4843,7 @@ static void check_moe_numerics() {
                 for (long long n = 0; n < N; ++n) {
                     double acc = 0;
                     for (long long k = 0; k < K; ++k)
-                        acc += (double)e4m3_to_f32(ha[tk * K + k]) * has[tk * (K / 128) + k / 128] *
+                        acc += (double)e4m3_to_f32(ha[tk * K + k]) * has[tk * (K / ag) + k / ag] *
                                wval(e, n, k);
                     ref[i * N + n] = acc;
                 }
@@ -3967,7 +4856,7 @@ static void check_moe_numerics() {
             const uint32_t wdt = mx ? (uint32_t)RAD_FP4E2M1 : (uint32_t)RAD_F8E4M3;
             const uint32_t sdt = mx ? (uint32_t)RAD_U8 : (uint32_t)RAD_F32;
             RadTensor t[9] = { dense(dv.put_vec(ha), RAD_F8E4M3, AR, K),
-                               dense(dv.put_vec(has), RAD_F32, AR, K / 128),
+                               dense(dv.put_vec(has), RAD_F32, AR, K / ag),
                                table(dv, wc0, wdt, N, K), table(dv, ws0, sdt, srows, scols),
                                vec(dv.put(r.sorted.data(), T * 4), RAD_I32, T),
                                vec(dv.put(r.off.data(), (NE + 1) * 4), RAD_I32, NE + 1),
@@ -3979,17 +4868,19 @@ static void check_moe_numerics() {
                 const RadParam p[] = { pi("M", T), pi("N", N), pi("K", K), pi("n_expert", NE),
                                        pi("top_k", TK), pi("group", 128), ps("a_order", order),
                                        ps("dtype", mx ? "mxfp4a8" : "fp8a8f32"), pi("impl", impl),
-                                       pi("vgpr", 128), pi("acc", 0) };
+                                       pi("vgpr", 128), pi("acc", 0), pi("a_group", ag) };
                 RadArgs a{ t, 9, p, (int)(sizeof(p) / sizeof(p[0])), nullptr, 0, nullptr, 0, 1 };
                 const int rc = (mx ? mx_launch : q_launch)(&a, nullptr);
                 std::vector<uint16_t> y(T * N);
                 hipDeviceSynchronize();
                 StDevScope::get_into(t[8].data, y);
                 char what[96];
-                std::snprintf(what, sizeof what, "moe_gemm_q %s%s, a_order %s",
-                              mx ? "mxfp4a8" : "fp8a8f32",
+                std::snprintf(what, sizeof what, "moe_gemm_q %s%s, a_order %s%s",
+                              mx ? (ag == 128 ? "mxfp4a8" : ag == 64 ? "mxfp4a8 a_group 64"
+                                                                     : "mxfp4a8 a_group 32")
+                                 : "fp8a8f32",
                               mx ? "" : (impl == 0 ? " impl 0" : impl == 1 ? " impl 1" : " impl 2"),
-                              order);
+                              order, leg < 2 ? "" : ", 160 rows");
                 if (rc != 0) fail("%s: the launch returned %d", what, rc);
                 else compare(what, ref, y, 1e-2);
             }
@@ -4244,77 +5135,11 @@ static void check_rope_numerics() {
 #endif
 }
 
-/* ---- rope, the per-instance ladder: a launch that reads the table init built must write the very
- * bytes of a launch that builds the ladder into scratch (instance null). Same operands, same
- * params; neox and gptj, the three ladders, a partial rotary_dim, and the multi-component row. A
- * row whose init returns no instance (nothing cached) fails here, since the point is the cache. */
-static void check_rope_cache_numerics() {
-    std::printf("== rope, cached ladder against the per-launch ladder\n");
-#ifndef RAD_HAVE_HIP
-    skip("built without HIP: rope is not run");
-#else
-    using namespace moenum;
-    int ndev = 0;
-    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
-    struct Case { const char* row; const char* mode; const char* lad; long long rot; };
-    const Case cases[] = {
-        { "rope_bf16", "neox", nullptr, 64 },     { "rope_bf16", "neox", "rotary", 32 },
-        { "rope_bf16", "neox", "head", 32 },      { "rope_bf16", "gptj", nullptr, 64 },
-        { "rope_bf16", "gptj", "head", 32 },      { "rope_rows_bf16", "neox", "head", 32 },
-        { "rope_mc_bf16", "mrope", nullptr, 64 }, { "rope_mc_bf16", "imrope", "head", 32 },
-    };
-    const long long M = 37, hd = 64, n_head = 4, nkv = 2;
-    const long long width = (n_head + 2 * nkv) * hd;
-    int nc = 0, nfail = 0;
-    for (const Case& c : cases) {
-        const RadKernelInfo* k = find_row_any(c.row);
-        char what[128];
-        std::snprintf(what, sizeof(what), "%s %s ladder %s rotary_dim %lld", c.row, c.mode,
-                      c.lad ? c.lad : "absent", c.rot);
-        if (!k || !k->init || !k->fini || !k->launch) { fail("%s: row or its init is missing", what); ++nfail; continue; }
-        std::vector<uint16_t> x((size_t)(M * width));
-        for (size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16((float)(((long long)(i * 7) % 23) - 11) / 5.0f);
-        std::vector<int32_t> pos((size_t)M);
-        for (long long m = 0; m < M; ++m) pos[(size_t)m] = (int32_t)(m * 131 % 4093);
-        std::vector<RadParam> p = { pi("M", M), pi("head_dim", hd), pi("n_head", n_head),
-                                    pi("n_head_kv", nkv),
-                                    RadParam{ "theta", RAD_P_F64, 0, 0, nullptr, 10000.0 },
-                                    RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, 1.0 },
-                                    ps("mode", c.mode), pi("rotary_dim", c.rot) };
-        if (c.lad) p.push_back(ps("ladder", c.lad));
-        Dev dv;
-        void* dx[2] = { dv.put_vec(x), dv.put_vec(x) };
-        void* dp = dv.put_vec(pos);
-        void* rsc = dv.put(nullptr, 4096);
-        void* inst = nullptr;
-        const int irc = k->init(p.data(), (int)p.size(), 0, 1, &inst);
-        int rc[2] = { 1, 1 };
-        for (int w = 0; w < 2; ++w) {   /* 0: no instance (scratch ladder), 1: the cached ladder */
-            RadTensor t[2] = { dense(dx[w], RAD_BF16, M, width), vec(dp, RAD_I32, M) };
-            RadArgs a{ t, 2, p.data(), (int)p.size(), rsc, 4096, w ? inst : nullptr, 0, 1 };
-            rc[w] = k->launch(&a, nullptr);
-            hipDeviceSynchronize();
-        }
-        std::vector<uint16_t> g0(x.size()), g1(x.size());
-        StDevScope::get_into(dx[0], g0);
-        StDevScope::get_into(dx[1], g1);
-        k->fini(inst);
-        if (irc != RAD_OK || !inst) fail("%s: init returned %d, instance %s", what, irc, inst ? "set" : "null");
-        else if (rc[0] != 0 || rc[1] != 0) fail("%s: launches returned %d, %d", what, rc[0], rc[1]);
-        else if (std::memcmp(g0.data(), g1.data(), g0.size() * 2) != 0) fail("%s: cached and per-launch bytes differ", what);
-        else { ++nc; continue; }
-        ++nfail;
-    }
-    if (nfail) fail("rope cache: %d of %d cases failed", nfail, nc + nfail);
-    else ok("rope cache: %d cases byte-identical to the per-launch ladder", nc);
-#endif
-}
-
 /* ---- rope, YaRN --------------------------------------------------------------------------------
  * Gemma 4's global layers (head_dim 512, factor 1e30: the pairs past `high` do not turn) and a
  * mild YaRN with a magnitude other than 1. The row's launch must match libref within the rope
- * tolerance, and its cached instance -- and a stale instance keyed on other YaRN coefficients --
- * must reproduce the scratch launch byte for byte. */
+ * tolerance and leave the V heads alone. The row has no init (libgeneric's rope computes its
+ * ladder in the launch), so there is no cached instance to compare. */
 static void check_rope_yarn_numerics() {
     std::printf("== rope, YaRN, by value against libref\n");
 #ifndef RAD_HAVE_HIP
@@ -4322,7 +5147,7 @@ static void check_rope_yarn_numerics() {
 #else
     using namespace moenum;
     const RadKernelInfo* k = find_row_any("rope_bf16");
-    if (!k || !k->launch || !k->init || !k->fini) { fail("rope_bf16 or its init is missing"); return; }
+    if (!k || !k->launch) { fail("rope_bf16 is missing"); return; }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
     std::string path(g_plugin);
@@ -4371,57 +5196,31 @@ static void check_rope_yarn_numerics() {
                                     RadParam{ "yarn_low", RAD_P_F64, 0, 0, nullptr, c.yl },
                                     RadParam{ "yarn_high", RAD_P_F64, 0, 0, nullptr, c.yh },
                                     RadParam{ "yarn_magnitude", RAD_P_F64, 0, 0, nullptr, c.ym } };
-        /* 0: the row without an instance, 1: libref, 2: the row's own instance, 3: a stale one. */
-        Dev d[4];
-        void* dx[4];
-        void* rsc[4];
-        for (int w = 0; w < 4; ++w) {
+        /* 0: the row, 1: libref. */
+        Dev d[2];
+        void* dx[2];
+        void* dp[2];
+        RadTensor t[2][2];
+        for (int w = 0; w < 2; ++w) {
             dx[w] = d[w].put(x.data(), x.size() * 2);
-            rsc[w] = d[w].put(nullptr, 4096);
-        }
-        void* dp = d[1].put(pos.data(), pos.size() * 4);
-        /* the same positions buffer on every device copy: one more per copy */
-        void* dpx[4];
-        for (int w = 0; w < 4; ++w) dpx[w] = w == 1 ? dp : d[w].put(pos.data(), pos.size() * 4);
-        RadTensor t[4][2];
-        for (int w = 0; w < 4; ++w) {
+            dp[w] = d[w].put(pos.data(), pos.size() * 4);
             t[w][0] = dense(dx[w], RAD_BF16, M, row);
-            t[w][1] = vec(dpx[w], RAD_I32, M);
+            t[w][1] = vec(dp[w], RAD_I32, M);
         }
-        void* inst = nullptr;
-        const int irc = k->init(p.data(), (int)p.size(), 0, 1, &inst);
-        RadArgs a0{ t[0], 2, p.data(), (int)p.size(), rsc[0], 4096, nullptr, 0, 1 };
+        void* rsc = d[0].put(nullptr, 4096);
+        RadArgs a0{ t[0], 2, p.data(), (int)p.size(), rsc, 4096, nullptr, 0, 1 };
         const int r0 = k->launch(&a0, nullptr);
         RadArgs a1{ t[1], 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
         const int r1 = rk->launch(&a1, nullptr);
-        RadArgs a2{ t[2], 2, p.data(), (int)p.size(), rsc[2], 4096, inst, 0, 1 };
-        const int r2 = k->launch(&a2, nullptr);
-        std::vector<RadParam> sp = p;
-        for (RadParam& q : sp) {
-            if (!q.key) continue;
-            if (!std::strcmp(q.key, "yarn_factor")) q.dval = 8.0;
-            if (!std::strcmp(q.key, "yarn_low")) q.dval = 2.0;
-        }
-        void* stale = nullptr;
-        const int src = k->init(sp.data(), (int)sp.size(), 0, 1, &stale);
-        RadArgs a3{ t[3], 2, p.data(), (int)p.size(), rsc[3], 4096, stale, 0, 1 };
-        const int r3 = k->launch(&a3, nullptr);
         hipDeviceSynchronize();
-        k->fini(inst);
-        k->fini(stale);
-        if (irc != RAD_OK || !inst) { fail("%s: init returned %d, instance %s", what, irc, inst ? "set" : "null"); ++nfail; continue; }
-        if (src != RAD_OK || !stale) { fail("%s: the stale init returned %d, instance %s", what, src, stale ? "set" : "null"); ++nfail; continue; }
-        if (r0 != 0 || r1 != 0 || r2 != 0 || r3 != 0) {
-            fail("%s: launches returned %d, %d, %d, %d", what, r0, r1, r2, r3);
+        if (r0 != 0 || r1 != 0) {
+            fail("%s: launches returned %d (row) and %d (libref)", what, r0, r1);
             ++nfail;
             continue;
         }
         std::vector<uint16_t> got((size_t)(M * row)), want((size_t)(M * row));
-        std::vector<uint16_t> g2((size_t)(M * row)), g3((size_t)(M * row));
         StDevScope::get_into(dx[0], got);
         StDevScope::get_into(dx[1], want);
-        StDevScope::get_into(dx[2], g2);
-        StDevScope::get_into(dx[3], g3);
         std::vector<double> ref;
         std::vector<uint16_t> y;
         for (long long m = 0; m < M; ++m) {
@@ -4437,18 +5236,11 @@ static void check_rope_yarn_numerics() {
             const size_t base = (size_t)(m * row + n_rope * c.hd);
             for (long long e = 0; e < c.nkv * c.hd; ++e) v_moved += got[base + e] != x[base + e];
         }
-        if (v_moved) fail("%s: %lld values of the V heads moved", what, v_moved);
-        else ok("%s: the V heads byte for byte", what);
-        if (std::memcmp(got.data(), g2.data(), got.size() * 2) != 0) {
-            fail("%s: the cached ladder's bytes differ from the scratch ladder's", what);
-            ++nfail;
-        } else if (std::memcmp(got.data(), g3.data(), got.size() * 2) != 0) {
-            fail("%s: the stale instance's table was read (its bytes differ)", what);
-            ++nfail;
-        } else ++nc;
+        if (v_moved) { fail("%s: %lld values of the V heads moved", what, v_moved); ++nfail; }
+        else { ok("%s: the V heads byte for byte", what); ++nc; }
     }
     if (nfail) fail("rope YaRN: %d of %d cases failed", nfail, nc + nfail);
-    else ok("rope YaRN: %d cases, instance and stale-instance bytes equal the scratch launch", nc);
+    else ok("rope YaRN: %d cases against libref", nc);
 #endif
 }
 
@@ -4606,7 +5398,6 @@ static void check_qk_norm_rope_head_numerics() {
                       c.hd, c.rot, c.vn, c.bf16w ? "bf16" : "f32");
         Dev dv;
         void* qa = dv.put(x.data(), x.size() * 2);
-        void* qb = dv.put(x.data(), x.size() * 2);
         void* pd = dv.put(posv.data(), posv.size() * 4);
         void* gd = c.bf16w ? dv.put(wb.data(), wb.size() * 2)
                            : dv.put(wf.data(), wf.size() * 4);
@@ -4616,23 +5407,23 @@ static void check_qk_norm_rope_head_numerics() {
             pi("rotary_dim", c.rot), pi("v_norm", c.vn), ps("mode", "neox"),
             pf("theta", 10000.0), pf("eps", 1e-6), pf("scale", 1.0), pf("wadd", 0.0),
         };
-        auto call = [&](const RadKernelInfo* row, void* qd) -> int {
+        auto call = [&](const RadKernelInfo* row, void* qd, void* pdata, void* gdata) -> int {
             RadTensor t[4] = {};
             t[0] = dense(qd, RAD_BF16, M, width);
-            t[1] = vec(pd, RAD_I32, M);
-            t[2] = vec(gd, gdt, c.hd);
-            t[3] = vec(gd, gdt, c.hd);
+            t[1] = vec(pdata, RAD_I32, M);
+            t[2] = vec(gdata, gdt, c.hd);
+            t[3] = vec(gdata, gdt, c.hd);
             RadArgs a{ t, 4, pp.data(), (int)pp.size(), nullptr, 0, nullptr, 0, 1 };
             return row->launch(&a, nullptr);
         };
-        const int rc0 = call(k, qa);
-        const int rc1 = call(rk, qb);
+        std::vector<uint16_t> ha(x.size()), hb = x;
+        const int rc0 = call(k, qa, pd, gd);
+        const int rc1 = call(rk, hb.data(), posv.data(),
+                             c.bf16w ? (void*)wb.data() : (void*)wf.data());
         hipDeviceSynchronize();
         if (rc0 || rc1) { fail("%s: launches returned %d, %d", what, rc0, rc1); ++nfail; continue; }
 
-        std::vector<uint16_t> ha(x.size()), hb(x.size());
         hipMemcpy(ha.data(), qa, x.size() * 2, hipMemcpyDeviceToHost);
-        hipMemcpy(hb.data(), qb, x.size() * 2, hipMemcpyDeviceToHost);
         std::vector<double> ref;
         std::vector<uint16_t> y;
         ref.reserve(x.size());
@@ -4916,107 +5707,6 @@ static void check_qk_norm_rope_gate_kv_store_bf16_numerics() {
     check_qk_norm_rope_gate_kv_store_common(true);
 }
 
-/* ---- rope mrope / imrope, by value ---------------------------------------------------------------
- * [3, M] component-major positions (the three rows differ at every token), `sections`, neox pairing
- * (i, i + rot/2), one ladder in `den`. The mirror picks each frequency's component as libref's
- * rope_freqs: imrope 1 where i % 3 == 1 && i < 3*s1, 2 where i % 3 == 2 && i < 3*s2, else 0; mrope
- * contiguous sections. The last case is [M] positions with imrope: every component is that one. */
-static void check_rope_mc_numerics() {
-    std::printf("== rope mrope / imrope, by value\n");
-#ifndef RAD_HAVE_HIP
-    skip("built without HIP: rope_mc is not run");
-#else
-    using namespace moenum;
-    auto fn = (Launch)sym_r3d_or_gen("r3d_rad_rope_mc");
-    if (!fn) { fail("r3d_rad_rope_mc is missing"); return; }
-    int ndev = 0;
-    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
-    struct Case { const char* mode; const char* sec; long long rot; const char* ladder; bool multi; };
-    const Case cases[] = {
-        { "imrope", "11 11 10", 64, nullptr, true },
-        { "imrope", "6 5 5",    32, "head",  true },
-        { "mrope",  "16 8 8",   64, nullptr, true },
-        { "mrope",  "8 4 4",    32, "rotary", true },
-        { "imrope", "11 11 10", 64, nullptr, false },
-    };
-    const long long M = 5, hd = 64, n_head = 2, nkv = 1, n_rope = n_head + nkv;
-    const long long row = (n_head + 2 * nkv) * hd;
-    const float theta = 10000.0f;
-    const std::vector<int32_t> pos = { 0, 1, 7, 128, 4096,     /* component 0 */
-                                       3, 9, 2, 50, 100,       /* component 1 */
-                                       5, 5, 60, 1, 7 };       /* component 2 */
-    for (const Case& cs : cases) {
-        const bool imr = !std::strcmp(cs.mode, "imrope");
-        const long long half = cs.rot / 2;
-        const bool head = cs.ladder && !std::strcmp(cs.ladder, "head");
-        const long long den = head ? hd : cs.rot;
-        int sec[3] = { 0, 0, 0 };
-        std::sscanf(cs.sec, "%d %d %d", &sec[0], &sec[1], &sec[2]);
-        char what[128];
-        std::snprintf(what, sizeof(what), "rope %s sections \"%s\" rotary_dim %lld ladder %s, %s",
-                      cs.mode, cs.sec, cs.rot, cs.ladder ? cs.ladder : "absent",
-                      cs.multi ? "[3, M] positions" : "[M] positions");
-        std::vector<uint16_t> x((size_t)(M * row));
-        for (long long i = 0; i < M * row; ++i) {
-            float v = (float)(((i * 5) % 17) - 8) / 9.0f;
-            if (i % 13 == 0) v *= 4.0f;
-            x[(size_t)i] = f32_to_bf16(v);
-        }
-        Dev dv;
-        RadTensor t[2] = { dense(dv.put_vec(x), RAD_BF16, M, row),
-                           cs.multi ? dense(dv.put_vec(pos), RAD_I32, 3, M)
-                                    : vec(dv.put(pos.data(), (size_t)M * 4), RAD_I32, M) };
-        std::vector<RadParam> p = { pi("M", M), pi("head_dim", hd), pi("n_head", n_head),
-                                    pi("n_head_kv", nkv),
-                                    RadParam{ "theta", RAD_P_F64, 0, 0, nullptr, (double)theta },
-                                    RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, 1.0 },
-                                    ps("mode", cs.mode), ps("sections", cs.sec),
-                                    pi("rotary_dim", cs.rot) };
-        if (cs.ladder) p.push_back(ps("ladder", cs.ladder));
-        void* rsc = dv.put(nullptr, 4096);
-        const int rc = launch_sync(fn, t, 2, p, rsc, 4096);
-        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
-        auto got = StDevScope::get_vec<uint16_t>(t[0].data, x.size());
-        std::vector<double> ref;
-        std::vector<uint16_t> y;
-        long long v_moved = 0;
-        for (long long m = 0; m < M; ++m) {
-            const size_t base = (size_t)(m * row);
-            for (long long h = 0; h < n_rope; ++h) {
-                std::vector<double> w((size_t)hd);
-                for (long long e = 0; e < hd; ++e) w[(size_t)e] = bf16_to_f32(x[base + h * hd + e]);
-                for (long long i = 0; i < half; ++i) {
-                    int c = 0;
-                    if (cs.multi) {
-                        if (imr) {
-                            if (i % 3 == 1 && i < 3 * sec[1]) c = 1;
-                            else if (i % 3 == 2 && i < 3 * sec[2]) c = 2;
-                        } else if (i >= sec[0]) {
-                            c = (i >= sec[0] + sec[1]) ? 2 : 1;
-                        }
-                    }
-                    const float pp = (float)pos[(size_t)(c * M + m)];
-                    const float x0 = bf16_to_f32(x[base + h * hd + i]);
-                    const float x1 = bf16_to_f32(x[base + h * hd + i + half]);
-                    const float inv = 1.0f / powf(theta, (float)(2 * i) / (float)den);
-                    const float sn = sinf(pp * inv), cos_ = cosf(pp * inv);
-                    w[(size_t)i] = x0 * cos_ - x1 * sn;
-                    w[(size_t)(i + half)] = x0 * sn + x1 * cos_;
-                }
-                for (long long e = 0; e < hd; ++e) {
-                    ref.push_back(w[(size_t)e]); y.push_back(got[base + h * hd + e]);
-                }
-            }
-            for (long long e = 0; e < hd; ++e)
-                v_moved += got[base + n_rope * hd + e] != x[base + n_rope * hd + e];
-        }
-        compare(what, ref, y, 2e-3);
-        if (v_moved) fail("%s: %lld values of the V head moved", what, v_moved);
-        else ok("%s: the V head byte for byte", what);
-    }
-#endif
-}
-
 /* ---- the rotated int8 quantisers over a head-shaped x --------------------------------------------
  * The step hands had_quant_act_i8g an x of [M, heads, head_dim] (a gdn / attention output): the row
  * is the `n` parameter, not the last axis. At M=60 n=4096 group=256 (qwen3.5-35b-a3b-w4a8, step 0)
@@ -5183,109 +5873,6 @@ static void check_gated_had_g128_numerics() {
 #endif
 }
 
-/* ---- rope at mode axial (the vision tower's 2-D rotary, head_dim 72), by value ---------------------
- * The row rope_axial_bf16 against libref's `rope` at mode axial: [2, M] component-major positions
- * (row m / 7, column m % 7 + m * 3 % 11), `sections` "18 18" contiguous, each section on its own
- * ladder theta^(-2j/(2*s_c)), neox pairing over the full 72-wide heads. The row takes the ladder
- * from powf per pair, the reference from its host ladder, so the tolerance is 2e-3 (rope's bench
- * tolerance). The V heads must not move. The last case is [M] positions: every component is that
- * one, and the unit reads it as neox. */
-static void check_rope_axial_numerics() {
-    std::printf("== rope, mode axial, by value against libref\n");
-#ifndef RAD_HAVE_HIP
-    skip("built without HIP: rope axial is not run");
-#else
-    using namespace moenum;
-    const RadKernelInfo* k = find_row_any("rope_axial_bf16");
-    if (!k || !k->launch) { fail("rope_axial_bf16 is missing"); return; }
-    int ndev = 0;
-    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
-    std::string path(g_plugin);
-    const size_t slash = path.find_last_of('/');
-    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
-    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
-    auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
-    auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
-    const RadKernelInfo* rk = nullptr;
-    for (int i = 0; rc && ra && i < rc() && !rk; ++i) {
-        const RadKernelInfo* q = ra(i);
-        if (q && q->op && !std::strcmp(q->op, "rope") && q->launch) rk = q;
-    }
-    if (!rk) { skip("the reference declares no rope launch"); dlclose(h); return; }
-
-    struct Case { long long M, n_head, nkv; bool multi; };
-    const Case cases[] = { { 37, 16, 16, true }, { 2049, 16, 16, true },
-                           { 37, 4, 2, true },    { 37, 16, 16, false } };
-    const long long hd = 72, rot = 72;
-    for (const Case& c : cases) {
-        const long long row = (c.n_head + 2 * c.nkv) * hd;
-        const long long n_rope = c.n_head + c.nkv;
-        char what[160];
-        std::snprintf(what, sizeof(what),
-                      "rope_axial_bf16 M %lld head_dim 72 n_head %lld n_head_kv %lld sections "
-                      "\"18 18\", %s", c.M, c.n_head, c.nkv,
-                      c.multi ? "[2, M] positions" : "[M] positions");
-        std::vector<uint16_t> x((size_t)(c.M * row));
-        for (long long i = 0; i < c.M * row; ++i) {
-            float v = (float)(((i * 5) % 17) - 8) / 9.0f;
-            if (i % 13 == 0) v *= 4.0f;
-            x[(size_t)i] = f32_to_bf16(v);
-        }
-        std::vector<int32_t> pos((size_t)(c.multi ? 2 * c.M : c.M));
-        for (long long m = 0; m < c.M; ++m) {
-            if (c.multi) {
-                pos[(size_t)m] = (int32_t)(m / 7);
-                pos[(size_t)(c.M + m)] = (int32_t)(m % 7 + (m * 3) % 11);
-            } else {
-                pos[(size_t)m] = (int32_t)(m / 7);
-            }
-        }
-        std::vector<RadParam> p = { pi("M", c.M), pi("head_dim", hd), pi("n_head", c.n_head),
-                                    pi("n_head_kv", c.nkv),
-                                    RadParam{ "theta", RAD_P_F64, 0, 0, nullptr, 10000.0 },
-                                    RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, 1.0 },
-                                    ps("mode", "axial"), ps("sections", "18 18"),
-                                    pi("rotary_dim", rot) };
-        Dev d1, d2;
-        RadTensor t1[2] = { dense(d1.put(x.data(), x.size() * 2), RAD_BF16, c.M, row),
-                            c.multi ? dense(d1.put(pos.data(), pos.size() * 4), RAD_I32, 2, c.M)
-                                    : vec(d1.put(pos.data(), pos.size() * 4), RAD_I32, c.M) };
-        RadTensor t2[2] = { dense(d2.put(x.data(), x.size() * 2), RAD_BF16, c.M, row),
-                            c.multi ? dense(d2.put(pos.data(), pos.size() * 4), RAD_I32, 2, c.M)
-                                    : vec(d2.put(pos.data(), pos.size() * 4), RAD_I32, c.M) };
-        RadArgs a1{ t1, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
-        const int ret = k->launch(&a1, nullptr);
-        hipDeviceSynchronize();
-        if (ret != 0) { fail("%s: the row returned %d", what, ret); continue; }
-        RadArgs a2{ t2, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
-        const int rret = rk->launch(&a2, nullptr);
-        if (rret != 0) { fail("%s: the reference returned %d", what, rret); break; }
-        std::vector<uint16_t> got(x.size()), want(x.size());
-        StDevScope::get_into(t1[0].data, got);
-        StDevScope::get_into(t2[0].data, want);
-        std::vector<double> ref;
-        std::vector<uint16_t> y;
-        for (long long m = 0; m < c.M; ++m) {
-            const size_t base = (size_t)(m * row);
-            for (long long e = 0; e < n_rope * hd; ++e) {
-                ref.push_back(bf16_to_f32(want[base + e]));
-                y.push_back(got[base + e]);
-            }
-        }
-        compare(what, ref, y, 2e-3);
-        long long v_moved = 0;
-        for (long long m = 0; m < c.M; ++m) {
-            const size_t base = (size_t)(m * row + n_rope * hd);
-            for (long long e = 0; e < c.nkv * hd; ++e) v_moved += got[base + e] != x[base + e];
-        }
-        if (v_moved) fail("%s: %lld values of the V heads moved", what, v_moved);
-        else ok("%s: the V heads byte for byte", what);
-    }
-    dlclose(h);
-#endif
-}
-
 /* ---- attn_dense at head_dim 72 (the vision tower), by value against libref -------------------------
  * The row attn_vit_h72_bf16 (r3dh_attn_vit_h72.hip, libhalo's f16 WMMA kernel) against libref's
  * `attn_dense`. That reference is a HOST-domain kernel: it reads and writes the operand buffers
@@ -5397,6 +5984,1537 @@ static void check_attn_vit_h72_numerics() {
         else if (zero_rows) fail("%s: %lld rows left all zero", what, zero_rows);
     }
     dlclose(h);
+#endif
+}
+
+/* ---- the attn_dense lattice (h64..h1152), attn_cross and attn_prefix_self, by value against
+ * libref ---------------------------------------------------------------------------------------
+ * Wave 2's dense rows: h64/h96 and h256 at gqa 1/2/4/8, h512 at gqa 2/4/8 (halo_attn_dense_bf16.hip)
+ * and h512/h768/h1152 at gqa 1 (halo_attn_gen.hip's wide kernel), plus the two attn_cross rows and
+ * attn_prefix_self, all against libref's own oracles (`attn_dense`, `attn_cross`,
+ * `attn_prefix_self` — host-domain kernels that read and write the operand buffers themselves, so
+ * each gets a host copy of every operand while the row runs on device copies of the same values).
+ * bf16 operands with fp32 accumulation: the attention tolerance of tools/kbench_core.cpp (2e-2),
+ * both sides compared in value space (the oracle's bf16 out decoded to f64 against the row's). */
+static void check_attn_dense_lattice_numerics() {
+    std::printf("== attn_dense lattice + attn_cross + attn_prefix_self, by value against libref\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the dense lattice is not run");
+#else
+    using namespace moenum;
+    /* No device is a skip, as in run_row: a build machine runs the static phase alone. */
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
+    auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+    auto ref_row = [&](const char* op) -> const RadKernelInfo* {
+        for (int i = 0; rc && ra && i < rc(); ++i) {
+            const RadKernelInfo* r = ra(i);
+            if (r && r->op && !std::strcmp(r->op, op) && r->launch) return r;
+        }
+        return nullptr;
+    };
+    const RadKernelInfo* rk_dense = ref_row("attn_dense");
+    const RadKernelInfo* rk_cross = ref_row("attn_cross");
+    const RadKernelInfo* rk_ps = ref_row("attn_prefix_self");
+    auto row_of = [&](const char* name) -> const RadKernelInfo* {
+        for (int i = 0; i < rows(); ++i) {
+            const RadKernelInfo* r = row_at(i);
+            if (r && r->name && !std::strcmp(r->name, name) && r->launch) return r;
+        }
+        return nullptr;
+    };
+    /* One bf16 tensor family per geometry: [rows, heads, head_dim] contiguous. */
+    auto tok = [](void* d, long long rows, long long heads, long long hd) {
+        RadTensor t{};
+        t.data = d; t.dtype = RAD_BF16; t.rank = 3;
+        t.shape[0] = rows; t.shape[1] = heads; t.shape[2] = hd;
+        t.stride[0] = heads * hd; t.stride[1] = hd; t.stride[2] = 1;
+        return t;
+    };
+    auto fill = [](std::vector<uint16_t>& v, long long n, unsigned seed) {
+        uint32_t s = seed;
+        for (long long i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            v[(size_t)i] = f32_to_bf16((float)((int32_t)((s >> 8) & 0xffffu) % 2001 - 1000) / 250.0f);
+        }
+    };
+
+    /* ---- the dense lattice ------------------------------------------------------------------ */
+    struct DenseCase { const char* row; long long hd, gqa, causal, T, qh, nseg; long long seg[2]; };
+    const DenseCase dense_cases[] = {
+        { "attn_dense_h64_bf16",      64, 1, 0, 256, 4, 2, { 96, 160 } },
+        { "attn_dense_h64_bf16",      64, 1, 1, 128, 2, 1, { 128, 0 } },   /* causal leg */
+        { "attn_dense_h96_bf16",      96, 1, 0, 192, 2, 2, { 64, 128 } },
+        { "attn_dense_h256_bf16",    256, 1, 1,  96, 2, 2, { 64, 32 } },   /* msl 64 >= 33 */
+        { "attn_dense_h256_gqa2_bf16", 256, 2, 1, 64, 4, 2, { 32, 32 } },
+        { "attn_dense_h256_gqa4_bf16", 256, 4, 0, 48, 4, 1, { 48, 0 } },
+        { "attn_dense_h256_gqa8_bf16", 256, 8, 1, 32, 8, 1, { 32, 0 } },
+        { "attn_dense_h512_gqa2_bf16", 512, 2, 0, 64, 4, 2, { 32, 32 } },
+        { "attn_dense_h512_gqa4_bf16", 512, 4, 1, 32, 4, 1, { 32, 0 } },
+        { "attn_dense_h512_gqa8_bf16", 512, 8, 1, 32, 8, 1, { 32, 0 } },
+        { "attn_dense_h512_bf16",     512, 1, 0, 64, 2, 2, { 32, 32 } },   /* the wide kernel */
+        { "attn_dense_h640_bf16",     640, 1, 0, 32, 1, 2, { 16, 16 } },   /* r3dh_attn_wide */
+        { "attn_dense_h768_bf16",     768, 1, 0, 48, 1, 2, { 24, 24 } },
+        { "attn_dense_h1024_bf16",   1024, 1, 0, 24, 1, 2, { 12, 12 } },   /* r3dh_attn_wide */
+        { "attn_dense_h1152_bf16",   1152, 1, 0, 32, 1, 2, { 16, 16 } },
+    };
+    for (const DenseCase& c : dense_cases) {
+        const RadKernelInfo* k = row_of(c.row);
+        if (!k) { fail("%s: the row is missing", c.row); continue; }
+        if (!rk_dense) { fail("%s: the reference declares no attn_dense launch", c.row); continue; }
+        std::vector<int32_t> cu((size_t)c.nseg + 1);
+        cu[0] = 0;
+        for (int s = 0; s < c.nseg; ++s) cu[(size_t)s + 1] = cu[(size_t)s] + (int32_t)c.seg[s];
+        const long long kh = c.qh / c.gqa, tk = c.T;
+        const long long nq = c.T * c.qh * c.hd, nkv = tk * kh * c.hd;
+        std::vector<uint16_t> q((size_t)nq), kk((size_t)nkv), vv((size_t)nkv), got((size_t)nq);
+        fill(q, nq, 0x51DEu + (unsigned)c.hd);
+        fill(kk, nkv, 0x7A21u + (unsigned)c.hd);
+        fill(vv, nkv, 0x3C95u + (unsigned)c.hd);
+        std::vector<RadParam> p = { pi("M", c.T), pi("head_dim", c.hd), pi("gqa", c.gqa),
+                                    pi("causal", c.causal), ps("dtype", "bf16"),
+                                    pi("max_seqlen", c.seg[0] > c.seg[1] ? c.seg[0] : c.seg[1]) };
+        Dev dv;
+        RadTensor td[5] = { tok(dv.put_vec(q), c.T, c.qh, c.hd),
+                            tok(dv.put_vec(kk), tk, kh, c.hd),
+                            tok(dv.put_vec(vv), tk, kh, c.hd),
+                            vec(dv.put_vec(cu), RAD_I32, c.nseg + 1),
+                            tok(dv.put(nullptr, (size_t)nq * 2), c.T, c.qh, c.hd) };
+        std::vector<uint16_t> hq = q, hk = kk, hv = vv, hout((size_t)nq, 0);
+        RadTensor th[5] = { tok(hq.data(), c.T, c.qh, c.hd), tok(hk.data(), tk, kh, c.hd),
+                            tok(hv.data(), tk, kh, c.hd),
+                            vec(cu.data(), RAD_I32, c.nseg + 1),
+                            tok(hout.data(), c.T, c.qh, c.hd) };
+        char what[192];
+        std::snprintf(what, sizeof(what), "%s hd %lld gqa %lld causal %lld T %lld", c.row, c.hd,
+                      c.gqa, c.causal, c.T);
+        RadArgs a1{ td, 5, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int ret = k->launch(&a1, nullptr);
+        hipDeviceSynchronize();
+        if (ret != 0) { fail("%s: the row returned %d", what, ret); continue; }
+        RadArgs a2{ th, 5, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rret = rk_dense->launch(&a2, nullptr);
+        if (rret != 0) { fail("%s: the reference returned %d", what, rret); continue; }
+        StDevScope::get_into(td[4].data, got);
+        std::vector<double> ref((size_t)nq);
+        for (long long i = 0; i < nq; ++i) ref[(size_t)i] = bf16_to_f32(hout[(size_t)i]);
+        compare(what, ref, got, 2e-2);
+    }
+
+    /* ---- attn_cross: each entry's keys a run of their own ------------------------------------ */
+    struct CrossCase { const char* row; long long hd, gqa, causal, T, Tk, qh, nseg;
+                       long long seg[2], kseg[2]; };
+    const CrossCase cross_cases[] = {
+        { "attn_cross_h128_bf16", 128, 1, 0, 64, 96, 2, 2, { 32, 32 }, { 48, 48 } },
+        { "attn_cross_h128_bf16", 128, 2, 1, 48, 64, 4, 2, { 24, 24 }, { 32, 32 } },
+        { "attn_cross_h64_bf16",   64, 1, 0, 96, 32, 4, 1, { 96, 0 },  { 32, 0 } },
+    };
+    for (const CrossCase& c : cross_cases) {
+        const RadKernelInfo* k = row_of(c.row);
+        if (!k) { fail("%s: the row is missing", c.row); continue; }
+        if (!rk_cross) { fail("%s: the reference declares no attn_cross launch", c.row); continue; }
+        std::vector<int32_t> cu((size_t)c.nseg + 1), cuk((size_t)c.nseg + 1);
+        cu[0] = cuk[0] = 0;
+        for (int s = 0; s < c.nseg; ++s) {
+            cu[(size_t)s + 1] = cu[(size_t)s] + (int32_t)c.seg[s];
+            cuk[(size_t)s + 1] = cuk[(size_t)s] + (int32_t)c.kseg[s];
+        }
+        const long long kh = c.qh / c.gqa;
+        const long long nq = c.T * c.qh * c.hd, nkv = c.Tk * kh * c.hd;
+        std::vector<uint16_t> q((size_t)nq), kk((size_t)nkv), vv((size_t)nkv), got((size_t)nq);
+        fill(q, nq, 0x2E77u + (unsigned)c.hd);
+        fill(kk, nkv, 0x6B13u + (unsigned)c.hd);
+        fill(vv, nkv, 0x19A7u + (unsigned)c.hd);
+        std::vector<RadParam> p = { pi("M", c.T), pi("head_dim", c.hd), pi("gqa", c.gqa),
+                                    pi("causal", c.causal), ps("dtype", "bf16") };
+        Dev dv;
+        RadTensor td[6] = { tok(dv.put_vec(q), c.T, c.qh, c.hd),
+                            tok(dv.put_vec(kk), c.Tk, kh, c.hd),
+                            tok(dv.put_vec(vv), c.Tk, kh, c.hd),
+                            vec(dv.put_vec(cu), RAD_I32, c.nseg + 1),
+                            vec(dv.put_vec(cuk), RAD_I32, c.nseg + 1),
+                            tok(dv.put(nullptr, (size_t)nq * 2), c.T, c.qh, c.hd) };
+        std::vector<uint16_t> hq = q, hk = kk, hv = vv, hout((size_t)nq, 0);
+        RadTensor th[6] = { tok(hq.data(), c.T, c.qh, c.hd), tok(hk.data(), c.Tk, kh, c.hd),
+                            tok(hv.data(), c.Tk, kh, c.hd),
+                            vec(cu.data(), RAD_I32, c.nseg + 1),
+                            vec(cuk.data(), RAD_I32, c.nseg + 1),
+                            tok(hout.data(), c.T, c.qh, c.hd) };
+        char what[192];
+        std::snprintf(what, sizeof(what), "%s hd %lld gqa %lld causal %lld T %lld Tk %lld", c.row,
+                      c.hd, c.gqa, c.causal, c.T, c.Tk);
+        RadArgs a1{ td, 6, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int ret = k->launch(&a1, nullptr);
+        hipDeviceSynchronize();
+        if (ret != 0) { fail("%s: the row returned %d", what, ret); continue; }
+        RadArgs a2{ th, 6, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rret = rk_cross->launch(&a2, nullptr);
+        if (rret != 0) { fail("%s: the reference returned %d", what, rret); continue; }
+        StDevScope::get_into(td[5].data, got);
+        std::vector<double> ref((size_t)nq);
+        for (long long i = 0; i < nq; ++i) ref[(size_t)i] = bf16_to_f32(hout[(size_t)i]);
+        compare(what, ref, got, 2e-2);
+    }
+
+    /* ---- attn_prefix_self: a paged prefix plus the pass's own rows --------------------------- */
+    if (!rk_ps) { fail("attn_prefix_self_h128_bf16: the reference declares no attn_prefix_self launch"); }
+    else {
+        const RadKernelInfo* k = row_of("attn_prefix_self_h128_bf16");
+        if (!k) fail("attn_prefix_self_h128_bf16: the row is missing");
+        else {
+            const long long hd = 128, gqa = 2, kh = 2, qh = kh * gqa;
+            const long long rows = 12, nblk = 4, bs = 16;   /* two sequences: 5 + 7 rows */
+            std::vector<int32_t> cu{ 0, 5, 12 }, su{ 16, 32 };
+            std::vector<int32_t> bt{ 0, 1, 2, 3 };          /* two cache blocks a sequence */
+            const long long nq = rows * qh * hd, nk = rows * kh * hd, ncache = nblk * kh * bs * 2 * hd;
+            std::vector<uint16_t> q((size_t)nq), kk((size_t)nk), vv((size_t)nk),
+                cache((size_t)ncache), got((size_t)nq);
+            fill(q, nq, 0x41Cu + (unsigned)hd);
+            fill(kk, nk, 0x8D3Fu + (unsigned)hd);
+            fill(vv, nk, 0x276Bu + (unsigned)hd);
+            fill(cache, ncache, 0x6C19u + (unsigned)hd);
+            std::vector<RadParam> p = { pi("q_len", rows), pi("head_dim", hd), pi("gqa", gqa),
+                                        pi("block_size", bs), pi("causal", 1), ps("q_dtype", "bf16"),
+                                        ps("kv_dtype", "bf16") };
+            /* The cache is [blocks, kv_heads, block_size, 2*head_dim]: K and V a row, one f16
+             * scale tail per the paged row's 2*hd words. */
+            auto cache_t = [](void* d) {
+                RadTensor t{};
+                t.data = d; t.dtype = RAD_BF16; t.rank = 4;
+                t.shape[0] = 4; t.shape[1] = 2; t.shape[2] = 16; t.shape[3] = 256;
+                t.stride[0] = 2 * 16 * 256; t.stride[1] = 16 * 256; t.stride[2] = 256; t.stride[3] = 1;
+                return t;
+            };
+            auto bt_t = [](void* d) {
+                RadTensor t{};
+                t.data = d; t.dtype = RAD_I32; t.rank = 2;
+                t.shape[0] = 2; t.shape[1] = 2; t.stride[0] = 2; t.stride[1] = 1;
+                return t;
+            };
+            /* Two forms: the paged prefix (kv/bt/su present) and self-only (the three absent). */
+            for (int with_prefix = 1; with_prefix >= 0; --with_prefix) {
+                Dev dv;
+                RadTensor nullt{};   /* an absent optional operand is a null-data tensor */
+                RadTensor tq = tok(dv.put_vec(q), rows, qh, hd),
+                    tk = tok(dv.put_vec(kk), rows, kh, hd),
+                    tv = tok(dv.put_vec(vv), rows, kh, hd),
+                    tcache = with_prefix ? cache_t(dv.put_vec(cache)) : nullt,
+                    tbt = with_prefix ? bt_t(dv.put_vec(bt)) : nullt,
+                    tsu = with_prefix ? vec(dv.put_vec(su), RAD_I32, 2) : nullt,
+                    tcu = vec(dv.put_vec(cu), RAD_I32, 3);
+                RadTensor td[12] = { tq, tk, tv, tcache, tbt, tsu, tcu,
+                                     nullt, nullt, nullt, nullt,
+                                     tok(dv.put(nullptr, (size_t)nq * 2), rows, qh, hd) };
+                RadTensor hq = tok(q.data(), rows, qh, hd),
+                    hk = tok(kk.data(), rows, kh, hd),
+                    hv = tok(vv.data(), rows, kh, hd),
+                    hcache = with_prefix ? cache_t(cache.data()) : nullt,
+                    hbt = with_prefix ? bt_t(bt.data()) : nullt,
+                    hsu = with_prefix ? vec(su.data(), RAD_I32, 2) : nullt,
+                    hcu = vec(cu.data(), RAD_I32, 3);
+                std::vector<uint16_t> hout((size_t)nq, 0);
+                RadTensor th[12] = { hq, hk, hv, hcache, hbt, hsu, hcu,
+                                     nullt, nullt, nullt, nullt,
+                                     tok(hout.data(), rows, qh, hd) };
+                char what[192];
+                std::snprintf(what, sizeof(what), "attn_prefix_self_h128_bf16 %s gqa %lld causal 1",
+                              with_prefix ? "over a paged prefix" : "self-only");
+                RadArgs a1{ td, 12, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+                const int ret = k->launch(&a1, nullptr);
+                hipDeviceSynchronize();
+                if (ret != 0) { fail("%s: the row returned %d", what, ret); continue; }
+                RadArgs a2{ th, 12, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+                const int rret = rk_ps->launch(&a2, nullptr);
+                if (rret != 0) { fail("%s: the reference returned %d", what, rret); continue; }
+                StDevScope::get_into(td[11].data, got);
+                std::vector<double> ref((size_t)nq);
+                for (long long i = 0; i < nq; ++i) ref[(size_t)i] = bf16_to_f32(hout[(size_t)i]);
+                compare(what, ref, got, 2e-2);
+            }
+        }
+    }
+    dlclose(h);
+#endif
+}
+/* An avalanche hash for test data (r4d's st_mix32, copied): a value that depends on every bit of
+ * its index, so a wrong pitch or lane map reads unrelated numbers rather than a shifted copy. */
+static uint32_t w2_mix32(uint32_t x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+
+/* ================================================================== the wave-2 attention families
+ *
+ * vsa_select / attn_vsa, the Nemotron embedder's embed_attn, the SAM tower's sam_attn, UMT5's
+ * signed relative-position attention, Inkling 2's block-attention residuals, and the ERNIE-5.5
+ * HCA/VHA family. Every value check runs the row and the libref oracle over ONE set of operands --
+ * the row on device tensors, the oracle on host copies -- and compares the two outputs in one
+ * numeric space (bf16 values read as f32; the f32 operands stay f32). The HCA/VHA checks keep
+ * r4d's per-value bound and guard-byte audit; the rest use the house rel-L2 compare. The WMMA fast
+ * paths libr4d carries are not ported (r3dh_hca.hip's header says why); the scalar kernels cover
+ * every geometry below, so these checks exercise exactly what this branch serves. */
+static void check_attn_wave2_families_numerics() {
+    std::printf("== wave-2 attention families (vsa, embed, sam, umt5, res_mix, vha, hca), by value against libref\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the wave-2 families are not run");
+#else
+    using namespace moenum;
+    /* No device is a skip, as in run_row: a build machine runs the static phase alone. */
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto rc_fn = (int (*)(void))dlsym(h, "rad_kernel_count");
+    auto ra_fn = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+    auto ref_row = [&](const char* op) -> const RadKernelInfo* {
+        for (int i = 0; rc_fn && ra_fn && i < rc_fn(); ++i) {
+            const RadKernelInfo* r = ra_fn(i);
+            if (r && r->op && !std::strcmp(r->op, op) && r->launch) return r;
+        }
+        return nullptr;
+    };
+    auto row_of = [&](const char* name) -> const RadKernelInfo* {
+        for (int i = 0; i < rows(); ++i) {
+            const RadKernelInfo* r = row_at(i);
+            if (r && r->name && !std::strcmp(r->name, name) && r->launch) return r;
+        }
+        return nullptr;
+    };
+    /* Contiguous [s0, s1, ...]; the pitched families override the strides after. */
+    auto mk = [](void* d, uint32_t dt, const std::vector<int64_t>& shape) {
+        RadTensor t{};
+        t.data = d; t.dtype = dt; t.rank = (int)shape.size();
+        int64_t st = 1;
+        for (int i = (int)shape.size() - 1; i >= 0; --i) {
+            t.shape[i] = shape[(size_t)i]; t.stride[i] = st; st *= shape[(size_t)i];
+        }
+        return t;
+    };
+    auto f2b = [](float v) { return f32_to_bf16(v); };
+    auto b2f = [](uint16_t v) { return (double)bf16_to_f32(v); };
+    auto rnd = [](uint32_t i, int mod, int off) {   /* deterministic bf16 in [-off, off)/mod-ish */
+        return f32_to_bf16((float)((int)(w2_mix32(i) % (uint32_t)mod) - off) / (float)mod);
+    };
+
+    /* ---- the Nemotron embedder's eager attention: two segments, causal must be 0 --------------- */
+    {
+        const RadKernelInfo* rk_ea = ref_row("embed_attn");
+        struct ECase { const char* row; int64_t D, H, G, M; std::vector<int32_t> cu; };
+        const std::vector<ECase> cases = {
+            { "embed_attn_h64_bf16",  64, 4, 2, 20, { 0, 8, 20 } },
+            { "embed_attn_h128_bf16", 128, 2, 1, 12, { 0, 12 } },
+        };
+        for (const ECase& c : cases) {
+            const RadKernelInfo* k = row_of(c.row);
+            if (!k) { fail("%s: the row is missing", c.row); continue; }
+            if (!rk_ea) { fail("%s: the reference declares no embed_attn launch", c.row); continue; }
+            const int64_t kh = c.H / c.G, W = c.H * c.D;
+            const int64_t nq = c.M * W, nkv = c.M * kh * c.D;
+            std::vector<uint16_t> hq((size_t)nq), hkk((size_t)nkv), hvv((size_t)nkv);
+            for (size_t i = 0; i < hq.size(); ++i) hq[i] = rnd((uint32_t)i, 2001, 1000);
+            for (size_t i = 0; i < hkk.size(); ++i) hkk[i] = rnd((uint32_t)i + 0x2f6eul, 2001, 1000);
+            for (size_t i = 0; i < hvv.size(); ++i) hvv[i] = rnd((uint32_t)i + 0x13fdul, 2001, 1000);
+            std::vector<RadParam> ps = { pi("M", c.M), pi("head_dim", c.D), pi("gqa", c.G),
+                                         pi("causal", 0), st_ps("dtype", "bf16") };
+            Dev dv;
+            void* dq = dv.put_vec(hq); void* dkk = dv.put_vec(hkk); void* dvv = dv.put_vec(hvv);
+            void* dcu = dv.put_vec(c.cu); void* dout = dv.alloc((size_t)nq * 2);
+            if (!dq || !dkk || !dvv || !dcu || !dout) { fail("%s: alloc failed", c.row); continue; }
+            std::vector<RadTensor> ts = { mk(dq, RAD_BF16, { c.M, W }), mk(dkk, RAD_BF16, { c.M, kh * c.D }),
+                                          mk(dvv, RAD_BF16, { c.M, kh * c.D }),
+                                          mk(dcu, RAD_I32, { (int64_t)c.cu.size() }),
+                                          mk(dout, RAD_BF16, { c.M, W }) };
+            const int rc = st_launch(k, ts, ps);
+            std::vector<uint16_t> got((size_t)nq);
+            StDevScope::get_into(dout, got);
+            std::vector<uint16_t> want((size_t)nq, 0);
+            std::vector<RadTensor> ots = { mk(hq.data(), RAD_BF16, { c.M, W }),
+                                           mk(hkk.data(), RAD_BF16, { c.M, kh * c.D }),
+                                           mk(hvv.data(), RAD_BF16, { c.M, kh * c.D }),
+                                           mk(const_cast<void*>(static_cast<const void*>(c.cu.data())),
+                                              RAD_I32, { (int64_t)c.cu.size() }),
+                                           mk(want.data(), RAD_BF16, { c.M, W }) };
+            const int orc = st_launch(rk_ea, ots, ps);
+            if (rc != RAD_OK) fail("%s: the row returned %d", c.row, rc);
+            else if (orc != RAD_OK) fail("%s: the reference returned %d", c.row, orc);
+            else {
+                std::vector<double> ref((size_t)nq);
+                for (size_t i = 0; i < ref.size(); ++i) ref[i] = b2f(want[i]);
+                compare(c.row, ref, got, 2e-2);
+            }
+        }
+    }
+
+    /* ---- the SAM tower's windowed attention: four geometries, host-port contract ---------------
+     * Ported from libr4d's sam_attn_case: q/k/v at their own row pitch with a filler column, the
+     * decomposed relative-position term over the resampled tables, window and global forms. */
+    {
+        const RadKernelInfo* k = row_of("sam_attn_bf16");
+        if (!k) fail("sam_attn_bf16: the row is missing");
+        else {
+            struct Geo { int64_t gh, gw, win, nh, hd, nseq, tab_rows, pad; };
+            const Geo geos[4] = { { 16, 16, 14, 2, 64, 2, 0, 1 }, { 16, 16, 14, 2, 64, 2, 0, 0 },
+                                  { 16, 16, 0, 2, 64, 1, 0, 1 }, { 40, 40, 0, 2, 64, 1, 127, 1 } };
+            int64_t checked = 0, bad_total = 0;
+            float worst = 0.0f;
+            for (const Geo& g : geos) {
+                const int64_t W = g.nh * g.hd, R = g.gh * g.gw, M = g.nseq * R;
+                const int64_t want_rows = 2 * (g.win > 0 ? g.win : (g.gh > g.gw ? g.gh : g.gw)) - 1;
+                const int64_t tab = g.tab_rows > 0 ? g.tab_rows : want_rows;
+                const int64_t ld = W + g.pad;
+                const float scale = 1.0f / std::sqrt((float)g.hd);
+                std::vector<uint16_t> q((size_t)(M * ld)), kk((size_t)(M * ld)), vv((size_t)(M * ld));
+                std::vector<uint16_t> rh((size_t)(tab * g.hd)), rw((size_t)(tab * g.hd));
+                for (size_t i = 0; i < q.size(); ++i) {
+                    q[i] = rnd((uint32_t)i, 2001, 1000);
+                    kk[i] = rnd((uint32_t)i + 0x51ed2701u, 2001, 1000);
+                    vv[i] = rnd((uint32_t)i + 0xa341316cu, 2001, 1000);
+                }
+                for (size_t i = 0; i < rh.size(); ++i)
+                    rh[i] = f2b(0.1f * (float)bf16_to_f32(rnd((uint32_t)i + 0x1234567u, 2001, 1000)));
+                for (size_t i = 0; i < rw.size(); ++i)
+                    rw[i] = f2b(0.1f * (float)bf16_to_f32(rnd((uint32_t)i + 0x7654321u, 2001, 1000)));
+                /* The oracle's tables, resampled exactly as libref's get_rel_pos does. */
+                auto resized = [&](const std::vector<uint16_t>& raw) {
+                    std::vector<float> out((size_t)(want_rows * g.hd));
+                    if (tab == want_rows) {
+                        for (size_t i = 0; i < out.size(); ++i) out[i] = bf16_to_f32(raw[i]);
+                        return out;
+                    }
+                    for (int64_t d = 0; d < want_rows; ++d) {
+                        double src = ((double)d + 0.5) * (double)tab / (double)want_rows - 0.5;
+                        if (src < 0.0) src = 0.0;
+                        if (src > (double)(tab - 1)) src = (double)(tab - 1);
+                        const int64_t i0 = (int64_t)src, i1 = i0 + 1 < tab ? i0 + 1 : i0;
+                        const float f = (float)(src - (double)i0);
+                        for (int64_t c = 0; c < g.hd; ++c) {
+                            const float a = bf16_to_f32(raw[(size_t)(i0 * g.hd + c)]);
+                            out[(size_t)(d * g.hd + c)] =
+                                a + (bf16_to_f32(raw[(size_t)(i1 * g.hd + c)]) - a) * f;
+                        }
+                    }
+                    return out;
+                };
+                const std::vector<float> rhf = resized(rh), rwf = resized(rw);
+                std::vector<int32_t> cu((size_t)g.nseq + 1);
+                for (int64_t s = 0; s <= g.nseq; ++s) cu[(size_t)s] = (int32_t)(s * R);
+                Dev dv;
+                void* dq = dv.put_vec(q); void* dkk = dv.put_vec(kk); void* dvv = dv.put_vec(vv);
+                void* dout = dv.alloc((size_t)(M * ld) * 2);
+                void* dcu = dv.put_vec(cu); void* drh = dv.put_vec(rh); void* drw = dv.put_vec(rw);
+                if (!dq || !dkk || !dvv || !dout || !dcu || !drh || !drw) { fail("sam alloc failed"); continue; }
+                RadTensor tq = mk(dq, RAD_BF16, { M, W });  tq.stride[0] = ld;
+                RadTensor tk = mk(dkk, RAD_BF16, { M, W }); tk.stride[0] = ld;
+                RadTensor tv = mk(dvv, RAD_BF16, { M, W }); tv.stride[0] = ld;
+                RadTensor to = mk(dout, RAD_BF16, { M, W }); to.stride[0] = ld;
+                std::vector<RadTensor> ts = { tq, tk, tv, mk(dcu, RAD_I32, { g.nseq + 1 }), to,
+                                              mk(drh, RAD_BF16, { tab, g.hd }), mk(drw, RAD_BF16, { tab, g.hd }) };
+                std::vector<RadParam> ps = { pi("M", M), pi("head_dim", g.hd), pi("n_head", g.nh),
+                                             pi("grid_h", g.gh), pi("grid_w", g.gw), pi("window", g.win),
+                                             st_pf("scale", scale), st_ps("dtype", "bf16") };
+                const int rc = st_launch(k, ts, ps);
+                std::vector<uint16_t> oh((size_t)(M * ld));
+                StDevScope::get_into(dout, oh);
+                const int64_t th = g.win > 0 ? g.win : g.gh, tw = g.win > 0 ? g.win : g.gw;
+                const int64_t keys = th * tw;
+                std::vector<double> logits((size_t)keys), acc((size_t)g.hd);
+                for (int64_t s = 0; s < g.nseq; ++s)
+                    for (int64_t ih = 0; ih < g.gh; ++ih)
+                        for (int64_t iw = 0; iw < g.gw; ++iw) {
+                            const int64_t row = cu[(size_t)s] + ih * g.gw + iw;
+                            const int64_t ty = g.win > 0 ? ih / g.win : 0;
+                            const int64_t tx = g.win > 0 ? iw / g.win : 0;
+                            const int64_t lh = ih - ty * th, lw = iw - tx * tw;
+                            for (int64_t hh = 0; hh < g.nh; ++hh) {
+                                double qf[256];
+                                for (int64_t c = 0; c < g.hd; ++c)
+                                    qf[c] = bf16_to_f32(q[(size_t)(row * ld + hh * g.hd + c)]);
+                                for (int64_t jh = 0; jh < th; ++jh) {
+                                    const float* hrp = &rhf[(size_t)((lh - jh + th - 1) * g.hd)];
+                                    double hr = 0.0;
+                                    for (int64_t c = 0; c < g.hd; ++c) hr += qf[c] * hrp[c];
+                                    for (int64_t jw = 0; jw < tw; ++jw) {
+                                        const float* wrp = &rwf[(size_t)((lw - jw + tw - 1) * g.hd)];
+                                        double sc = hr;
+                                        for (int64_t c = 0; c < g.hd; ++c) sc += qf[c] * wrp[c];
+                                        const int64_t kh = ty * th + jh, kw = tx * tw + jw;
+                                        if (kh < g.gh && kw < g.gw) {
+                                            const int64_t krow = cu[(size_t)s] + kh * g.gw + kw;
+                                            double d = 0.0;
+                                            for (int64_t c = 0; c < g.hd; ++c)
+                                                d += qf[c] * bf16_to_f32(kk[(size_t)(krow * ld + hh * g.hd + c)]);
+                                            sc += scale * d;
+                                        }
+                                        logits[(size_t)(jh * tw + jw)] = sc;
+                                    }
+                                }
+                                double mx = -INFINITY;
+                                for (int64_t j = 0; j < keys; ++j) mx = std::max(mx, logits[(size_t)j]);
+                                double sum = 0.0;
+                                for (int64_t j = 0; j < keys; ++j) {
+                                    logits[(size_t)j] = std::exp(logits[(size_t)j] - mx);
+                                    sum += logits[(size_t)j];
+                                }
+                                for (int64_t c = 0; c < g.hd; ++c) acc[(size_t)c] = 0.0;
+                                for (int64_t jh = 0; jh < th; ++jh) {
+                                    const int64_t kh = ty * th + jh;
+                                    if (kh >= g.gh) continue;
+                                    for (int64_t jw = 0; jw < tw; ++jw) {
+                                        const int64_t kw = tx * tw + jw;
+                                        if (kw >= g.gw) continue;
+                                        const double p = logits[(size_t)(jh * tw + jw)] / sum;
+                                        const int64_t krow = cu[(size_t)s] + kh * g.gw + kw;
+                                        for (int64_t c = 0; c < g.hd; ++c)
+                                            acc[(size_t)c] += p * bf16_to_f32(vv[(size_t)(krow * ld + hh * g.hd + c)]);
+                                    }
+                                }
+                                for (int64_t c = 0; c < g.hd; ++c) {
+                                    const float got = bf16_to_f32(oh[(size_t)(row * ld + hh * g.hd + c)]);
+                                    const float diff = std::fabs(got - (float)acc[(size_t)c]);
+                                    worst = std::max(worst, diff);
+                                    ++checked;
+                                    if (diff > 1e-3f + 2e-2f * std::fabs((float)acc[(size_t)c])) ++bad_total;
+                                }
+                            }
+                        }
+                if (rc != RAD_OK) fail("sam_attn_bf16 (gh %lld gw %lld win %lld): the row returned %d",
+                                       (long long)g.gh, (long long)g.gw, (long long)g.win, rc);
+            }
+            std::printf("  sam_attn: %lld values, max_err=%.5g, %lld outside the house tolerance\n",
+                        (long long)checked, (double)worst, (long long)bad_total);
+            if (bad_total == 0 && checked > 0) ok("sam_attn_bf16 against the host port of the reference");
+            else fail("sam_attn_bf16: %lld of %lld values outside the house tolerance",
+                      (long long)bad_total, (long long)checked);
+        }
+    }
+
+    /* ---- UMT5's signed relative-position attention: the pinned fixture (r4d's, as-is) ---------- */
+    {
+        const RadKernelInfo* k = row_of("attn_umt5_bf16");
+        if (!k) fail("attn_umt5_bf16: the row is missing");
+        else {
+            constexpr int64_t heads = 2, width = 128, pitch = 131;
+            for (const int64_t rows : { (int64_t)3, (int64_t)512 }) {
+                std::vector<float> q((size_t)(rows * pitch)), kk(q), vv(q), bias((size_t)(32 * heads));
+                std::vector<float> initial((size_t)(rows * pitch)), want(q);
+                for (int64_t row = 0; row < rows; ++row) {
+                    initial[(size_t)(row * pitch + width)] = 21.0f;
+                    want[(size_t)(row * pitch + width)] = 21.0f;
+                }
+                /* Move the non-zero dot products into the second half of each head. */
+                for (int64_t hh = 0; hh < heads; ++hh) {
+                    const int64_t col = hh * 64 + 37;
+                    if (rows == 3) {
+                        q[(size_t)col] = 1.0f; q[(size_t)(pitch + col)] = .5f;
+                        kk[(size_t)col] = .75f; kk[(size_t)(pitch + col)] = .25f;
+                        vv[(size_t)col] = hh == 0 ? 1.0f : 3.0f;
+                        vv[(size_t)(pitch + col)] = hh == 0 ? 3.0f : 1.0f;
+                        vv[(size_t)(2 * pitch + col)] = 16.0f;
+                        bias[(size_t)(17 * heads + hh)] = hh == 0 ? .75f : -.125f;
+                        bias[(size_t)(heads + hh)] = hh == 0 ? -.125f : .75f;
+                        want[(size_t)col] = hh == 0 ? 2.125f : 2.3125f;
+                        want[(size_t)(pitch + col)] = hh == 0 ? 1.9375f : 2.46875f;
+                        want[(size_t)(2 * pitch + col)] = 16.0f;
+                    } else {
+                        /* A uniform 512-row softmax averages one nonzero value exactly. */
+                        vv[(size_t)((rows - 1) * pitch + col)] = 2.0f;
+                        for (int64_t row = 0; row < rows; ++row)
+                            want[(size_t)(row * pitch + col)] = 1.0f / 256.0f;
+                    }
+                }
+                const std::vector<int32_t> cu = rows == 3 ? std::vector<int32_t>{ 0, 2, 3 }
+                                                          : std::vector<int32_t>{ 0, 512 };
+                auto pitched = [&](void* p) {
+                    RadTensor t = mk(p, RAD_BF16, { rows, width });
+                    t.stride[0] = pitch;
+                    return t;
+                };
+                std::vector<uint16_t> hq((size_t)(rows * pitch)), hkk(hq), hvv(hq), hbias((size_t)(32 * heads));
+                for (size_t i = 0; i < hq.size(); ++i) hq[i] = f2b(q[i]);
+                for (size_t i = 0; i < hkk.size(); ++i) hkk[i] = f2b(kk[i]);
+                for (size_t i = 0; i < hvv.size(); ++i) hvv[i] = f2b(vv[i]);
+                for (size_t i = 0; i < hbias.size(); ++i) hbias[i] = f2b(bias[i]);
+                std::vector<uint16_t> hdst((size_t)(rows * pitch));
+                for (size_t i = 0; i < hdst.size(); ++i) hdst[i] = f2b(initial[i]);
+                std::vector<uint16_t> hwant((size_t)(rows * pitch));
+                for (size_t i = 0; i < hwant.size(); ++i) hwant[i] = f2b(want[i]);
+                Dev dv;
+                void* dq = dv.put_vec(hq); void* dkk = dv.put_vec(hkk); void* dvv = dv.put_vec(hvv);
+                void* dcu = dv.put_vec(cu); void* dbias = dv.put_vec(hbias); void* ddst = dv.put_vec(hdst);
+                if (!dq || !dkk || !dvv || !dcu || !dbias || !ddst) { fail("attn_umt5 alloc failed"); continue; }
+                std::vector<RadTensor> ts = { pitched(dq), pitched(dkk), pitched(dvv),
+                                              mk(dcu, RAD_I32, { (int64_t)cu.size() }),
+                                              mk(dbias, RAD_BF16, { 32, heads }), pitched(ddst) };
+                std::vector<RadParam> ps = { pi("M", rows), pi("heads", heads), st_ps("dtype", "bf16") };
+                const int rc = st_launch(k, ts, ps);
+                std::vector<uint16_t> got((size_t)(rows * pitch));
+                StDevScope::get_into(ddst, got);
+                int64_t bad = 0;
+                for (size_t i = 0; i < got.size(); ++i)
+                    bad += std::fabs(bf16_to_f32(got[i]) - bf16_to_f32(hwant[i])) > 1e-3f;
+                if (rc != RAD_OK) fail("attn_umt5_bf16 %lld rows: the row returned %d", (long long)rows, rc);
+                else if (bad) fail("attn_umt5_bf16 %lld rows: %lld values differ from the fixture",
+                                   (long long)rows, (long long)bad);
+                else ok("attn_umt5_bf16 %lld rows, including pitch gaps: the fixture matches", (long long)rows);
+            }
+        }
+    }
+
+    /* ---- Inkling 2's block-attention residuals: the contract in double (r4d's, generalised) ---- */
+    {
+        struct RCase { const char* row; int64_t nst, nqr; };
+        const RCase rcases[2] = { { "attn_res_mix3_bf16", 2, 3 }, { "attn_res_mix4_bf16", 3, 4 } };
+        for (const RCase& c : rcases) {
+            const RadKernelInfo* k = row_of(c.row);
+            if (!k) { fail("%s: the row is missing", c.row); continue; }
+            const int64_t Mt = 3, nn = 64;
+            const float eps = 1e-6f;
+            std::vector<uint16_t> hs((size_t)(c.nst * Mt * nn)), hc((size_t)(Mt * nn));
+            std::vector<float> hq((size_t)(c.nqr * nn));
+            std::vector<uint16_t> hy((size_t)(c.nqr * Mt * nn), 0);
+            for (size_t i = 0; i < hs.size(); ++i)
+                hs[i] = f2b((float)((int)(w2_mix32((uint32_t)i) % 401) - 200) * 0.01f);
+            for (size_t i = 0; i < hc.size(); ++i)
+                hc[i] = f2b((float)((int)(w2_mix32((uint32_t)i ^ 977u) % 401) - 200) * 0.02f);
+            for (size_t i = 0; i < hq.size(); ++i)
+                hq[i] = (float)((int)(w2_mix32((uint32_t)i ^ 31u) % 201) - 100) * 0.01f;
+            Dev dv;
+            void* dS = dv.put_vec(hs); void* dC = dv.put_vec(hc);
+            void* dQ = dv.put_vec(hq); void* dY = dv.put_vec(hy);
+            if (!dS || !dC || !dQ || !dY) { fail("%s: alloc failed", c.row); continue; }
+            /* The schema's per-query slots (kRadSo_25/26, as r3d_shape_attn_res_mix3/4 describe
+             * them): states, cur, then q0..q(n-1) as 1D f32 [n], y0..y(n-1) as [M, n] bf16 rows,
+             * and for mix3 the three optional gain slots (absent here -- the no-gain path r4d's
+             * contract pins). One buffer each; the per-query tensors point into it at their
+             * offsets, so the flat readback below keeps its indexing. */
+            std::vector<RadTensor> ts = { mk(dS, RAD_BF16, { c.nst, Mt, nn }),
+                                          mk(dC, RAD_BF16, { Mt, nn }) };
+            for (int64_t q = 0; q < c.nqr; ++q)
+                ts.push_back(mk((char*)dQ + (size_t)(q * nn) * 4, RAD_F32, { nn }));
+            for (int64_t q = 0; q < c.nqr; ++q)
+                ts.push_back(mk((char*)dY + (size_t)(q * Mt * nn) * 2, RAD_BF16, { Mt, nn }));
+            if (c.nqr == 3)   /* mix3's schema carries the three optional gain slots */
+                for (int q = 0; q < 3; ++q) ts.push_back(RadTensor{});
+            std::vector<RadParam> ps = { pi("M", Mt), pi("n", nn), pi("n_state", c.nst),
+                                         st_pf("eps", eps), st_ps("dtype", "bf16") };
+            const int rc = st_launch(k, ts, ps);
+            std::vector<uint16_t> got((size_t)(c.nqr * Mt * nn));
+            StDevScope::get_into(dY, got);
+            int bad = 0; double worst = 0;
+            for (int64_t t = 0; t < Mt; ++t) {
+                std::vector<std::vector<double>> vh((size_t)(c.nst + 1), std::vector<double>((size_t)nn));
+                for (int64_t d = 0; d <= c.nst; ++d) {
+                    double ss = 0;
+                    for (int64_t i = 0; i < nn; ++i) {
+                        const double v = d < c.nst ? bf16_to_f32(hs[(size_t)((d * Mt + t) * nn + i)])
+                                                   : bf16_to_f32(hc[(size_t)(t * nn + i)]);
+                        ss += v * v;
+                    }
+                    const double inv = 1.0 / std::sqrt(ss / nn + eps);
+                    for (int64_t i = 0; i < nn; ++i)
+                        vh[(size_t)d][(size_t)i] =
+                            (d < c.nst ? bf16_to_f32(hs[(size_t)((d * Mt + t) * nn + i)])
+                                       : bf16_to_f32(hc[(size_t)(t * nn + i)])) * inv;
+                }
+                for (int64_t q = 0; q < c.nqr; ++q) {
+                    std::vector<double> sc((size_t)(c.nst + 1));
+                    double mx = -1e300;
+                    for (int64_t d = 0; d <= c.nst; ++d) {
+                        double dot = 0;
+                        for (int64_t i = 0; i < nn; ++i)
+                            dot += vh[(size_t)d][(size_t)i] * hq[(size_t)(q * nn + i)];
+                        sc[(size_t)d] = dot / std::sqrt((double)nn);
+                        mx = std::max(mx, sc[(size_t)d]);
+                    }
+                    double den = 0;
+                    for (double& s : sc) { s = std::exp(s - mx); den += s; }
+                    for (int64_t i = 0; i < nn; ++i) {
+                        double m = 0;
+                        for (int64_t d = 0; d <= c.nst; ++d) m += sc[(size_t)d] / den * vh[(size_t)d][(size_t)i];
+                        const double g = bf16_to_f32(got[(size_t)((q * Mt + t) * nn + i)]);
+                        const double err = std::fabs(g - m);
+                        if (err > 1e-2 * std::fabs(m) + 2e-3) ++bad;
+                        worst = std::max(worst, err);
+                    }
+                }
+            }
+            if (rc != RAD_OK) fail("%s: the row returned %d", c.row, rc);
+            else if (bad) fail("%s: %d values outside the contract, worst %.3g", c.row, bad, worst);
+            else ok("%s against the contract (n_state %lld, n_query %lld): worst %.3g", c.row,
+                    (long long)c.nst, (long long)c.nqr, worst);
+        }
+    }
+
+#endif
+}
+
+/* An avalanche hash for test data (r4d's st_mix32, copied): a value that depends on every bit of
+ * its index, so a wrong pitch or lane map reads unrelated numbers rather than a shifted copy. */
+static uint32_t hvv_mix32(uint32_t x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+
+/* ================================================================== the wave-2 attention families
+ *
+ * vsa_select / attn_vsa, the Nemotron embedder's embed_attn, the SAM tower's sam_attn, UMT5's
+ * signed relative-position attention, Inkling 2's block-attention residuals, and the ERNIE-5.5
+ * HCA/VHA family. Every value check runs the row and the libref oracle over ONE set of operands --
+ * the row on device tensors, the oracle on host copies -- and compares the two outputs in one
+ * numeric space (bf16 values read as f32; the f32 operands stay f32). The HCA/VHA checks keep
+ * r4d's per-value bound and guard-byte audit; the rest use the house rel-L2 compare. The WMMA fast
+ * paths libr4d carries are not ported (r3dh_hca.hip's header says why); the scalar kernels cover
+ * every geometry below, so these checks exercise exactly what this branch serves. */
+static void check_hca_vha_vsa_numerics() {
+    std::printf("== wave-2 attention families (vsa, embed, sam, umt5, res_mix, vha, hca), by value against libref\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the wave-2 families are not run");
+#else
+    using namespace moenum;
+    /* No device is a skip, as in run_row: a build machine runs the static phase alone. */
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto rc_fn = (int (*)(void))dlsym(h, "rad_kernel_count");
+    auto ra_fn = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+    auto ref_row = [&](const char* op) -> const RadKernelInfo* {
+        for (int i = 0; rc_fn && ra_fn && i < rc_fn(); ++i) {
+            const RadKernelInfo* r = ra_fn(i);
+            if (r && r->op && !std::strcmp(r->op, op) && r->launch) return r;
+        }
+        return nullptr;
+    };
+    auto row_of = [&](const char* name) -> const RadKernelInfo* {
+        for (int i = 0; i < rows(); ++i) {
+            const RadKernelInfo* r = row_at(i);
+            if (r && r->name && !std::strcmp(r->name, name) && r->launch) return r;
+        }
+        return nullptr;
+    };
+    /* Contiguous [s0, s1, ...]; the pitched families override the strides after. */
+    auto mk = [](void* d, uint32_t dt, const std::vector<int64_t>& shape) {
+        RadTensor t{};
+        t.data = d; t.dtype = dt; t.rank = (int)shape.size();
+        int64_t st = 1;
+        for (int i = (int)shape.size() - 1; i >= 0; --i) {
+            t.shape[i] = shape[(size_t)i]; t.stride[i] = st; st *= shape[(size_t)i];
+        }
+        return t;
+    };
+    auto f2b = [](float v) { return f32_to_bf16(v); };
+    auto b2f = [](uint16_t v) { return (double)bf16_to_f32(v); };
+    auto rnd = [](uint32_t i, int mod, int off) {   /* deterministic bf16 in [-off, off)/mod-ish */
+        return f32_to_bf16((float)((int)(hvv_mix32(i) % (uint32_t)mod) - off) / (float)mod);
+    };
+
+    /* ---- vsa_select and attn_vsa: an image prefix then one video grid -------------------------- */
+    {
+        const RadKernelInfo* k = row_of("vsa_select_h128_bf16");
+        const RadKernelInfo* ka = row_of("attn_vsa_h128_bf16");
+        const RadKernelInfo* rk_sel = ref_row("vsa_select");
+        const RadKernelInfo* rk_vsa = ref_row("attn_vsa");
+        if (!k || !ka) fail("the vsa rows are missing");
+        else if (!rk_sel || !rk_vsa) fail("the vsa oracles are missing");
+        else {
+            const int64_t hd = 128, nh = 2, TT = 64;
+            const int64_t R_img = 128, F = 8, Hp = 8, Wp = 8;      /* patch 1: grid rows are rows */
+            const int64_t R_vid = F * Hp * Wp, R = R_img + R_vid;  /* 640 rows */
+            const int64_t P = R_img / TT;                          /* 2 prefix tiles */
+            const int64_t V = ((F + 3) / 4) * ((Hp + 3) / 4) * ((Wp + 3) / 4);   /* 8 video tiles */
+            const int64_t N = P + V, kcap = 4;                     /* sparsity 0.5 of 8 -> k 4 */
+            const double sparsity = 0.5;
+            const float scale = 1.0f / std::sqrt((float)hd);
+
+            std::vector<uint16_t> hq((size_t)(R * nh * hd)), hkk(hq), hvv(hq);
+            for (size_t i = 0; i < hq.size(); ++i) {
+                hq[i] = rnd((uint32_t)i, 2001, 1000);
+                hkk[i] = rnd((uint32_t)i + 0x51ed2701u, 2001, 1000);
+                hvv[i] = rnd((uint32_t)i + 0xa341316cu, 2001, 1000);
+            }
+            std::vector<int32_t> segs{ 0, (int32_t)R_img, (int32_t)R };
+            std::vector<int32_t> geom{ (int32_t)F, (int32_t)Hp, (int32_t)Wp, 0 };
+            std::vector<int32_t> sel0((size_t)(nh * N * kcap), -1);
+            std::vector<uint16_t> hco((size_t)(nh * N * hd));
+
+            std::vector<RadParam> ps = { pi("M", R), pi("head_dim", hd), pi("tile_t", 4),
+                                         pi("tile_h", 4), pi("tile_w", 4), pi("patch", 1),
+                                         st_pf("sparsity", sparsity), st_pf("scale", scale) };
+
+            /* The tile row ranges, for the score computation below (raster order, as tile_rows). */
+            auto tile_rows = [&](int64_t j, std::vector<int64_t>& out) {
+                out.clear();
+                if (j < P) {
+                    for (int64_t r = j * TT; r < (j + 1) * TT; ++r) out.push_back(r);
+                    return;
+                }
+                const int64_t b = j - P, c = b % 2, bh = (b / 2) % 2, at = b / 4;
+                for (int64_t t = at * 4; t < std::min<int64_t>(F, (at + 1) * 4); ++t)
+                    for (int64_t hh = bh * 4; hh < std::min<int64_t>(Hp, (bh + 1) * 4); ++hh)
+                        for (int64_t w = c * 4; w < std::min<int64_t>(Wp, (c + 1) * 4); ++w)
+                            out.push_back(R_img + (t * Hp + hh) * Wp + w);
+            };
+            /* Pooled f32 means of q and k per (head, tile): the oracle's scores follow. */
+            auto pooled = [&](const std::vector<uint16_t>& t, int64_t j, int64_t hh, std::vector<double>& mean) {
+                std::vector<int64_t> rows;
+                tile_rows(j, rows);
+                mean.assign((size_t)hd, 0.0);
+                for (int64_t r : rows)
+                    for (int64_t d = 0; d < hd; ++d)
+                        mean[(size_t)d] += bf16_to_f32(t[(size_t)((r * nh + hh) * hd + d)]);
+                for (double& x : mean) x /= (double)rows.size();
+            };
+            std::vector<std::vector<double>> qp((size_t)(nh * N)), kp((size_t)(nh * N));
+            for (int64_t hh = 0; hh < nh; ++hh)
+                for (int64_t j = 0; j < N; ++j) {
+                    pooled(hq, j, hh, qp[(size_t)(hh * N + j)]);
+                    pooled(hkk, j, hh, kp[(size_t)(hh * N + j)]);
+                }
+
+            /* Case A: no coarse branch -- v and coarse absent. */
+            Dev dv;
+            void* dq = dv.put_vec(hq); void* dkk = dv.put_vec(hkk);
+            void* dsegs = dv.put_vec(segs); void* dgeom = dv.put_vec(geom);
+            void* dsel = dv.put_vec(sel0);
+            void* dout = dv.alloc((size_t)(R * nh * hd) * 2);
+            if (!dq || !dkk || !dsegs || !dgeom || !dsel || !dout) { fail("vsa alloc failed"); }
+            else {
+                std::vector<RadTensor> ts = { mk(dq, RAD_BF16, { R, nh, hd }),
+                                              mk(dkk, RAD_BF16, { R, nh, hd }), RadTensor{},
+                                              mk(dsegs, RAD_I32, { 3 }), mk(dgeom, RAD_I32, { 4 }),
+                                              mk(dsel, RAD_I32, { nh, N, kcap }), RadTensor{} };
+                const int rc = st_launch(k, ts, ps);
+                std::vector<int32_t> got((size_t)(nh * N * kcap));
+                StDevScope::get_into(dsel, got);
+                std::vector<RadTensor> ots = { mk(hq.data(), RAD_BF16, { R, nh, hd }),
+                                               mk(hkk.data(), RAD_BF16, { R, nh, hd }), RadTensor{},
+                                               mk(segs.data(), RAD_I32, { 3 }), mk(geom.data(), RAD_I32, { 4 }),
+                                               mk(sel0.data(), RAD_I32, { nh, N, kcap }), RadTensor{} };
+                const int orc = st_launch(rk_sel, ots, ps);
+                /* The oracle-free contract first: every video query tile's k slots are video
+                 * tiles in ascending order, and nothing is written outside them. */
+                int64_t selfbad = 0, stray = 0;
+                if (rc == RAD_OK)
+                for (int64_t hh = 0; hh < nh; ++hh)
+                    for (int64_t i = 0; i < N; ++i) {
+                        const int32_t* gs = &got[(size_t)((hh * N + i) * kcap)];
+                        if (i < P) {
+                            for (int64_t s = 0; s < kcap; ++s) stray += gs[s] != -1;
+                            continue;
+                        }
+                        for (int64_t s = 0; s < kcap; ++s)
+                            if (gs[s] < P || gs[s] >= N || (s && gs[s] <= gs[s - 1])) ++selfbad;
+                    }
+                int64_t bad = 0, near = 0, tiles_off = 0;
+                if (rc == RAD_OK && orc == RAD_OK) {
+                for (int64_t hh = 0; hh < nh; ++hh)
+                    for (int64_t i = 0; i < N; ++i) {
+                        const int32_t* gs = &got[(size_t)((hh * N + i) * kcap)];
+                        const bool video = i >= P;
+                        if (!video) continue;
+                        const int32_t* want = &sel0[(size_t)((hh * N + i) * kcap)];   /* oracle wrote it */
+                        bool same = true;
+                        for (int64_t s = 0; s < kcap; ++s) same = same && gs[s] == want[s];
+                        if (same) continue;
+                        ++tiles_off;
+                        /* A selection may differ only at a near-tied k-th score (a few ulps). */
+                        std::vector<double> sc;
+                        for (int64_t j = P; j < N; ++j) {
+                            double dot = 0.0;
+                            for (int64_t d = 0; d < hd; ++d)
+                                dot += qp[(size_t)(hh * N + i)][(size_t)d] * kp[(size_t)(hh * N + j)][(size_t)d];
+                            sc.push_back(dot * scale);
+                        }
+                        std::sort(sc.begin(), sc.end(), [](double x, double y) { return x > y; });
+                        const double a = sc[3], b = sc[4];
+                        if (std::fabs(a - b) <= 4e-7 * std::max(std::fabs(a), std::fabs(b))) ++near;
+                        else ++bad;
+                    }
+                }
+                if (rc != RAD_OK) fail("vsa_select_h128_bf16: the row returned %d", rc);
+                else if (selfbad || stray)
+                    fail("vsa_select_h128_bf16: %lld selections break the tile order or range, %lld stray slots",
+                         (long long)selfbad, (long long)stray);
+                else if (orc != RAD_OK)
+                    skip("vsa_select_h128_bf16: the reference declined (%d); the selection is "
+                         "self-consistent but unverified against an oracle", orc);
+                else if (bad)
+                    fail("vsa_select_h128_bf16: %lld query tiles differ beyond a near tie",
+                         (long long)bad);
+                else ok("vsa_select_h128_bf16: the selection is exact (%lld query tiles%s), nothing stray",
+                        (long long)(tiles_off ? tiles_off : 0), tiles_off ? " (all at near-tied scores)" : "");
+
+                /* Case B: the coarse branch -- v and coarse present; the coarse rows to a rel L2. */
+                void* dvv = dv.put_vec(hvv); void* dco = dv.alloc((size_t)(nh * N * hd) * 2);
+                if (!dvv || !dco) { fail("vsa coarse alloc failed"); }
+                else {
+                    std::vector<RadTensor> ts2 = { mk(dq, RAD_BF16, { R, nh, hd }),
+                                                   mk(dkk, RAD_BF16, { R, nh, hd }),
+                                                   mk(dvv, RAD_BF16, { R, nh, hd }),
+                                                   mk(dsegs, RAD_I32, { 3 }), mk(dgeom, RAD_I32, { 4 }),
+                                                   mk(dsel, RAD_I32, { nh, N, kcap }),
+                                                   mk(dco, RAD_BF16, { nh, N, hd }) };
+                    const int rc2 = st_launch(k, ts2, ps);
+                    std::vector<uint16_t> got2((size_t)(nh * N * hd));
+                    StDevScope::get_into(dco, got2);
+                    std::vector<uint16_t> want2((size_t)(nh * N * hd), 0);
+                    std::vector<RadTensor> ots2 = { mk(hq.data(), RAD_BF16, { R, nh, hd }),
+                                                    mk(hkk.data(), RAD_BF16, { R, nh, hd }),
+                                                    mk(hvv.data(), RAD_BF16, { R, nh, hd }),
+                                                    mk(segs.data(), RAD_I32, { 3 }), mk(geom.data(), RAD_I32, { 4 }),
+                                                    mk(sel0.data(), RAD_I32, { nh, N, kcap }),
+                                                    mk(want2.data(), RAD_BF16, { nh, N, hd }) };
+                    const int orc2 = st_launch(rk_sel, ots2, ps);
+                    if (rc2 != RAD_OK) fail("vsa_select_h128_bf16 (coarse): the row returned %d", rc2);
+                    else if (orc2 != RAD_OK)
+                        skip("vsa_select_h128_bf16 (coarse): the reference declined (%d); "
+                             "no coarse comparison", orc2);
+                    else {
+                        std::vector<double> cref((size_t)(nh * N * hd)), cgot((size_t)(nh * N * hd));
+                        for (size_t i = 0; i < cref.size(); ++i) { cref[i] = b2f(want2[i]); cgot[i] = b2f(got2[i]); }
+                        const StL2Stats s = st_l2_rel_bf16(cref, got2);
+                        if (s.rel <= 2e-3 && s.worst_zero == 0.0)
+                            ok("vsa_select_h128_bf16 (coarse): rel_l2 %.2e", s.rel);
+                        else fail("vsa_select_h128_bf16 (coarse): rel_l2 %.2e (tolerance 2e-3)", s.rel);
+                    }
+                }
+
+                /* attn_vsa over case A's selection: the row's output against the oracle's. */
+                std::vector<int32_t> hsel((size_t)(nh * N * kcap));
+                StDevScope::get_into(dsel, hsel);
+                void* dout2 = dv.alloc((size_t)(R * nh * hd) * 2);
+                if (!dout2) { fail("attn_vsa alloc failed"); }
+                else {
+                    std::vector<RadTensor> ts3 = { mk(dq, RAD_BF16, { R, nh, hd }),
+                                                   mk(dkk, RAD_BF16, { R, nh, hd }),
+                                                   mk(dvv, RAD_BF16, { R, nh, hd }),
+                                                   mk(dsegs, RAD_I32, { 3 }), mk(dgeom, RAD_I32, { 4 }),
+                                                   mk(dsel, RAD_I32, { nh, N, kcap }), RadTensor{}, RadTensor{},
+                                                   mk(dout2, RAD_BF16, { R, nh, hd }) };
+                    const int rc3 = st_launch(ka, ts3, ps);
+                    std::vector<uint16_t> got3((size_t)(R * nh * hd));
+                    StDevScope::get_into(dout2, got3);
+                    std::vector<uint16_t> want3((size_t)(R * nh * hd), 0);
+                    std::vector<RadTensor> ots3 = { mk(hq.data(), RAD_BF16, { R, nh, hd }),
+                                                    mk(hkk.data(), RAD_BF16, { R, nh, hd }),
+                                                    mk(hvv.data(), RAD_BF16, { R, nh, hd }),
+                                                    mk(segs.data(), RAD_I32, { 3 }), mk(geom.data(), RAD_I32, { 4 }),
+                                                    mk(hsel.data(), RAD_I32, { nh, N, kcap }), RadTensor{}, RadTensor{},
+                                                    mk(want3.data(), RAD_BF16, { R, nh, hd }) };
+                    const int orc3 = st_launch(rk_vsa, ots3, ps);
+                    if (rc3 != RAD_OK) fail("attn_vsa_h128_bf16: the row returned %d", rc3);
+                    else if (orc3 != RAD_OK)
+                        skip("attn_vsa_h128_bf16: the reference declined (%d); the row ran but "
+                             "there is no oracle comparison", orc3);
+                    else {
+                        std::vector<double> ref((size_t)(R * nh * hd));
+                        for (size_t i = 0; i < ref.size(); ++i) ref[i] = b2f(want3[i]);
+                        compare("attn_vsa_h128_bf16", ref, got3, 2e-2);
+                    }
+                }
+            }
+        }
+    }
+
+    /* ---- the ERNIE-5.5 VHA postmix: r4d's ten shapes, oracle, guards, alias refusal ------------ */
+    {
+        const RadKernelInfo* k = row_of("vha_postmix_bf16");
+        const RadKernelInfo* oracle = ref_row("vha_postmix");
+        if (!k || !oracle) { fail("vha_postmix_bf16: row or oracle missing"); }
+        else {
+            struct Shape { int64_t M, H, D, R; bool flat, al; };
+            const Shape shapes[] = {
+                { 1,  64, 512, 16, false, false }, { 7,  64, 512, 16, true,  false },
+                { 64, 64, 256, 16, false, false }, { 5,  13,  37,  5, false, false },
+                { 5,  13,  37,  5, true,  false }, { 100, 64, 512, 16, false, true },
+                { 70,  64, 256, 16, true,  true }, { 64,  64, 512, 16, true,  true },
+                { 64,  32, 256, 16, true,  true }, { 70,  16, 512, 16, false, true },
+            };
+            for (const Shape& sh : shapes) {
+                const int64_t x_hs = sh.D + (sh.flat ? 0 : sh.al ? 8 : 3);
+                const int64_t x_rs = sh.H * x_hs + (sh.al ? 8 : 5);
+                const int64_t o_hs = sh.D + (sh.flat ? 0 : sh.al ? 16 : 2);
+                const int64_t o_rs = sh.H * o_hs + (sh.al ? 24 : 7);
+                const int64_t u_rs = sh.R + 3, v_rs = sh.R + 4;
+                std::vector<uint8_t> hx((size_t)(sh.M * x_rs) * 2 + 256, 0xa5);
+                std::vector<uint8_t> hu((size_t)(sh.H * u_rs) * 2 + 256, 0xa5);
+                std::vector<uint8_t> hv((size_t)(sh.H * v_rs) * 2 + 256, 0xa5);
+                std::vector<uint8_t> ho((size_t)(sh.M * o_rs) * 2 + 256, 0xa5);
+                RadTensor tx = mk(nullptr, RAD_BF16, { sh.M, sh.H, sh.D });
+                tx.data = hx.data() + 128; tx.stride[1] = x_hs; tx.stride[0] = x_rs;
+                RadTensor to = mk(nullptr, RAD_BF16, { sh.M, sh.H, sh.D });
+                to.data = ho.data() + 128; to.stride[1] = o_hs; to.stride[0] = o_rs;
+                if (sh.flat) {
+                    tx.rank = 2; tx.shape[1] = sh.H * sh.D; tx.stride[1] = 1;
+                    to.rank = 2; to.shape[1] = sh.H * sh.D; to.stride[1] = 1;
+                }
+                RadTensor tu = mk(nullptr, RAD_BF16, { sh.H, sh.R }); tu.data = hu.data() + 128; tu.stride[0] = u_rs;
+                RadTensor tv = mk(nullptr, RAD_BF16, { sh.H, sh.R }); tv.data = hv.data() + 128; tv.stride[0] = v_rs;
+                for (int64_t m = 0; m < sh.M; ++m)
+                    for (int64_t hh = 0; hh < sh.H; ++hh)
+                        for (int64_t d = 0; d < sh.D; ++d) {
+                            const int64_t off = m * x_rs + hh * x_hs + d;
+                            ((uint16_t*)tx.data)[off] = rnd((uint32_t)(m * 1009 + hh * 73 + d), 2001, 1000);
+                        }
+                for (int64_t hh = 0; hh < sh.H; ++hh)
+                    for (int64_t kk = 0; kk < sh.R; ++kk) {
+                        ((uint16_t*)tu.data)[hh * u_rs + kk] = rnd((uint32_t)(hh * 131 + kk * 17), 401, 200);
+                        ((uint16_t*)tv.data)[hh * v_rs + kk] = rnd((uint32_t)(hh * 257 + kk * 29), 401, 200);
+                    }
+                Dev dv;
+                void* dx = dv.put(hx.data(), hx.size()); void* du = dv.put(hu.data(), hu.size());
+                void* dvv = dv.put(hv.data(), hv.size()); void* doo = dv.put(ho.data(), ho.size());
+                if (!dx || !du || !dvv || !doo) { fail("vha_postmix alloc failed"); continue; }
+                std::vector<RadParam> ps = { pi("M", sh.M), pi("heads", sh.H), pi("head_dim", sh.D),
+                                             pi("rank", sh.R), st_ps("dtype", "bf16") };
+                std::vector<RadTensor> hargs = { tx, tu, tv, to };
+                const int orc = st_launch(oracle, hargs, ps);
+                std::vector<RadTensor> dargs = hargs;
+                dargs[0].data = (char*)dx + 128; dargs[1].data = (char*)du + 128;
+                dargs[2].data = (char*)dvv + 128; dargs[3].data = (char*)doo + 128;
+                const int drc = st_launch(k, dargs, ps);
+                std::vector<uint8_t> got = StDevScope::get_vec<uint8_t>(doo, ho.size());
+                std::vector<bool> written(got.size(), false);
+                bool match = (orc == RAD_OK && drc == RAD_OK);
+                float max_err = 0.0f;
+                for (int64_t m = 0; m < sh.M; ++m)
+                    for (int64_t hh = 0; hh < sh.H; ++hh)
+                        for (int64_t d = 0; d < sh.D; ++d) {
+                            const int64_t off = m * o_rs + hh * o_hs + d;
+                            written[(size_t)(128 + off * 2)] = written[(size_t)(129 + off * 2)] = true;
+                            const float w = bf16_to_f32(((uint16_t*)to.data)[off]);
+                            const float a = bf16_to_f32(((uint16_t*)(got.data() + 128))[off]);
+                            const float err = std::fabs(a - w);
+                            max_err = std::max(max_err, err);
+                            match = match && std::isfinite(a) && err <= 1e-3f + 0.015f * std::fabs(w);
+                        }
+                bool guards = true;
+                for (size_t j = 0; j < got.size(); ++j)
+                    if (!written[j]) guards = guards && got[j] == 0xa5;
+                if (!match || !guards)
+                    fail("vha_postmix_bf16 M=%lld H=%lld D=%lld flat=%d: max_err=%.4g (orc=%d drc=%d guards=%d)",
+                         (long long)sh.M, (long long)sh.H, (long long)sh.D, (int)sh.flat, max_err,
+                         orc, drc, (int)guards);
+                else ok("vha_postmix_bf16 M=%lld H=%lld D=%lld flat=%d: max_err=%.4g",
+                        (long long)sh.M, (long long)sh.H, (long long)sh.D, (int)sh.flat, max_err);
+                std::vector<RadTensor> aliased = dargs;
+                aliased[3] = aliased[0];
+                if (st_launch(k, aliased, ps) != RAD_E_INVAL)
+                    fail("vha_postmix_bf16: x==out aliasing was not refused");
+            }
+        }
+    }
+
+    /* ---- the VHA head-range pair: partial and finish against the host formula (r4d's) ---------- */
+    {
+        const RadKernelInfo* rp = row_of("vha_postmix_partial_bf16");
+        const RadKernelInfo* rf = row_of("vha_postmix_finish_bf16");
+        if (!rp || !rf) { fail("the vha_postmix split rows are missing"); }
+        else {
+            const int64_t M = 3, H = 8, D = 8, R = 4, H1 = 5, H2 = H - H1;
+            const int64_t x_rs = H * D, u_rs = R;
+            std::vector<uint16_t> hx((size_t)(M * H * D)), hu((size_t)(H * R)), hv((size_t)(H * R));
+            for (int64_t m = 0; m < M; ++m)
+                for (int64_t hh = 0; hh < H; ++hh)
+                    for (int64_t d = 0; d < D; ++d)
+                        hx[(size_t)(m * x_rs + hh * D + d)] =
+                            rnd((uint32_t)(m * 1009 + hh * 73 + d), 2001, 1000);
+            for (int64_t hh = 0; hh < H; ++hh)
+                for (int64_t kk = 0; kk < R; ++kk) {
+                    hu[(size_t)(hh * u_rs + kk)] = rnd((uint32_t)(hh * 131 + kk * 17), 401, 200);
+                    hv[(size_t)(hh * u_rs + kk)] = rnd((uint32_t)(hh * 257 + kk * 29), 401, 200);
+                }
+            const size_t xb = (size_t)(M * x_rs * 2), ub = (size_t)(H * R * 2), pb = (size_t)(M * R * D * 4);
+            Dev dv;
+            void* dx = dv.alloc(xb); void* du = dv.alloc(ub); void* dvv = dv.alloc(ub);
+            void* dp0 = dv.alloc(pb); void* dp1 = dv.alloc(pb); void* dtot = dv.alloc(pb);
+            void* dto = dv.alloc(xb);
+            if (!dx || !du || !dvv || !dp0 || !dp1 || !dtot || !dto) { fail("vha split alloc failed"); }
+            else {
+                (void)hipMemcpy(dx, hx.data(), xb, hipMemcpyHostToDevice);
+                (void)hipMemcpy(du, hu.data(), ub, hipMemcpyHostToDevice);
+                (void)hipMemcpy(dvv, hv.data(), ub, hipMemcpyHostToDevice);
+                auto head_mat = [](uint32_t dt, void* at, int64_t m, int64_t heads, int64_t hd,
+                                   int64_t row_stride) {
+                    RadTensor t{}; t.dtype = dt; t.rank = 3; t.data = at;
+                    t.shape[0] = m; t.shape[1] = heads; t.shape[2] = hd; t.stride[2] = 1;
+                    t.stride[1] = hd; t.stride[0] = row_stride;
+                    return t;
+                };
+                auto uv_mat = [](void* at, int64_t heads, int64_t rk) {
+                    RadTensor t{}; t.dtype = RAD_BF16; t.rank = 2; t.data = at;
+                    t.shape[0] = heads; t.shape[1] = rk; t.stride[1] = 1; t.stride[0] = rk;
+                    return t;
+                };
+                std::vector<RadParam> ps1 = { pi("M", M), pi("heads", H1), pi("head_dim", D),
+                                              pi("rank", R), st_ps("dtype", "bf16") };
+                std::vector<RadParam> ps2 = { pi("M", M), pi("heads", H2), pi("head_dim", D),
+                                              pi("rank", R), st_ps("dtype", "bf16") };
+                const int64_t off1 = H1 * D * 2;
+                std::vector<RadTensor> a1 = { head_mat(RAD_BF16, dx, M, H1, D, x_rs), uv_mat(du, H1, R),
+                                              head_mat(RAD_F32, dp0, M, R, D, R * D) };
+                std::vector<RadTensor> a2 = { head_mat(RAD_BF16, (char*)dx + off1, M, H2, D, x_rs),
+                                              uv_mat((char*)du + H1 * R * 2, H2, R),
+                                              head_mat(RAD_F32, dp1, M, R, D, R * D) };
+                const int rc1 = st_launch(rp, a1, ps1), rc2 = st_launch(rp, a2, ps2);
+                bool pass = rc1 == RAD_OK && rc2 == RAD_OK;
+                std::vector<float> p0((size_t)(M * R * D)), p1(p0.size()), ptot(p0.size());
+                (void)hipMemcpy(p0.data(), dp0, pb, hipMemcpyDeviceToHost);
+                (void)hipMemcpy(p1.data(), dp1, pb, hipMemcpyDeviceToHost);
+                float perr = 0.0f;
+                for (int64_t m = 0; m < M; ++m)
+                    for (int64_t kk = 0; kk < R; ++kk)
+                        for (int64_t d = 0; d < D; ++d) {
+                            float a0 = 0.0f, a1v = 0.0f;
+                            for (int64_t hh = 0; hh < H1; ++hh)
+                                a0 += bf16_to_f32(hu[(size_t)(hh * R + kk)]) * bf16_to_f32(hx[(size_t)(m * x_rs + hh * D + d)]);
+                            for (int64_t hh = H1; hh < H; ++hh)
+                                a1v += bf16_to_f32(hu[(size_t)(hh * R + kk)]) * bf16_to_f32(hx[(size_t)(m * x_rs + hh * D + d)]);
+                            const int64_t o = (m * R + kk) * D + d;
+                            ptot[(size_t)o] = p0[(size_t)o] + p1[(size_t)o];
+                            perr = std::max({ perr, std::fabs(p0[(size_t)o] - a0), std::fabs(p1[(size_t)o] - a1v) });
+                        }
+                pass = pass && perr <= 2e-3f;
+                if (!pass) fail("vha_postmix_partial_bf16 two ranks 5+3 of 8 heads: max_err=%.4g (rc %d %d)",
+                                (double)perr, rc1, rc2);
+                else ok("vha_postmix_partial_bf16 two ranks 5+3 of 8 heads: max_err=%.4g", (double)perr);
+                (void)hipMemcpy(dtot, ptot.data(), pb, hipMemcpyHostToDevice);
+                std::vector<RadTensor> f1 = { head_mat(RAD_BF16, dx, M, H1, D, x_rs), uv_mat(dvv, H1, R),
+                                              head_mat(RAD_F32, dtot, M, R, D, R * D),
+                                              head_mat(RAD_BF16, dto, M, H1, D, x_rs) };
+                std::vector<RadTensor> f2 = { head_mat(RAD_BF16, (char*)dx + off1, M, H2, D, x_rs),
+                                              uv_mat((char*)dvv + H1 * R * 2, H2, R),
+                                              head_mat(RAD_F32, dtot, M, R, D, R * D),
+                                              head_mat(RAD_BF16, (char*)dto + off1, M, H2, D, x_rs) };
+                const int rc3 = st_launch(rf, f1, ps1), rc4 = st_launch(rf, f2, ps2);
+                std::vector<uint16_t> got((size_t)(M * x_rs));
+                (void)hipMemcpy(got.data(), dto, xb, hipMemcpyDeviceToHost);
+                float oerr = 0.0f;
+                for (int64_t m = 0; m < M; ++m)
+                    for (int64_t i = 0; i < H; ++i)
+                        for (int64_t d = 0; d < D; ++d) {
+                            float acc = 0.0f;
+                            for (int64_t kk = 0; kk < R; ++kk)
+                                acc += bf16_to_f32(hv[(size_t)(i * R + kk)]) * ptot[(size_t)((m * R + kk) * D + d)];
+                            const float w = bf16_to_f32(f2b(bf16_to_f32(hx[(size_t)(m * x_rs + i * D + d)]) + acc));
+                            const float a = bf16_to_f32(got[(size_t)(m * x_rs + i * D + d)]);
+                            oerr = std::max(oerr, std::fabs(a - w));
+                        }
+                if (rc3 != RAD_OK || rc4 != RAD_OK || oerr > 2e-2f)
+                    fail("vha_postmix_finish_bf16 both ranks against the host mix: max_err=%.4g (rc %d %d)",
+                         (double)oerr, rc3, rc4);
+                else ok("vha_postmix_finish_bf16 both ranks against the host mix: max_err=%.4g", (double)oerr);
+                std::vector<RadTensor> aliased = f1;
+                aliased[3] = aliased[0];
+                if (st_launch(rf, aliased, ps1) != RAD_E_INVAL)
+                    fail("vha_postmix_finish_bf16: x==out aliasing was not refused");
+            }
+        }
+    }
+
+    /* ---- HCA's block compressor: r4d's M x weight x paged sweep, oracle, guards ---------------- */
+    {
+        const RadKernelInfo* k = row_of("hca_compress_bf16");
+        const RadKernelInfo* oracle = ref_row("hca_compress");
+        if (!k || !oracle) { fail("hca_compress_bf16: row or oracle missing"); }
+        else {
+            const int64_t n = 512, ratio = 128, rot = 64, roff = 448;
+            for (int64_t M : { (int64_t)1, (int64_t)4, (int64_t)16 }) {
+                for (bool w_bf16 : { false, true }) {
+                    for (bool paged : { false, true }) {
+                        const int64_t kg_rs = 2 * n + 6;
+                        const int64_t ape_rs = n + 4;
+                        const int64_t out_pages = paged ? M + 4 : M;
+                        const int64_t out_ps = n + 7;
+                        const int64_t pos_rs = paged ? 3 : 1;
+                        std::vector<uint8_t> hkg((size_t)(M * ratio * kg_rs) * 2 + 256, 0xa5);
+                        std::vector<uint8_t> hape((size_t)(ratio * ape_rs) * 4 + 256, 0xa5);
+                        std::vector<uint8_t> hw((size_t)n * (w_bf16 ? 2 : 4) + 256, 0xa5);
+                        std::vector<uint8_t> hpg((size_t)M * 4 + 256, 0xa5);
+                        std::vector<uint8_t> hpos((size_t)(M * pos_rs) * 4 + 256, 0xa5);
+                        std::vector<uint8_t> ho((size_t)(out_pages * out_ps) * 2 + 256, 0xa5);
+                        RadTensor tkg = mk(nullptr, RAD_BF16, { M * ratio, 2 * n });
+                        tkg.data = hkg.data() + 128; tkg.stride[0] = kg_rs;
+                        RadTensor tape = mk(nullptr, RAD_F32, { ratio, n });
+                        tape.data = hape.data() + 128; tape.stride[0] = ape_rs;
+                        RadTensor tw = mk(nullptr, w_bf16 ? RAD_BF16 : RAD_F32, { n });
+                        tw.data = hw.data() + 128;
+                        RadTensor tpg = paged ? mk(nullptr, RAD_I32, { M }) : RadTensor{};
+                        if (paged) tpg.data = hpg.data() + 128;
+                        RadTensor tpos = mk(nullptr, RAD_I32, paged ? std::vector<int64_t>{ M, 3 }
+                                                                    : std::vector<int64_t>{ M });
+                        tpos.data = hpos.data() + 128;
+                        if (paged) tpos.stride[0] = pos_rs;
+                        RadTensor to = paged ? mk(nullptr, RAD_BF16, { out_pages, 1, 128, 4 })
+                                             : mk(nullptr, RAD_BF16, { out_pages, n });
+                        to.data = ho.data() + 128; to.stride[0] = out_ps;
+                        for (int64_t row = 0; row < M * ratio; ++row)
+                            for (int64_t c = 0; c < 2 * n; ++c)
+                                ((uint16_t*)tkg.data)[row * kg_rs + c] =
+                                    rnd((uint32_t)(row * 173 + c * 19), 2001, 1000);
+                        for (int64_t j = 0; j < ratio; ++j)
+                            for (int64_t c = 0; c < n; ++c)
+                                ((float*)tape.data)[j * ape_rs + c] =
+                                    (float)((int)(hvv_mix32((uint32_t)(j * 521 + c * 7)) % 1001) - 500) / 1000.0f;
+                        for (int64_t c = 0; c < n; ++c) {
+                            const float v = 0.7f + 0.6f * (float)(c % 11) / 10.0f;
+                            if (w_bf16) ((uint16_t*)tw.data)[c] = f2b(v);
+                            else        ((float*)tw.data)[c] = v;
+                        }
+                        for (int64_t b = 0; b < M; ++b) {
+                            if (paged) ((int32_t*)tpg.data)[b] = (b % 3 == 0 && M > 1) ? -1 : (int32_t)(M + 3 - b);
+                            if (paged) ((int32_t*)tpos.data)[b * pos_rs] = (int32_t)(b * 128);
+                            else       ((int32_t*)tpos.data)[b] = (int32_t)(b * 128);
+                        }
+                        Dev dv;
+                        void* dkg = dv.put(hkg.data(), hkg.size()); void* dape = dv.put(hape.data(), hape.size());
+                        void* dw = dv.put(hw.data(), hw.size());
+                        void* dpg = paged ? dv.put(hpg.data(), hpg.size()) : nullptr;
+                        void* dpos = dv.put(hpos.data(), hpos.size()); void* doo = dv.put(ho.data(), ho.size());
+                        if (!dkg || !dape || !dw || (paged && !dpg) || !dpos || !doo) {
+                            fail("hca_compress alloc failed"); continue;
+                        }
+                        std::vector<RadParam> ps = { pi("M", M), pi("n", n), pi("ratio", ratio),
+                            pi("rotary_dim", rot), pi("rotary_offset", roff), pi("block_size", ratio),
+                            st_pf("eps", 1e-6), st_pf("theta", 160000.0), st_pf("scale", 1.0),
+                            st_ps("dtype", "bf16"), st_pf("yarn_factor", 16.0), st_pf("yarn_low", 6.0),
+                            st_pf("yarn_high", 18.0), st_pf("yarn_magnitude", 1.0) };
+                        std::vector<RadTensor> hargs = { tkg, tape, tw, tpg, tpos, to };
+                        const int orc = st_launch(oracle, hargs, ps);
+                        std::vector<RadTensor> dargs = hargs;
+                        dargs[0].data = (char*)dkg + 128; dargs[1].data = (char*)dape + 128;
+                        dargs[2].data = (char*)dw + 128;
+                        if (paged) dargs[3].data = (char*)dpg + 128;
+                        dargs[4].data = (char*)dpos + 128; dargs[5].data = (char*)doo + 128;
+                        const int drc = st_launch(k, dargs, ps);
+                        std::vector<uint8_t> got = StDevScope::get_vec<uint8_t>(doo, ho.size());
+                        std::vector<bool> written(got.size(), false);
+                        bool match = (orc == RAD_OK && drc == RAD_OK);
+                        float max_err = 0.0f;
+                        for (int64_t b = 0; b < M; ++b) {
+                            const int64_t slot = paged ? ((int32_t*)tpg.data)[b] : b;
+                            if (slot < 0 || slot >= out_pages) continue;
+                            for (int64_t c = 0; c < n; ++c) {
+                                const int64_t off = slot * out_ps + c;
+                                written[(size_t)(128 + off * 2)] = written[(size_t)(129 + off * 2)] = true;
+                                const float w = bf16_to_f32(((uint16_t*)to.data)[off]);
+                                const float a = bf16_to_f32(((uint16_t*)(got.data() + 128))[off]);
+                                const float err = std::fabs(a - w);
+                                max_err = std::max(max_err, err);
+                                match = match && std::isfinite(a) && err <= 2e-3f + 0.015f * std::fabs(w);
+                            }
+                        }
+                        bool guards = true;
+                        for (size_t j = 0; j < got.size(); ++j)
+                            if (!written[j]) guards = guards && got[j] == 0xa5;
+                        if (!match || !guards)
+                            fail("hca_compress_bf16 M=%lld w=%s paged=%d: max_err=%.4g (orc=%d drc=%d guards=%d)",
+                                 (long long)M, w_bf16 ? "bf16" : "f32", (int)paged, max_err, orc, drc, (int)guards);
+                        else ok("hca_compress_bf16 M=%lld w=%s paged=%d: max_err=%.4g",
+                                (long long)M, w_bf16 ? "bf16" : "f32", (int)paged, max_err);
+                    }
+                }
+            }
+        }
+    }
+
+/* ---- HCA's latent attention: r4d's sixteen-case table, oracle, rebased == absolute, row bits ----
+ * The compressed blocks union the raw window, per-head f32 or bf16 sinks, the anchor and the
+ * ratio-0 (window-only) forms, and the one-row decode step's bits against the M-row run's. */
+    {
+        const RadKernelInfo* k = row_of("hca_attn_bf16");
+        const RadKernelInfo* oracle = ref_row("hca_attn");
+        if (!k || !oracle) { fail("hca_attn_bf16: row or oracle missing"); }
+        else {
+            struct Case {
+                const char* tag;
+                std::vector<int64_t> cu;
+                std::vector<int32_t> pos;
+                int64_t heads;
+                bool sink_bf16, flat, comp_4d, use_scratch, all_neg_bt, verify_bit_id;
+                bool rebase = false;
+                bool anchor = false, no_comp = false;
+            };
+            std::vector<int32_t> pos32(32), pos65(65);
+            std::vector<int32_t> blk7 = { 500, 501, 502, 503, 504, 505, 506 };
+            std::vector<int32_t> blk14 = { 500, 501, 502, 503, 504, 505, 506, 90, 91, 92, 93, 94, 95, 96 };
+            std::vector<int32_t> blk7c = { 700, 701, 702, 703, 704, 705, 706 };
+            for (int i = 0; i < 32; ++i) pos32[(size_t)i] = i < 16 ? i * 64 : 120 + (i - 16) * 58;
+            for (int i = 0; i < 65; ++i) pos65[(size_t)i] = i < 33 ? i * 15 : (i - 33) * 16;
+            std::vector<int32_t> pos65r(65);   /* a prefill chunk continuing 3000 tokens, then a decode */
+            for (int i = 0; i < 65; ++i) pos65r[(size_t)i] = i < 33 ? 3000 + i : 4000 + (i - 33);
+
+            const Case cases[] = {
+                { "M1_split",     { 0, 1 },     { 300 },                 64, false, false, false, true,  false, false },
+                { "M1_nosplit",   { 0, 1 },     { 300 },                 64, false, false, false, false, false, false },
+                { "M5_bitid",     { 0, 3, 5 },  { 0, 5, 127, 128, 300 }, 64, false, true,  true,  true,  false, true  },
+                { "M5_h16_bf16s", { 0, 3, 5 },  { 0, 5, 127, 128, 300 }, 16, true,  false, false, true,  false, false },
+                { "M32_ragged",   { 0, 16, 32 }, pos32,                  64, false, false, false, true,  false, false },
+                { "M65_prefill",  { 0, 33, 65 }, pos65,                  64, false, false, false, true,  false, false },
+                { "M65_h32",      { 0, 33, 65 }, pos65,                  32, false, true,  false, false, false, false },
+                { "empty_split",  { 0, 2 },     { 200, 300 },            64, false, false, false, true,  true,  false },
+                { "empty_nospl",  { 0, 2 },     { 200, 300 },            64, true,  false, false, false, true,  false },
+                { "M5_rebased",   { 0, 3, 5 },  { 700, 705, 833, 1000, 1200 }, 64, false, false, true, true, false, true },
+                { "M5_rebased_ns",{ 0, 3, 5 },  { 700, 701, 702, 1000, 1001 }, 16, true, true,  false, false, false, false, true },
+                { "M65_rebased",  { 0, 33, 65 }, pos65r,                 64, false, false, false, true,  false, false, true },
+                { "M7_anchor_r0", { 0, 7 },     blk7,                    64, false, false, false, true,  false, false, true, true, true },
+                { "M14_anchor_r0",{ 0, 7, 14 }, blk14,                   64, false, true,  false, false, false, false, true, true, true },
+                { "M7_anchor_abs",{ 0, 7 },     blk7,                    64, true,  false, false, true,  false, false, false, true, true },
+                { "M7_anchor_cmp",{ 0, 7 },     blk7c,                   64, false, false, false, true,  false, false, true, true, false },
+            };
+
+            const int64_t D = 512, ratio = 128, win = 128, bs = 16;
+            const float scale = 1.0f / std::sqrt((float)D);
+
+            for (const Case& c : cases) {
+                const int64_t M    = (int64_t)c.pos.size();
+                const int64_t seqs = (int64_t)c.cu.size() - 1;
+                int32_t max_pos = 0;
+                for (int32_t p : c.pos) max_pos = std::max(max_pos, p);
+                const int64_t comp_blocks = std::max<int64_t>(2, (max_pos + 1) / ratio + 1);
+                const int64_t raw_blocks  = std::max<int64_t>(2, (max_pos + bs) / bs);
+                const int64_t comp_pages  = comp_blocks * seqs + 2;
+                const int64_t raw_pages   = raw_blocks * seqs + 3;
+
+                const int64_t q_hs = D + (c.flat ? 0 : 8), q_rs = c.heads * q_hs + 8;
+                const int64_t o_hs = D + (c.flat ? 0 : 8), o_rs = c.heads * o_hs + 8;
+                const int64_t comp_ps = D + 8;
+                const int64_t raw_ts  = D + 8, raw_ps = bs * raw_ts + 8;
+                const int64_t cbt_rs  = comp_blocks + 3, rbt_rs = raw_blocks + 3;
+
+                std::vector<uint8_t> hq((size_t)(M * q_rs) * 2 + 256, 0xa5);
+                std::vector<uint8_t> hckv((size_t)(comp_pages * comp_ps) * 2 + 256, 0xa5);
+                std::vector<uint8_t> hcbt((size_t)(seqs * cbt_rs) * 4 + 256, 0xa5);
+                std::vector<uint8_t> hrkv((size_t)(raw_pages * raw_ps) * 2 + 256, 0xa5);
+                std::vector<uint8_t> hrbt((size_t)(seqs * rbt_rs) * 4 + 256, 0xa5);
+                std::vector<uint8_t> hpos((size_t)M * 4 + 256, 0xa5);
+                std::vector<uint8_t> hcu((size_t)(seqs + 1) * 4 + 256, 0xa5);
+                std::vector<uint8_t> hsk((size_t)c.heads * (c.sink_bf16 ? 2 : 4) + 256, 0xa5);
+                std::vector<uint8_t> ho((size_t)(M * o_rs) * 2 + 256, 0xa5);
+
+                RadTensor tq = mk(nullptr, RAD_BF16, { M, c.heads, D });
+                tq.data = hq.data() + 128; tq.stride[1] = q_hs; tq.stride[0] = q_rs;
+                RadTensor to = mk(nullptr, RAD_BF16, { M, c.heads, D });
+                to.data = ho.data() + 128; to.stride[1] = o_hs; to.stride[0] = o_rs;
+                if (c.flat) {
+                    tq.rank = 2; tq.shape[1] = c.heads * D; tq.stride[1] = 1;
+                    to.rank = 2; to.shape[1] = c.heads * D; to.stride[1] = 1;
+                }
+                RadTensor tckv = c.comp_4d ? mk(nullptr, RAD_BF16, { comp_pages, 1, 128, 4 })
+                                           : mk(nullptr, RAD_BF16, { comp_pages, D });
+                tckv.data = hckv.data() + 128; tckv.stride[0] = comp_ps;
+                RadTensor tcbt = mk(nullptr, RAD_I32, { seqs, comp_blocks });
+                tcbt.data = hcbt.data() + 128; tcbt.stride[0] = cbt_rs;
+                RadTensor trkv = mk(nullptr, RAD_BF16, { raw_pages, 1, bs, D });
+                trkv.data = hrkv.data() + 128; trkv.stride[2] = raw_ts; trkv.stride[0] = raw_ps;
+                RadTensor trbt = mk(nullptr, RAD_I32, { seqs, raw_blocks });
+                trbt.data = hrbt.data() + 128; trbt.stride[0] = rbt_rs;
+                RadTensor tpos = mk(nullptr, RAD_I32, { M });
+                tpos.data = hpos.data() + 128;
+                RadTensor tcu  = mk(nullptr, RAD_I32, { seqs + 1 });
+                tcu.data = hcu.data() + 128;
+                RadTensor tsk  = mk(nullptr, c.sink_bf16 ? RAD_BF16 : RAD_F32, { c.heads });
+                tsk.data = hsk.data() + 128;
+
+                for (int64_t m = 0; m < M; ++m) {
+                    ((int32_t*)tpos.data)[(size_t)m] = c.pos[(size_t)m];
+                    for (int64_t hh = 0; hh < c.heads; ++hh)
+                        for (int64_t d = 0; d < D; ++d)
+                            ((uint16_t*)tq.data)[m * q_rs + hh * q_hs + d] =
+                                rnd((uint32_t)(m * 701 + hh * 43 + d), 1001, 500);
+                }
+                for (int64_t p = 0; p < comp_pages; ++p)
+                    for (int64_t d = 0; d < D; ++d)
+                        ((uint16_t*)tckv.data)[p * comp_ps + d] = rnd((uint32_t)(p * 331 + d * 13), 1001, 500);
+                for (int64_t p = 0; p < raw_pages; ++p)
+                    for (int64_t t = 0; t < bs; ++t)
+                        for (int64_t d = 0; d < D; ++d)
+                            ((uint16_t*)trkv.data)[p * raw_ps + t * raw_ts + d] =
+                                rnd((uint32_t)(p * 613 + t * 53 + d), 1001, 500);
+                for (int64_t s = 0; s <= seqs; ++s) ((int32_t*)tcu.data)[(size_t)s] = (int32_t)c.cu[(size_t)s];
+                for (int64_t s = 0; s < seqs; ++s) {
+                    for (int64_t b = 0; b < comp_blocks; ++b)
+                        ((int32_t*)tcbt.data)[s * cbt_rs + b] =
+                            c.all_neg_bt ? -1 : (int32_t)((comp_pages - 1 - (s * comp_blocks + b) % comp_pages));
+                    for (int64_t b = 0; b < raw_blocks; ++b)
+                        ((int32_t*)trbt.data)[s * rbt_rs + b] =
+                            c.all_neg_bt ? -1 : (int32_t)((s * 7 + b * 3 + 1) % raw_pages);
+                }
+                /* The rebased table: sequence s holds blocks from first[s], and raw_used[s] is what
+                 * the core's seqused would be. */
+                std::vector<int64_t> first((size_t)seqs, 0);
+                int64_t rb_blocks = raw_blocks;
+                std::vector<uint8_t> hrb((size_t)(seqs * rbt_rs) * 4 + 256, 0xa5);
+                std::vector<uint8_t> hused((size_t)seqs * 4 + 256, 0xa5);
+                if (c.rebase) {
+                    rb_blocks = 1;
+                    for (int64_t s = 0; s < seqs; ++s) {
+                        int32_t lo = INT32_MAX, hi = 0;
+                        for (int64_t m = c.cu[(size_t)s]; m < c.cu[(size_t)(s + 1)]; ++m) {
+                            lo = std::min(lo, c.pos[(size_t)m]);
+                            hi = std::max(hi, c.pos[(size_t)m]);
+                        }
+                        first[(size_t)s] = std::max<int64_t>(0, lo - win + 1) / bs * bs;
+                        rb_blocks = std::max<int64_t>(rb_blocks, (hi + 1 - first[(size_t)s] + bs - 1) / bs);
+                    }
+                }
+                RadTensor trb = mk(nullptr, RAD_I32, { seqs, rb_blocks });
+                trb.data = hrb.data() + 128; trb.stride[0] = rbt_rs;
+                RadTensor tused = mk(nullptr, RAD_I32, { seqs });
+                tused.data = hused.data() + 128;
+                if (c.rebase)
+                    for (int64_t s = 0; s < seqs; ++s) {
+                        for (int64_t j = 0; j < rb_blocks; ++j) {
+                            const int64_t b = first[(size_t)s] / bs + j;
+                            ((int32_t*)trb.data)[s * rbt_rs + j] =
+                                b < raw_blocks ? ((const int32_t*)trbt.data)[s * rbt_rs + b] : -1;
+                        }
+                        const int64_t t0 = c.cu[(size_t)s], n = c.cu[(size_t)(s + 1)] - t0;
+                        ((int32_t*)tused.data)[(size_t)s] = (int32_t)(c.pos[(size_t)t0] + n - first[(size_t)s]);
+                    }
+                for (int64_t hh = 0; hh < c.heads; ++hh) {
+                    const float v = -1.5f + 0.1f * (float)(hh % 11);
+                    if (c.sink_bf16) ((uint16_t*)tsk.data)[(size_t)hh] = f2b(v);
+                    else             ((float*)tsk.data)[(size_t)hh] = v;
+                }
+
+                Dev dv;
+                void* dq = dv.put(hq.data(), hq.size()); void* dckv = dv.put(hckv.data(), hckv.size());
+                void* dcbt = dv.put(hcbt.data(), hcbt.size());
+                void* drkv = dv.put(hrkv.data(), hrkv.size()); void* drbt = dv.put(hrbt.data(), hrbt.size());
+                void* dpos = dv.put(hpos.data(), hpos.size());
+                void* dcu = dv.put(hcu.data(), hcu.size()); void* dsk = dv.put(hsk.data(), hsk.size());
+                /* The guard audit reads unwritten bytes as 0xa5, so the output buffers must carry
+                 * the pattern from the start: dv.alloc zero-fills, and a zeroed buffer fails the
+                 * audit regardless of what the kernel writes (the vha and hca_compress checks
+                 * pattern theirs the same way and pass on device). */
+                std::vector<uint8_t> gpat((size_t)(M * o_rs) * 2 + 256, 0xa5);
+                void* doo = dv.put(gpat.data(), gpat.size());
+                void* drb = dv.put(hrb.data(), hrb.size()); void* dused = dv.put(hused.data(), hused.size());
+                void* do2 = dv.put(gpat.data(), gpat.size());
+                if (!dq || !dckv || !dcbt || !drkv || !drbt || !dpos || !dcu || !dsk || !doo || !drb ||
+                    !dused || !do2) { fail("hca_attn alloc failed (%s)", c.tag); continue; }
+
+                std::vector<RadParam> ps = { pi("M", M), pi("heads", c.heads), pi("latent_dim", D),
+                    pi("ratio", c.no_comp ? 0 : ratio), pi("window", win), pi("block_size", bs),
+                    st_pf("scale", scale), st_ps("dtype", "bf16") };
+                if (c.anchor) ps.push_back(pi("anchor", 1));
+                std::vector<RadTensor> hargs = { tq, c.no_comp ? RadTensor{} : tckv,
+                    c.no_comp ? RadTensor{} : tcbt, trkv, c.rebase ? trb : trbt,
+                    c.rebase ? tused : RadTensor{}, tpos, tcu, tsk, to };
+                const int orc = st_launch(oracle, hargs, ps);
+                std::vector<RadTensor> dargs = hargs;
+                dargs[0].data = (char*)dq + 128;
+                if (!c.no_comp) { dargs[1].data = (char*)dckv + 128; dargs[2].data = (char*)dcbt + 128; }
+                dargs[3].data = (char*)drkv + 128;
+                dargs[4].data = (char*)(c.rebase ? drb : drbt) + 128;
+                if (c.rebase) dargs[5].data = (char*)dused + 128;
+                dargs[6].data = (char*)dpos + 128;
+                dargs[7].data = (char*)dcu + 128;  dargs[8].data = (char*)dsk + 128;
+                dargs[9].data = (char*)doo + 128;
+                const int drc = st_launch(k, dargs, ps);
+                std::vector<uint8_t> got = StDevScope::get_vec<uint8_t>(doo, ho.size());
+                std::vector<bool> written(got.size(), false);
+                bool match = (orc == RAD_OK && drc == RAD_OK);
+                float max_err = 0.0f;
+                for (int64_t m = 0; m < M; ++m)
+                    for (int64_t hh = 0; hh < c.heads; ++hh)
+                        for (int64_t d = 0; d < D; ++d) {
+                            const int64_t off = m * o_rs + hh * o_hs + d;
+                            written[(size_t)(128 + off * 2)] = written[(size_t)(129 + off * 2)] = true;
+                            const uint16_t gb = ((uint16_t*)(got.data() + 128))[off];
+                            const uint16_t wb = ((uint16_t*)to.data)[off];
+                            if (c.all_neg_bt && gb != 0) match = false;
+                            const float w = bf16_to_f32(wb), a = bf16_to_f32(gb);
+                            const float err = std::fabs(a - w);
+                            max_err = std::max(max_err, err);
+                            match = match && std::isfinite(a) && err <= 2e-3f + 0.015f * std::fabs(w);
+                        }
+                bool guards = true;
+                for (size_t j = 0; j < got.size(); ++j)
+                    if (!written[j]) guards = guards && got[j] == 0xa5;
+                if (!match || !guards)
+                    fail("hca_attn_bf16 %s: max_err=%.4g (orc=%d drc=%d guards=%d)", c.tag, max_err,
+                         orc, drc, (int)guards);
+                else ok("hca_attn_bf16 %s: max_err=%.4g", c.tag, max_err);
+
+                if (c.rebase) {
+                    /* The same keys through the absolute table and no raw_used: the same bits. */
+                    std::vector<RadTensor> aargs = dargs;
+                    aargs[4] = trbt; aargs[4].data = (char*)drbt + 128;
+                    aargs[5] = RadTensor{};
+                    aargs[9].data = (char*)do2 + 128;
+                    const int arc = st_launch(k, aargs, ps);
+                    std::vector<uint8_t> got2 = StDevScope::get_vec<uint8_t>(do2, ho.size());
+                    int64_t diffs = 0;
+                    for (int64_t m = 0; m < M; ++m)
+                        for (int64_t hh = 0; hh < c.heads; ++hh)
+                            for (int64_t d = 0; d < D; ++d) {
+                                const int64_t off = m * o_rs + hh * o_hs + d;
+                                diffs += ((const uint16_t*)(got.data() + 128))[off] !=
+                                         ((const uint16_t*)(got2.data() + 128))[off];
+                            }
+                    if (arc != RAD_OK || diffs)
+                        fail("hca_attn_bf16 %s: rebased != absolute (%lld bf16 diffs, rc %d)", c.tag,
+                             (long long)diffs, arc);
+                    else ok("hca_attn_bf16 %s: rebased == absolute", c.tag);
+                }
+
+                if (c.verify_bit_id) {
+                    int64_t bit_diff = 0;
+                    for (int64_t m = 0; m < M; ++m) {
+                        int64_t s = 0;
+                        while (s + 1 < seqs && c.cu[(size_t)(s + 1)] <= m) ++s;
+                        RadTensor sq = tq; sq.shape[0] = 1;
+                        sq.data = (char*)dq + 128 + (m * q_rs) * 2;
+                        RadTensor scbt = tcbt; scbt.shape[0] = 1;
+                        scbt.data = (char*)dcbt + 128 + (s * cbt_rs) * 4;
+                        RadTensor srbt = c.rebase ? trb : trbt; srbt.shape[0] = 1;
+                        srbt.data = (char*)(c.rebase ? drb : drbt) + 128 + (s * rbt_rs) * 4;
+                        std::vector<int32_t> spv = { c.pos[(size_t)m] }, scv = { 0, 1 };
+                        /* A one-row step of the same sequence holds the same table: its seqused is
+                         * the row's own end less the table's first position. */
+                        const std::vector<int32_t> suv = { (int32_t)(c.pos[(size_t)m] + 1 - first[(size_t)s]) };
+                        void* dsp = dv.alloc(4); void* dsc = dv.alloc(8);
+                        void* dso = dv.alloc((size_t)o_rs * 2);
+                        void* dsu = dv.put_vec(suv);
+                        (void)hipMemcpy(dsp, spv.data(), 4, hipMemcpyHostToDevice);
+                        (void)hipMemcpy(dsc, scv.data(), 8, hipMemcpyHostToDevice);
+                        RadTensor spt = mk(dsp, RAD_I32, { 1 }), sct = mk(dsc, RAD_I32, { 2 });
+                        RadTensor sut = c.rebase ? mk(dsu, RAD_I32, { 1 }) : RadTensor{};
+                        RadTensor sot = to; sot.shape[0] = 1; sot.data = dso;
+                        std::vector<RadParam> sps = { pi("M", 1), pi("heads", c.heads),
+                            pi("latent_dim", D), pi("ratio", ratio), pi("window", win),
+                            pi("block_size", bs), st_pf("scale", scale), st_ps("dtype", "bf16") };
+                        std::vector<RadTensor> sdargs = { sq, dargs[1], scbt, dargs[3], srbt, sut, spt, sct,
+                                                          dargs[8], sot };
+                        const int src = st_launch(k, sdargs, sps);
+                        std::vector<uint16_t> sgot = StDevScope::get_vec<uint16_t>(dso, (size_t)o_rs);
+                        if (src != RAD_OK) bit_diff += 1;
+                        for (int64_t hh = 0; hh < c.heads; ++hh)
+                            for (int64_t d = 0; d < D; ++d)
+                                bit_diff += sgot[(size_t)(hh * o_hs + d)] !=
+                                            ((const uint16_t*)(got.data() + 128))[m * o_rs + hh * o_hs + d];
+                    }
+                    if (bit_diff) fail("hca_attn_bf16 %s: the one-row decode is not bit-identical (%lld diffs)",
+                                       c.tag, (long long)bit_diff);
+                    else ok("hca_attn_bf16 %s: verify row bit-identical to M=1 decode", c.tag);
+                }
+            }
+        }
+    }
 #endif
 }
 
@@ -5540,6 +7658,146 @@ static void check_moe_i8a8_numerics() {
         const int rc = launch_sync(fn, t, 9, p, (int)(sizeof(p) / sizeof(p[0])));
         if (rc == 0) fail("moe_gemm_i8a8, a_group 256 at K 384: launched, want a refusal");
         else ok("moe_gemm_i8a8, a_group 256 at K 384: refused (%d)", rc);
+    }
+#endif
+}
+
+/* ---- moe_gemm_q dtype i8a8 / i8a8h at a_group 256, against a host mirror -----------------------
+ * The a_group=256 band on the r3dh two-class launch (the row moe_gemm_i8a8_ag256): int8 experts
+ * with one f32 activation scale per 256 of K -- two of the kernel's 128-blocks under one scale.
+ * The kernel stages both operands as 2^-8 times each code and folds each 128-block of K as
+ * (block_sum * w_scale) * a_scale in f32, the block sums exact (at most 127 * 127 * 128 < 2^24);
+ * the mirror does the same, in the same order. The kernel visits the blocks from a rotated start
+ * (its DRAM stagger) and its forms agree with each other bit for bit, so a reassociated block sum
+ * lands inside one bf16 ulp: at least 99% of the outputs must be bit-identical and the rest one
+ * ulp off, as check_moe_w4nl_numerics holds the same kernels. */
+static void check_moe_i8a8_ag256_numerics() {
+    std::printf("== moe_gemm_q dtype i8a8/i8a8h at a_group 256, against a host mirror, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the grouped GEMMs are not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3dh_rad_moe_gemm_i8a8");
+    if (!fn) { fail("r3dh_rad_moe_gemm_i8a8 is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+
+    struct Ag2Spec { long long M, N, K, NE, TK, parts; bool sorted_a; const char* dtype; uint32_t seed; };
+            /* M  N     K     NE  TK parts order   dtype   seed */
+    const Ag2Spec cs[] = {
+        {  2, 1024,  512,   8,  8, 1, false, "i8a8h", 0xA201u },
+        {  6,  256,  512,   4,  4, 1, true,  "i8a8h", 0xA202u },
+        { 40,  128,  256,   4,  8, 1, false, "i8a8",  0xA203u },
+        {  4,  256,  512,   8,  4, 2, false, "i8a8h", 0xA204u },
+        /* Ling-3.0-Tiny's served band's shape at a small M: N 1024, K 1536, 128 experts, top_k 8. */
+        {  2, 1024, 1536, 128,  8, 2, false, "i8a8h", 0xA205u },
+        /* The sorted decode band: eight rows over eight experts, one block a run. */
+        {  2,  128,  256,   8,  4, 1, true,  "i8a8h", 0xA206u },
+    };
+    for (const Ag2Spec& sp : cs) {
+        char what[160];
+        std::snprintf(what, sizeof(what), "moe_gemm_i8a8_ag256 N %lld K %lld NE %lld TK %lld parts %lld %s %s",
+                      sp.N, sp.K, sp.NE, sp.TK, sp.parts, sp.dtype, sp.sorted_a ? "sorted" : "token");
+        const long long M = sp.M, N = sp.N, K = sp.K, NE = sp.NE, TK = sp.TK;
+        const long long T = M * TK, G = K / 128, GAS = K / 256;
+        const long long ne0 = (NE + 1) / 2, ne1 = NE / 2;
+        uint32_t st = sp.seed;
+        auto rnd = [&]() { st = st * 1664525u + 1013904223u; return st >> 8; };
+        auto code = [&]() { return (int8_t)((int)(rnd() % 255u) - 127); };
+        auto scale = [&]() { return 0.001f + 0.02f * (float)(rnd() & 0xff) / 255.0f; };
+
+        /* The runs: T rows shared over the NE experts as evenly as they divide. */
+        std::vector<int32_t> offv((size_t)(NE + 1));
+        for (long long x = 0; x <= NE; ++x) offv[(size_t)x] = (int32_t)(x < NE ? (x * T) / NE : T);
+        const long long AR = sp.sorted_a ? T : M;
+        std::vector<int8_t> a((size_t)(AR * K));
+        for (auto& x : a) x = code();
+        std::vector<float> as((size_t)(AR * GAS));
+        for (auto& x : as) x = scale();
+        std::vector<int32_t> sorted((size_t)T);
+        for (long long i = 0; i < T; ++i) sorted[(size_t)i] = (int32_t)((i * 7) % T);  /* coprime */
+        /* The two classes, filled straight: expert e is entry e/2 of class e%2. */
+        std::vector<int8_t> we((size_t)(ne0 * N * K)), wo((size_t)(ne1 * N * K));
+        std::vector<uint16_t> wse((size_t)(ne0 * N * G)), wso((size_t)(ne1 * N * G));
+        for (long long e = 0; e < NE; ++e) {
+            const bool odd = e & 1;
+            const long long ix = e >> 1;
+            int8_t* wd = (odd ? wo : we).data() + (size_t)(ix * N * K);
+            uint16_t* wsd = (odd ? wso : wse).data() + (size_t)(ix * N * G);
+            for (long long n = 0; n < N; ++n)
+                for (long long k = 0; k < K; ++k) wd[(size_t)(n * K + k)] = code();
+            for (long long n = 0; n < N; ++n)
+                for (long long g = 0; g < G; ++g) wsd[(size_t)(n * G + g)] = f32_to_bf16(scale());
+        }
+        /* The mirror: row i is owned by the expert whose span holds it; each 128-block of K sums
+         * exactly, then folds as (raw * w_scale) * a_scale in f32, the activation scale shared by
+         * its pair of blocks. */
+        std::vector<uint16_t> want((size_t)(T * N), 0x7fc0u);
+        for (long long i = 0; i < T; ++i) {
+            int e = -1;
+            for (long long x = 0; x < NE; ++x) if (offv[(size_t)x] <= i && i < offv[(size_t)(x + 1)]) e = (int)x;
+            if (e < 0) continue;
+            const long long src = sp.sorted_a ? i : sorted[(size_t)i] / TK;
+            const long long ix = e >> 1;
+            const int8_t* wbase = (e & 1 ? wo.data() : we.data()) + (size_t)(ix * N * K);
+            const uint16_t* sbase = (e & 1 ? wso.data() : wse.data()) + (size_t)(ix * N * G);
+            for (long long n = 0; n < N; ++n) {
+                const int8_t* wrow = wbase + (size_t)(n * K);
+                const uint16_t* srow = sbase + (size_t)(n * G);
+                float acc = 0.0f;
+                for (long long b = 0; b < G; ++b) {
+                    int sub = 0;
+                    for (long long k = 0; k < 128; ++k)
+                        sub += (int)a[(size_t)(src * K + b * 128 + k)] * (int)wrow[b * 128 + k];
+                    const float raw = (float)sub * (1.0f / 65536.0f);       /* the staging's 2^-8 pair */
+                    const float wsf = bf16_to_f32(srow[b]) * 65536.0f;      /* the fold's 2^16 fix */
+                    acc = acc + (raw * wsf) * as[(size_t)(src * GAS + (b >> 1))];
+                }
+                want[(size_t)(i * N + n)] = f32_to_bf16(acc);
+            }
+        }
+        auto t3 = [](void* d, uint32_t dt, long long e, long long r, long long c) {
+            RadTensor t{};
+            t.data = d; t.dtype = dt; t.rank = 3;
+            t.shape[0] = e; t.shape[1] = r; t.shape[2] = c;
+            t.stride[0] = r * c; t.stride[1] = c; t.stride[2] = 1;
+            return t;
+        };
+        Dev dv;
+        RadTensor t[9] = {};
+        t[0] = dense(dv.put_vec(a), RAD_I8, AR, K);
+        t[1] = dense(dv.put_vec(as), RAD_F32, AR, GAS);
+        t[2] = t3(dv.put_vec(we), RAD_I8, ne0, N, K);
+        t[3] = t3(dv.put_vec(wse), RAD_BF16, ne0, N, G);
+        t[4] = vec(dv.put_vec(sorted), RAD_I32, T);
+        t[5] = vec(dv.put_vec(offv), RAD_I32, NE + 1);
+        t[6] = t3(dv.put_vec(wo), RAD_I8, ne1, N, K);
+        t[7] = t3(dv.put_vec(wso), RAD_BF16, ne1, N, G);
+        std::vector<uint16_t> nan((size_t)(T * N), 0x7fc0u);
+        t[8] = dense(dv.put_vec(nan), RAD_BF16, T, N);
+        const RadParam p[] = { pi("M", M), pi("N", N), pi("K", K), pi("n_expert", NE),
+                               pi("top_k", TK), pi("group", 128), ps("a_order", sp.sorted_a ? "sorted" : "token"),
+                               ps("dtype", sp.dtype), pi("N_odd", N), pi("K_odd", K), pi("parts", sp.parts),
+                               pi("a_group", 256) };
+        const int rc = launch_sync(fn, t, 9, p, (int)(sizeof(p) / sizeof(p[0])));
+        auto got = StDevScope::get_vec<uint16_t>(t[8].data, (size_t)(T * N));
+        long long exact = 0, off1 = 0, worse = 0, first = -1;
+        for (size_t j = 0; j < got.size(); ++j) {
+            const long long d = (long long)(int)got[j] - (long long)(int)want[j];
+            if (d == 0) ++exact;
+            else if (d == 1 || d == -1) ++off1;
+            else { ++worse; if (first < 0) first = (long long)j; }
+        }
+        const long long tot = T * N;
+        if (rc != RAD_OK) {
+            fail("%s: the launch returned %d", what, rc);
+        } else if (worse == 0 && exact * 100 >= tot * 99) {
+            ok("%s: %lld/%lld bit-identical, %lld one ulp off", what, exact, tot, off1);
+        } else {
+            fail("%s: %lld/%lld bit-identical, %lld one ulp off, %lld worse; first at row %lld column %lld, got 0x%04x, want 0x%04x",
+                 what, exact, tot, off1, worse, first < 0 ? -1 : first / N, first < 0 ? -1 : first % N,
+                 first < 0 ? 0 : got[(size_t)first], first < 0 ? 0 : want[(size_t)first]);
+        }
     }
 #endif
 }
@@ -5732,7 +7990,7 @@ static void check_index_ops_numerics() {
     skip("built without HIP: iota is not run");
 #else
     using namespace moenum;
-    auto fn = (Launch)dlsym(g_h, "r3d_rad_iota");
+    auto fn = (Launch)sym_r3d_or_gen("r3d_rad_iota");
     if (!fn) { fail("r3d_rad_iota is missing"); return; }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
@@ -5772,7 +8030,7 @@ static void check_index_ops_numerics() {
 
     /* cu_repeat: y[j] = j * len[0] * mult, the sequence length on the device. The same launch
      * against both implementations, n at one element, a partial workgroup and several. */
-    auto fn2 = (Launch)dlsym(g_h, "r3d_rad_cu_repeat");
+    auto fn2 = (Launch)sym_r3d_or_gen("r3d_rad_cu_repeat");
     if (!fn2) { fail("r3d_rad_cu_repeat is missing"); return; }
     if (!ref_cur.open("cu_repeat")) return;
     for (long long n : { 1LL, 9LL, 300LL })
@@ -6658,8 +8916,8 @@ static void check_norm_join_numerics() {
     skip("built without HIP: not run");
 #else
     using namespace moenum;
-    auto route = (Launch)dlsym(g_h, "r3dh_rad_norm_add_norm_route_i8g_bf16");
-    auto join = (Launch)dlsym(g_h, "r3dh_rad_join_add_scale_bf16");
+    auto route = (Launch)sym_r3d_or_gen("r3dh_rad_norm_add_norm_route_i8g_bf16");
+    auto join = (Launch)sym_r3d_or_gen("r3dh_rad_join_add_scale_bf16");
     auto ffn = (Launch)dlsym(g_h, "r3d_rad_rmsnorm_had_quant_i8g");
     if (!route || !join || !ffn) { fail("an entry point is missing (route %p, join %p, rmsnorm_had_quant %p)", (void*)route, (void*)join, (void*)ffn); return; }
     int ndev = 0;
@@ -6786,8 +9044,8 @@ static void check_gelu_softcap_numerics() {
     skip("built without HIP: not run");
 #else
     using namespace moenum;
-    auto gelu = (Launch)dlsym(g_h, "r3dh_rad_gelu_mul");
-    auto cap = (Launch)dlsym(g_h, "r3dh_rad_logit_softcap");
+    auto gelu = (Launch)sym_r3d_or_gen("r3dh_rad_gelu_mul");
+    auto cap = (Launch)sym_r3d_or_gen("r3dh_rad_logit_softcap");
     if (!gelu || !cap) { fail("r3dh_rad_gelu_mul or r3dh_rad_logit_softcap is missing"); return; }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
@@ -6861,7 +9119,10 @@ static void check_rms_had_numerics() {
     auto afn = (Launch)dlsym(g_h, "r3d_rad_add");
     auto nfn = (Launch)dlsym(g_h, "r3d_rad_rmsnorm");
     auto qfn = (Launch)dlsym(g_h, "r3d_rad_had_quant_act_i8g");
-    if (!ffn || !afn || !nfn || !qfn) { fail("a norm / int8 entry point is missing"); return; }
+    if (!ffn || !qfn) { fail("a norm / int8 entry point is missing"); return; }
+    /* The oracle is libr3d's own add and rmsnorm: libgeneric's round differently at large n, so
+     * they are no oracle for a byte-identical check. */
+    if (!afn || !nfn) { skip("add and rmsnorm moved to libgeneric"); return; }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
     StLcg32 rng(0x2A4Du); auto rnd = [&]() { return rng.next_u16_sym(); };
@@ -7094,7 +9355,7 @@ static void check_attn_decode_h256_i8() {
     using namespace moenum;
     auto gqfn = (Launch)dlsym(g_h, "r3d_rad_gate_had_quant_i8g");
     if (!gqfn) { fail("r3d_rad_gate_had_quant_i8g is missing"); return; }
-    struct Case8 { const char* row; long long gqa, q_len, causal; const char* ghq; bool bf; long long window = 0; long long hd = 256; long long bs = 16; };
+    struct Case8 { const char* row; long long gqa, q_len, causal; const char* ghq; bool bf; long long window = 0; long long hd = 256; long long bs = 16; bool ahead = false; };
     static const Case8 cases[] = {
         { "attn_decode_h256_gqa6_i8", 6, 1, 1, "attn_decode_ghq_h256_gqa6_i8" },
         { "attn_decode_h256_gqa6_i8", 6, 4, 1, "attn_decode_ghq_h256_gqa6_i8" },
@@ -7142,6 +9403,29 @@ static void check_attn_decode_h256_i8() {
         { "attn_decode_h256_gqa8_bs4_bf16kv", 8, 8, 0, nullptr, true, 0, 256, 4 },
         { "attn_prefill_h256_gqa8_bs4_bf16kv", 8, 20, 1, nullptr, true, 0, 256, 4 },
         { "attn_prefill_h256_gqa8_bs4_bf16kv", 8, 60, 1, nullptr, true, 0, 256, 4 },
+        /* The 4-token-page lattice: gqa 6 (Qwen3.8-Flash-Next's TP4 leg) and gqa 4 (libr4d's
+         * geometry ported here and to libhalo), the same set at q_len <= 10 and <= 16. The gq
+         * companions are checked by check_attn_gq_h256_bs4 below. */
+        { "attn_decode_h256_gqa6_bs4_i8", 6, 1, 1, "attn_decode_ghq_h256_gqa6_bs4_i8", false, 0, 256, 4 },
+        { "attn_decode_h256_gqa6_bs4_i8", 6, 4, 1, "attn_decode_ghq_h256_gqa6_bs4_i8", false, 0, 256, 4 },
+        { "attn_decode_h256_gqa6_bs4_i8", 6, 10, 1, "attn_decode_ghq_h256_gqa6_bs4_i8", false, 0, 256, 4 },
+        { "attn_decode_h256_gqa6_bs4_i8", 6, 10, 0, nullptr, false, 0, 256, 4 },
+        { "attn_prefill_h256_gqa6_bs4_i8", 6, 20, 1, nullptr, false, 0, 256, 4 },
+        { "attn_prefill_h256_gqa6_bs4_i8", 6, 60, 1, nullptr, false, 0, 256, 4 },
+        { "attn_decode_h256_gqa6_bs4_bf16kv", 6, 1, 1, "attn_decode_ghq_h256_gqa6_bs4_bf16kv", true, 0, 256, 4 },
+        { "attn_decode_h256_gqa6_bs4_bf16kv", 6, 4, 1, "attn_decode_ghq_h256_gqa6_bs4_bf16kv", true, 0, 256, 4 },
+        { "attn_decode_h256_gqa6_bs4_bf16kv", 6, 10, 1, "attn_decode_ghq_h256_gqa6_bs4_bf16kv", true, 0, 256, 4 },
+        { "attn_prefill_h256_gqa6_bs4_bf16kv", 6, 20, 1, nullptr, true, 0, 256, 4 },
+        { "attn_prefill_h256_gqa6_bs4_bf16kv", 6, 60, 1, nullptr, true, 0, 256, 4 },
+        { "attn_decode_h256_gqa4_bs4_i8", 4, 1, 1, "attn_decode_ghq_h256_gqa4_bs4_i8", false, 0, 256, 4 },
+        { "attn_decode_h256_gqa4_bs4_i8", 4, 16, 1, "attn_decode_ghq_h256_gqa4_bs4_i8", false, 0, 256, 4 },
+        { "attn_decode_h256_gqa4_bs4_i8", 4, 16, 0, nullptr, false, 0, 256, 4 },
+        { "attn_prefill_h256_gqa4_bs4_i8", 4, 20, 1, nullptr, false, 0, 256, 4 },
+        { "attn_prefill_h256_gqa4_bs4_i8", 4, 60, 1, nullptr, false, 0, 256, 4 },
+        { "attn_decode_h256_gqa4_bs4_bf16kv", 4, 1, 1, "attn_decode_ghq_h256_gqa4_bs4_bf16kv", true, 0, 256, 4 },
+        { "attn_decode_h256_gqa4_bs4_bf16kv", 4, 16, 1, "attn_decode_ghq_h256_gqa4_bs4_bf16kv", true, 0, 256, 4 },
+        { "attn_prefill_h256_gqa4_bs4_bf16kv", 4, 20, 1, nullptr, true, 0, 256, 4 },
+        { "attn_prefill_h256_gqa4_bs4_bf16kv", 4, 60, 1, nullptr, true, 0, 256, 4 },
         /* Gemma 4's sliding layers: head_dim 256, gqa 2, window 1024 (context 2500 reaches past it, 100 does not), the bf16 and int8 caches, plain and q-pitched rows. */
         { "attn_decode_h256_gqa2_bf16kv", 2, 1, 1, nullptr, true, 1024 },
         { "attn_decode_h256_gqa2_bf16kv", 2, 16, 1, nullptr, true, 1024 },
@@ -7154,6 +9438,12 @@ static void check_attn_decode_h256_i8() {
         { "attn_decode_h128_gqa4_i8", 4, 8, 1, nullptr, false, 1024, 128 },
         { "attn_decode_h128_gqa4_i8", 4, 5, 0, nullptr, false, 0, 128 },
         { "attn_decode_h128_gqa4_i8", 4, 8, 0, nullptr, false, 0, 128 },
+        { "attn_window_h128_gqa8_bf16kv", 8, 1, 1, nullptr, true, 2048, 128 },
+        { "attn_window_h128_gqa8_bf16kv", 8, 8, 1, nullptr, true, 2048, 128 },
+        { "attn_window_h128_gqa8_i8kv", 8, 1, 1, nullptr, false, 2048, 128 },
+        { "attn_window_h128_gqa8_i8kv", 8, 8, 1, nullptr, false, 2048, 128 },
+        { "attn_window_h128_gqa8_bf16kv", 8, 80, 1, nullptr, true, 2048, 128 },
+        { "attn_window_h128_gqa8_i8kv", 8, 80, 1, nullptr, false, 2048, 128 },
         { "attn_decode_h128_gqa8w_i8", 8, 1, 1, nullptr, false, 1, 128 },
         { "attn_decode_h128_gqa8w_i8", 8, 4, 1, nullptr, false, 2048, 128 },
         { "attn_decode_h128_gqa8w_i8", 8, 8, 1, nullptr, false, 31, 128 },
@@ -7174,6 +9464,90 @@ static void check_attn_decode_h256_i8() {
         { "attn_qrow_h256_gqa2_i8kv", 2, 1, 1, nullptr, false, 1024, 256 },
         { "attn_qrow_h256_gqa2_i8kv", 2, 40, 1, nullptr, false, 1024, 256 },
         { "attn_qrow_h256_gqa2_i8kv", 2, 40, 1, nullptr, false, 0, 256 },
+        /* The qrow lattice of port c-gemma4-variants: libhalo's window kernels under
+         * attn_paged_qrow at the rest of its geometries, and h128 gqa 8 as two query groups of 4
+         * on the rep decode body. h256 gqa 4 and 8 take a window (their rows' C_GE 1). */
+        { "attn_qrow_h128_gqa1_bf16kv", 1, 5, 1, nullptr, true, 0, 128 },
+        { "attn_qrow_h128_gqa1_i8kv", 1, 5, 1, nullptr, false, 0, 128 },
+        { "attn_qrow_h128_gqa4_bf16kv", 4, 5, 1, nullptr, true, 0, 128 },
+        { "attn_qrow_h128_gqa4_i8kv", 4, 5, 1, nullptr, false, 0, 128 },
+        { "attn_qrow_h128_gqa16_bf16kv", 16, 2, 1, nullptr, true, 16, 128 },
+        { "attn_qrow_h128_gqa16_i8kv", 16, 2, 1, nullptr, false, 16, 128 },
+        { "attn_qrow_h256_gqa1_bf16kv", 1, 5, 1, nullptr, true, 0, 256 },
+        { "attn_qrow_h256_gqa1_i8kv", 1, 5, 1, nullptr, false, 0, 256 },
+        { "attn_qrow_h256_gqa4_bf16kv", 4, 5, 1, nullptr, true, 1024, 256 },
+        { "attn_qrow_h256_gqa4_i8kv", 4, 5, 1, nullptr, false, 1024, 256 },
+        { "attn_qrow_h256_gqa8_bf16kv", 8, 5, 1, nullptr, true, 1024, 256 },
+        { "attn_qrow_h256_gqa8_i8kv", 8, 5, 1, nullptr, false, 1024, 256 },
+        { "attn_qrow_h512_gqa1_bf16kv", 1, 2, 1, nullptr, true, 0, 512 },
+        { "attn_qrow_h512_gqa1_i8kv", 1, 2, 1, nullptr, false, 0, 512 },
+        { "attn_qrow_h512_gqa2_bf16kv", 2, 4, 1, nullptr, true, 0, 512 },
+        { "attn_qrow_h512_gqa2_i8kv", 2, 4, 1, nullptr, false, 0, 512 },
+        { "attn_qrow_h512_gqa4_bf16kv", 4, 4, 1, nullptr, true, 0, 512 },
+        { "attn_qrow_h512_gqa4_i8kv", 4, 4, 1, nullptr, false, 0, 512 },
+        { "attn_qrow_h512_gqa16_bf16kv", 16, 2, 1, nullptr, true, 0, 512 },
+        { "attn_qrow_h512_gqa16_i8kv", 16, 2, 1, nullptr, false, 0, 512 },
+        /* The plain attn_window half of the same lattice (this wave's rows): the same launches at
+         * the same geometries as the qrow cases above, q at the tensor's own row pitch. One case
+         * per row, causal (the oracle windows causal rows only), the window values the rows'
+         * constraints admit -- h256 gqa 4 takes a window (C_GE 1), the rest are window-0 bands. */
+        { "attn_window_h128_gqa16_bf16kv", 16, 2, 1, nullptr, true, 16, 128 },
+        { "attn_window_h128_gqa16_i8kv", 16, 2, 1, nullptr, false, 16, 128 },
+        { "attn_window_h256_gqa1_bf16kv", 1, 5, 1, nullptr, true, 0, 256 },
+        { "attn_window_h256_gqa1_i8kv", 1, 5, 1, nullptr, false, 0, 256 },
+        { "attn_window_h256_gqa4_bf16kv", 4, 5, 1, nullptr, true, 1024, 256 },
+        { "attn_window_h256_gqa4_i8kv", 4, 5, 1, nullptr, false, 1024, 256 },
+        { "attn_window_h512_gqa1_bf16kv", 1, 2, 1, nullptr, true, 0, 512 },
+        { "attn_window_h512_gqa1_i8kv", 1, 2, 1, nullptr, false, 0, 512 },
+        { "attn_window_h512_gqa2_bf16kv", 2, 4, 1, nullptr, true, 0, 512 },
+        { "attn_window_h512_gqa2_i8kv", 2, 4, 1, nullptr, false, 0, 512 },
+        { "attn_window_h512_gqa4_bf16kv", 4, 4, 1, nullptr, true, 0, 512 },
+        { "attn_window_h512_gqa4_i8kv", 4, 4, 1, nullptr, false, 0, 512 },
+        { "attn_window_h512_gqa16_bf16kv", 16, 2, 1, nullptr, true, 0, 512 },
+        { "attn_window_h512_gqa16_i8kv", 16, 2, 1, nullptr, false, 0, 512 },
+        /* The ahead rows: non-causal over a small window that bounds the keys behind only, at h256.
+         * q_len 8 over a 100-key context puts every row's position mid-context, so both sides of
+         * the mask are exercised: keys behind within the window and every later key of the
+         * sequence, the latter invisible to a two-sided window (the mirror's ahead branch is the
+         * kernel's FWD form; libref declares no ref for these ops). */
+        { "attn_ahead_h256_gqa1_bf16kv", 1, 8, 0, nullptr, true, 16, 256, 16, true },
+        { "attn_ahead_h256_gqa1_i8kv", 1, 8, 0, nullptr, false, 16, 256, 16, true },
+        { "attn_ahead_h256_gqa2_bf16kv", 2, 8, 0, nullptr, true, 16, 256, 16, true },
+        { "attn_ahead_h256_gqa2_i8kv", 2, 8, 0, nullptr, false, 16, 256, 16, true },
+        { "attn_ahead_h256_gqa4_bf16kv", 4, 8, 0, nullptr, true, 16, 256, 16, true },
+        { "attn_ahead_h256_gqa4_i8kv", 4, 8, 0, nullptr, false, 16, 256, 16, true },
+        { "attn_ahead_h256_gqa8_bf16kv", 8, 8, 0, nullptr, true, 16, 256, 16, true },
+        { "attn_ahead_h256_gqa8_i8kv", 8, 8, 0, nullptr, false, 16, 256, 16, true },
+        { "attn_qrow_ahead_h256_gqa1_bf16kv", 1, 8, 0, nullptr, true, 16, 256, 16, true },
+        { "attn_qrow_ahead_h256_gqa1_i8kv", 1, 8, 0, nullptr, false, 16, 256, 16, true },
+        { "attn_qrow_ahead_h256_gqa2_bf16kv", 2, 8, 0, nullptr, true, 16, 256, 16, true },
+        { "attn_qrow_ahead_h256_gqa2_i8kv", 2, 8, 0, nullptr, false, 16, 256, 16, true },
+        { "attn_qrow_ahead_h256_gqa4_bf16kv", 4, 8, 0, nullptr, true, 16, 256, 16, true },
+        { "attn_qrow_ahead_h256_gqa4_i8kv", 4, 8, 0, nullptr, false, 16, 256, 16, true },
+        { "attn_qrow_ahead_h256_gqa8_bf16kv", 8, 8, 0, nullptr, true, 16, 256, 16, true },
+        { "attn_qrow_ahead_h256_gqa8_i8kv", 8, 8, 0, nullptr, false, 16, 256, 16, true },
+        { "attn_qrow_h128_gqa8_rep2_bf16kv", 8, 5, 1, nullptr, true, 0, 128 },
+        { "attn_qrow_h128_gqa8_rep2_i8", 8, 5, 1, nullptr, false, 0, 128 },
+        /* This wave's lattice remainder (the split-KV decode body and the query-tiled prefill body
+         * at the geometries above): one case per row at its band's widest verify (q_len 9 at gqa 7
+         * -- 63 rows, q_len 8 at gqa 16 -- 128 rows, q_len 16 at h256 gqa 4 -- 64 rows), the
+         * prefills at 20 query rows over both contexts, causal (the prefill rows' constraints take
+         * causal 1 only). h64 gqa 4 is the prefill body's 64-wide leg; h256 gqa 1 is plain MHA. */
+        { "attn_decode_h128_gqa7_bf16kv", 7, 9, 1, nullptr, true, 0, 128 },
+        { "attn_decode_h128_gqa7_i8", 7, 9, 1, nullptr, false, 0, 128 },
+        { "attn_decode_h128_gqa16_bf16kv", 16, 8, 1, nullptr, true, 0, 128 },
+        { "attn_decode_h128_gqa16_i8", 16, 8, 1, nullptr, false, 0, 128 },
+        { "attn_decode_h256_gqa4_bf16kv", 4, 16, 1, nullptr, true, 0, 256 },
+        { "attn_decode_h256_gqa4_i8", 4, 16, 1, nullptr, false, 0, 256 },
+        { "attn_prefill_h128_gqa7_bf16kv", 7, 20, 1, nullptr, true, 0, 128 },
+        { "attn_prefill_h128_gqa7_i8", 7, 20, 1, nullptr, false, 0, 128 },
+        { "attn_prefill_h128_gqa16_bf16kv", 16, 20, 1, nullptr, true, 0, 128 },
+        { "attn_prefill_h128_gqa16_i8", 16, 20, 1, nullptr, false, 0, 128 },
+        { "attn_prefill_h256_gqa4_bf16kv", 4, 20, 1, nullptr, true, 0, 256 },
+        { "attn_prefill_h256_gqa4_i8", 4, 20, 1, nullptr, false, 0, 256 },
+        { "attn_prefill_h64_gqa4_bf16kv", 4, 20, 1, nullptr, true, 0, 64 },
+        { "attn_prefill_h64_gqa4_i8", 4, 20, 1, nullptr, false, 0, 64 },
+        { "attn_prefill_h256_gqa1_bf16kv", 1, 20, 1, nullptr, true, 0, 256 },
     };
     /* Byte differences of two device buffers, with the first mismatching byte. */
     auto gq_diff = [&](void* a0, void* a1, size_t bytes, long long* first) {
@@ -7263,8 +9637,15 @@ static void check_attn_decode_h256_i8() {
             for (long long r = 0; r < ql; ++r)
                 for (long long h = 0; h < nh; ++h) {
                     const long long kh = h / cs.gqa;
-                    const long long last = cs.causal ? ctx - ql + r : ctx - 1;   /* the last key it sees */
-                    const long long lo = cs.window > 0 && cs.causal ? std::max(0LL, last - cs.window + 1) : 0;   /* a key j is visible when last - j < window */
+                    const long long pos = ctx - ql + r;                    /* the row's own position */
+                    const long long last = cs.causal ? pos : ctx - 1;      /* the last key it sees */
+                    /* A key j is visible when last - j < window. The ahead row (non-causal) bounds
+                     * the keys behind only: its window is measured from the row's own position and
+                     * every later key of the sequence is visible (the kernel's FWD form). */
+                    const long long lo = cs.window > 0
+                        ? (cs.causal ? std::max(0LL, last - cs.window + 1)
+                           : (cs.ahead ? std::max(0LL, pos - cs.window + 1) : 0))
+                        : 0;
                     std::vector<double> sc((size_t)(last + 1));
                     double mx = -1e300;
                     for (long long j = lo; j <= last; ++j) {
@@ -7853,17 +10234,476 @@ static void check_kv_i4r() {
 #endif
 }
 
+
+/* ---- attn_paged_gate_quant over the 4-token-page lattice, by value ---------------------------------
+ * The nine gq rows -- gqa 4, 6, 8 at page 4 and gqa 12 at page 4, the bf16 and int8 caches, and
+ * gqa 8 at page 16 -- have no chained gate_quant_fp8 kernel in libr3d to compare byte-for-byte
+ * against, as the ghq rows do against gate_had_quant_i8g. The check is against a host oracle
+ * instead: the gated out against the double-precision attention check_attn_decode_h256_i8 uses,
+ * gated with a double-precision sigmoid (rel_l2 at 2e-2, loose for the two bf16 roundings and
+ * the kernel's own accumulation error); the scales byte-for-byte against amax * (1/448) of each
+ * group's own out bytes; the codes within E4M3's rounding of out / scale. The oracle is computed
+ * here rather than read from a plain row, because the gqa 8 page-4 and gqa 12 plain rows are
+ * #870's and #860's. */
+static void check_attn_gq_h256_bs4() {
+    std::printf("== attn_paged_gate_quant over the 4-token-page lattice and gqa8 page 16, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: attention is not run");
+#else
+    using namespace moenum;
+    struct CaseG { const char* row; long long gqa, q_len; bool bf; long long bs; };
+    static const CaseG cases[] = {
+        { "attn_decode_gq_h256_gqa4_bs4_bf16kv", 4, 16, true, 4 },
+        { "attn_decode_gq_h256_gqa4_bs4_i8", 4, 16, false, 4 },
+        { "attn_decode_gq_h256_gqa6_bs4_bf16kv", 6, 10, true, 4 },
+        { "attn_decode_gq_h256_gqa6_bs4_i8", 6, 10, false, 4 },
+        { "attn_decode_gq_h256_gqa8_bs4_bf16kv", 8, 8, true, 4 },
+        { "attn_decode_gq_h256_gqa8_bs4_i8", 8, 8, false, 4 },
+        { "attn_decode_gq_h256_gqa12_bf16kv", 12, 5, true, 4 },
+        { "attn_decode_gq_h256_gqa12_i8", 12, 5, false, 4 },
+        { "attn_decode_gq_h256_gqa8_i8", 8, 8, false, 16 },
+    };
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    for (const CaseG& cs : cases) {
+        const RadKernelInfo* k = nullptr;
+        for (int i = 0; i < rows(); ++i)
+            if (row_at(i) && !std::strcmp(row_at(i)->name, cs.row)) k = row_at(i);
+        if (!k || !k->launch) { fail("%s is missing", cs.row); continue; }
+        const long long hd = 256, nkv = 2, nh = nkv * cs.gqa, ql = cs.q_len, bs = cs.bs,
+                         row = cs.bf ? 2 * hd : 2 * hd + 4;
+        const float scale = 1.0f / std::sqrt((float)hd);
+        for (const long long ctx : { 100LL, 2500LL }) {
+            const long long nb = (ctx + bs - 1) / bs;
+            StXorShift32 rnd(0x51A7u + (uint32_t)(cs.gqa * 131 + ql * 7 + ctx));
+            auto draw = [&](float amp) { return amp * ((float)(rnd() & 0xffff) / 32768.0f - 1.0f); };
+            std::vector<uint16_t> q((size_t)(ql * nh * hd));
+            for (auto& v : q) v = f32_to_bf16(draw(1.5f));
+            std::vector<int8_t> kv((size_t)(nb * nkv * bs * row) * (cs.bf ? 2 : 1));
+            for (auto& v : kv) v = (int8_t)((int)(rnd() % 255u) - 127);
+            for (long long s = 0; s < nb * nkv * bs; ++s) {     /* the two f16 scales of each row */
+                const uint16_t ks = f32_to_f16(0.002f + 0.006f * (float)(rnd() & 0xff) / 255.0f);
+                const uint16_t vs = f32_to_f16(0.004f + 0.012f * (float)(rnd() & 0xff) / 255.0f);
+                std::memcpy(kv.data() + (size_t)(s * row + 2 * hd), &ks, 2);
+                std::memcpy(kv.data() + (size_t)(s * row + 2 * hd + 2), &vs, 2);
+            }
+            if (cs.bf)   /* bf16 K and V values in place of the codes */
+                for (size_t i = 0; i < kv.size() / 2; ++i) {
+                    const uint16_t b = f32_to_bf16(draw(1.0f));
+                    std::memcpy(kv.data() + 2 * i, &b, 2);
+                }
+            std::vector<int32_t> bt((size_t)nb), su = { (int32_t)ctx };
+            for (long long b = 0; b < nb; ++b) bt[(size_t)b] = (int32_t)((b * 37 + 5) % nb);  /* a permutation */
+            std::vector<RadParam> p = { pi("q_len", ql), pi("head_dim", hd), pi("gqa", cs.gqa),
+                                        pi("block_size", bs), pi("causal", 1), pi("window", 0),
+                                        pi("n_head", nh), pi("max_seqs", 1), pi("max_ctx", nb * bs),
+                                        ps("q_dtype", "bf16"), ps("kv_dtype", cs.bf ? "bf16" : "i8"),
+                                        RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, (double)scale } };
+            char what[128];
+            std::snprintf(what, sizeof(what), "%s, q_len %lld, %s cache, context %lld", cs.row, ql,
+                          cs.bf ? "bf16" : "int8", ctx);
+            RadArgs pa{ nullptr, 0, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            const long long bytes = k->scratch ? (long long)k->scratch(&pa) : 0;
+            if (bytes < 0) { fail("%s: the scratch hook gives %lld bytes", what, bytes); continue; }
+
+            /* The double-precision attention oracle, as check_attn_decode_h256_i8 computes it
+             * (causal only: every row's constraint above admits causal 0 or 1, and the gated
+             * epilogue is causal-independent). */
+            std::vector<double> kvbuf((size_t)hd);
+            auto code_scale = [&](long long j, long long kh, int half, const double** codes) {
+                const size_t slot = (size_t)(((bt[(size_t)(j / bs)] * nkv + kh) * bs + j % bs) * row);
+                *codes = kvbuf.data();
+                if (cs.bf) {   /* a bf16 cache: the value itself, scale 1 */
+                    for (long long e = 0; e < hd; ++e) {
+                        uint16_t b; std::memcpy(&b, kv.data() + 2 * (slot + (size_t)(half * hd + e)), 2);
+                        kvbuf[(size_t)e] = (double)bf16_to_f32(b);
+                    }
+                    return 1.0;
+                }
+                const int8_t* sl = kv.data() + slot;
+                uint16_t h; std::memcpy(&h, sl + 2 * hd + 2 * half, 2);
+                for (long long e = 0; e < hd; ++e) kvbuf[(size_t)e] = (double)sl[half * hd + e];
+                return (double)f16_to_f32(h);
+            };
+            std::vector<double> ref((size_t)(ql * nh * hd));
+            for (long long r = 0; r < ql; ++r)
+                for (long long h = 0; h < nh; ++h) {
+                    const long long kh = h / cs.gqa;
+                    const long long last = ctx - ql + r;   /* the last key a causal row sees */
+                    std::vector<double> sc((size_t)(last + 1));
+                    double mx = -1e300;
+                    for (long long j = 0; j <= last; ++j) {
+                        const double* c; const double ks = code_scale(j, kh, 0, &c);
+                        double d = 0;
+                        for (long long e = 0; e < hd; ++e)
+                            d += (double)bf16_to_f32(q[(size_t)((r * nh + h) * hd + e)]) * ((double)c[e] * ks);
+                        sc[(size_t)j] = d * (double)scale;
+                        mx = std::max(mx, sc[(size_t)j]);
+                    }
+                    double sum = 0;
+                    std::vector<double> acc((size_t)hd, 0.0);
+                    for (long long j = 0; j <= last; ++j) {
+                        const double* c; const double vs = code_scale(j, kh, 1, &c);
+                        const double w = std::exp(sc[(size_t)j] - mx);
+                        sum += w;
+                        for (long long e = 0; e < hd; ++e) acc[(size_t)e] += w * ((double)c[e] * vs);
+                    }
+                    for (long long e = 0; e < hd; ++e) ref[(size_t)((r * nh + h) * hd + e)] = acc[(size_t)e] / sum;
+                }
+
+            Dev dv;
+            RadTensor t[11] = {};
+            t[0].data = dv.put_vec(q); t[0].dtype = RAD_BF16; t[0].rank = 3;
+            t[0].shape[0] = ql; t[0].shape[1] = nh; t[0].shape[2] = hd;
+            t[0].stride[0] = nh * hd; t[0].stride[1] = hd; t[0].stride[2] = 1;
+            t[7] = t[0]; t[7].data = dv.put(nullptr, q.size() * 2);
+            t[1].data = dv.put_vec(kv); t[1].dtype = cs.bf ? RAD_BF16 : RAD_I8; t[1].rank = 4;
+            t[1].shape[0] = nb; t[1].shape[1] = nkv; t[1].shape[2] = bs; t[1].shape[3] = row;
+            t[1].stride[0] = nkv * bs * row; t[1].stride[1] = bs * row; t[1].stride[2] = row;
+            t[1].stride[3] = 1;
+            t[2] = dense(dv.put_vec(bt), RAD_I32, 1, nb);
+            t[3] = vec(dv.put(su.data(), 4), RAD_I32, 1);
+            const long long grows = ql * nh, ng = hd / 128;
+            std::vector<uint16_t> gate((size_t)(grows * hd));
+            for (auto& v : gate) v = f32_to_bf16(draw(4.0f));
+            void* dgate = dv.put_vec(gate);
+            void* dq8 = dv.put(nullptr, (size_t)(grows * hd));
+            void* dsc = dv.put(nullptr, (size_t)(grows * ng) * 4);
+            t[8] = dense(dgate, RAD_BF16, grows, hd);
+            t[9] = dense(dq8, RAD_F8E4M3, grows, hd);
+            t[10] = dense(dsc, RAD_F32, grows, ng);
+            std::vector<RadParam> gp = p;
+            gp.push_back(pi("group", 128));
+            gp.push_back(ps("act", "sigmoid"));
+            RadArgs a{ t, 11, gp.data(), (int)gp.size(), nullptr, 0, nullptr, 0, 1 };
+            a.scratch = bytes > 0 ? dv.put(nullptr, (size_t)bytes) : nullptr;
+            a.scratch_bytes = bytes;
+            const int rc = k->launch(&a, nullptr);
+            hipDeviceSynchronize();
+            if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+            auto got  = StDevScope::get_vec<uint16_t>(t[7].data, q.size());
+            auto gotq = StDevScope::get_vec<uint8_t>(dq8, (size_t)(grows * hd));
+            auto gots = StDevScope::get_vec<float>(dsc, (size_t)(grows * ng));
+            /* (a) the gated out against the double oracle, gated. */
+            std::vector<double> gated((size_t)(grows * hd));
+            for (long long r = 0; r < ql; ++r)
+                for (long long h = 0; h < nh; ++h)
+                    for (long long e = 0; e < hd; ++e) {
+                        const size_t j = (size_t)((r * nh + h) * hd + e);
+                        const double ab = 1.0 / (1.0 + std::exp(-(double)bf16_to_f32(gate[j])));
+                        gated[j] = ab * ref[j];
+                    }
+            compare(what, gated, got, 2e-2);
+            /* (b) the scales byte-for-byte against amax * (1/448) of the row's own out bytes, and
+             * (c) the codes within E4M3's rounding of out / scale: the decoded code against
+             * out * (1/scale), both sides in scale space -- the dequantised code would sit one
+             * scale away from the value the code encodes. */
+            long long sbad = 0, cbad = 0, sfirst = -1, cfirst = -1;
+            for (long long j = 0; j < grows; ++j)
+                for (long long kb = 0; kb < ng; ++kb) {
+                    float m = 0.0f;
+                    for (long long e = kb * 128; e < kb * 128 + 128; ++e)
+                        m = std::max(m, std::fabs(bf16_to_f32(got[(size_t)(j * hd + e)])));
+                    const float sc  = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
+                    const float inv = 1.0f / sc;
+                    const size_t si = (size_t)(j * ng + kb);
+                    uint32_t scbits, wbits;
+                    std::memcpy(&scbits, &gots[si], 4);
+                    std::memcpy(&wbits, &sc, 4);
+                    if (scbits != wbits) { if (sfirst < 0) sfirst = (long long)si; ++sbad; }
+                    for (long long e = kb * 128; e < kb * 128 + 128; ++e) {
+                        const size_t x = (size_t)(j * hd + e);
+                        const double want = (double)(bf16_to_f32(got[x]) * inv);
+                        const double dec  = (double)e4m3_to_f32(gotq[x]);
+                        if (std::fabs(dec - want) > 0.07 * std::max(std::fabs(want), 1.0)) {
+                            if (cfirst < 0) cfirst = (long long)x;
+                            ++cbad;
+                        }
+                    }
+                }
+            if (sbad || cbad)
+                fail("%s: scales %lld of %lld differ bitwise (first %lld), codes %lld of %lld outside E4M3 rounding (first %lld)",
+                     what, sbad, grows * ng, sfirst, cbad, grows * hd, cfirst);
+            else
+                ok("%s: out within tolerance, scales byte-identical, codes within E4M3 rounding", what);
+        }
+    }
+#endif
+}
+
+/* gate_quant_fp8 against its stated arithmetic on the host: the gate's activation rounded to bf16,
+ * the product rounded to bf16, then each 128-column group's scale (amax / 448) and E4M3 codes. The
+ * output is held to one bf16 step, for the card's exp; the scales and codes are the host's bytes
+ * over the row's own output, and the same with no output bound. */
+static void check_gate_quant_fp8_numerics() {
+    std::printf("== gate_quant_fp8, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "halo_rad_gate_quant_fp8");
+    if (!fn) { fail("halo_rad_gate_quant_fp8 is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    const struct { long long M, n; const char* act; } cs[] = {
+        { 8, 256, "sigmoid" }, { 37, 260, "sigmoid" }, { 64, 4096, "sigmoid" }, { 5, 128, "silu" },
+    };
+    for (const auto& c : cs) {
+        const long long M = c.M, n = c.n, ng = (n + 127) / 128;
+        const bool silu = !std::strcmp(c.act, "silu");
+        StLcg32 rnd((uint32_t)(0xB500 + M + n));
+        std::vector<uint16_t> g((size_t)(M * n)), x(g.size());
+        for (uint16_t& v : g) v = rnd.next_bf16(12.0f);
+        for (uint16_t& v : x) v = rnd.next_bf16(6.0f);
+        for (long long j = 0; j < 128; ++j) x[(size_t)j] = 0;   /* an all-zero group: scale 1 */
+        const std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16"), ps("act", c.act) };
+        StDevScope dv;
+        std::vector<uint8_t> q[2];
+        std::vector<float> sc[2];
+        std::vector<uint16_t> y;
+        int rc = 0;
+        for (int bound = 0; bound < 2; ++bound) {
+            RadTensor t[5] = { dense(dv.put_vec(g), RAD_BF16, M, n), dense(dv.put_vec(x), RAD_BF16, M, n),
+                               dense(dv.put_vec(std::vector<uint8_t>(g.size(), 0x7f)), RAD_F8E4M3, M, n),
+                               dense(dv.put_vec(std::vector<float>((size_t)(M * ng), -1.0f)), RAD_F32, M, ng), RadTensor{} };
+            if (bound) t[4] = dense(dv.put_vec(std::vector<uint16_t>(g.size(), 0x7fc0u)), RAD_BF16, M, n);
+            rc |= launch_sync(fn, t, 5, p);
+            q[bound] = StDevScope::get_vec<uint8_t>(t[2].data, g.size());
+            sc[bound] = StDevScope::get_vec<float>(t[3].data, (size_t)(M * ng));
+            if (bound) y = StDevScope::get_vec<uint16_t>(t[4].data, g.size());
+        }
+        if (rc != 0) { fail("gate_quant_fp8, M %lld n %lld %s: a launch returned %d", M, n, c.act, rc); continue; }
+        long long ybad = 0, sbad = 0, qbad = 0;
+        for (long long i = 0; i < M; ++i)
+            for (long long k = 0; k < ng; ++k) {
+                const long long e0 = i * n + k * 128, e1 = i * n + std::min(n, (k + 1) * 128);
+                float m = 0.0f;
+                for (long long e = e0; e < e1; ++e) {
+                    const float gv = bf16_to_f32(g[(size_t)e]), sg = (silu ? gv : 1.0f) / (1.0f + std::exp(-gv));
+                    const float want = bf16_to_f32(f32_to_bf16(bf16_to_f32(f32_to_bf16(sg)) * bf16_to_f32(x[(size_t)e])));
+                    const float got = bf16_to_f32(y[(size_t)e]);
+                    if (!(std::fabs(got - want) <= std::fabs(want) * (1.0f / 64.0f))) ++ybad;
+                    m = std::max(m, std::fabs(got));
+                }
+                const float s1 = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f, inv = 1.0f / s1;
+                if (sc[1][(size_t)(i * ng + k)] != s1) ++sbad;
+                for (long long e = e0; e < e1; ++e)
+                    if (q[1][(size_t)e] != f32_to_e4m3(bf16_to_f32(y[(size_t)e]) * inv)) ++qbad;
+            }
+        const bool same = q[0] == q[1] && sc[0] == sc[1];
+        if (ybad || sbad || qbad || !same)
+            fail("gate_quant_fp8, M %lld n %lld %s: %lld outputs, %lld scales, %lld codes differ; %s without the output bound",
+                 M, n, c.act, ybad, sbad, qbad, same ? "the same" : "different");
+        else ok("gate_quant_fp8, M %lld n %lld %s: the output within a bf16 step, scales and codes the host's bytes", M, n, c.act);
+    }
+#endif
+}
+
+/* ---- attn_paged_gate_quant over the rotated i4r / i6r caches, by value -------------------------------
+ * The E4M3-code rows on the rotated caches -- the gq companions of the #862's -> #872's stack's
+ * plain and ghq rows (libr4d's attn_decode_gq_h256_gqa{4,6,8}_bs4_{i4r,i6r} and
+ * attn_decode_gq_h256_gqa12_{i4r,i6r}). The same oracle as check_attn_gq_h256_bs4 -- the gated
+ * out against double-precision attention gated with a double-precision sigmoid, the scales
+ * byte-for-byte against amax * (1/448) of each group's own out bytes, the codes within E4M3's
+ * rounding of out / scale with both sides in scale space -- with two differences: the cache goes
+ * through the host codec (abi/rad_kv_i4r.h's rad_kvr_put, the store's writer), and the reference
+ * reads it back with rad_kvr_get (the model basis, double). Rotation is orthogonal, so q . Rk =
+ * Rq . Rk: scoring in the model's basis is the score the kernel computes with the query rotated
+ * at load, and the merged row is un-rotated before the gate (the launcher's ROT), so the epilogue
+ * sees the model's basis as over the i8 cache. The plain rows these name are the PRs'; the oracle
+ * is computed here for the same reason as in the bs4 check. Only the default rotation (K and V)
+ * is served -- an ablation setting skips, as the entries refuse it. */
+static void check_attn_gq_h256_rot() {
+    std::printf("== attn_paged_gate_quant over the rotated i4r / i6r caches, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: attention is not run");
+#else
+    using namespace moenum;
+    const int rot = rad_kv_i4r_rot_mask();
+    if (rot != (RAD_KV_I4R_ROT_K | RAD_KV_I4R_ROT_V)) {
+        skip("RADIANCE_KV_I4R_ROTATE=%s: the rows serve only the default",
+             rad_kv_i4r_rot_name(rot));
+        return;
+    }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    struct CaseR { const char* row; int bits; long long gqa, q_len; };
+    static const CaseR cases[] = {
+        { "attn_decode_gq_h256_gqa4_bs4_i4r", 4, 4, 16 },
+        { "attn_decode_gq_h256_gqa4_bs4_i6r", 6, 4, 16 },
+        { "attn_decode_gq_h256_gqa6_bs4_i4r", 4, 6, 10 },
+        { "attn_decode_gq_h256_gqa6_bs4_i6r", 6, 6, 10 },
+        { "attn_decode_gq_h256_gqa8_bs4_i4r", 4, 8, 8 },
+        { "attn_decode_gq_h256_gqa8_bs4_i6r", 6, 8, 8 },
+        { "attn_decode_gq_h256_gqa12_i4r", 4, 12, 5 },
+        { "attn_decode_gq_h256_gqa12_i6r", 6, 12, 5 },
+    };
+    for (const CaseR& cs : cases) {
+        const RadKernelInfo* k = nullptr;
+        for (int i = 0; i < rows(); ++i)
+            if (row_at(i) && !std::strcmp(row_at(i)->name, cs.row)) k = row_at(i);
+        if (!k || !k->launch) { fail("%s is missing", cs.row); continue; }
+        const int bits = cs.bits;
+        const char* dts = bits == 6 ? "i6r" : "i4r";
+        const long long hd = 256, gqa = cs.gqa, nkv = 2, nh = nkv * gqa, bs = 4, ql = cs.q_len,
+                        row = rad_kvr_row_bytes(hd, bits);
+        const float scale = 1.0f / std::sqrt((float)hd);
+        for (const long long ctx : { 100LL, 2500LL }) {
+            const long long nb = (ctx + bs - 1) / bs;
+            StXorShift32 rnd(0x6A7Eu + (uint32_t)(bits * 131 + ql * 7 + ctx));
+            auto draw = [&](float amp) { return amp * ((float)(rnd() & 0xffff) / 32768.0f - 1.0f); };
+            std::vector<uint16_t> q((size_t)(ql * nh * hd));
+            for (auto& v : q) v = f32_to_bf16(draw(1.5f));
+            /* The cache through the codec, and what it reads back (model basis, double). One dim
+             * every 37th carries a 12x amplitude, as the stack's kv_i4r case does. */
+            std::vector<uint8_t> kv((size_t)(nb * nkv * bs * row));
+            std::vector<double> kx((size_t)(nb * bs * nkv * hd)), vx(kx.size());
+            for (long long s = 0; s < nb * bs; ++s)
+                for (long long h = 0; h < nkv; ++h) {
+                    float x[256], y[256];
+                    uint8_t* r = kv.data() + (size_t)(((s / bs) * nkv + h) * bs + s % bs) * row;
+                    for (long long d = 0; d < hd; ++d)
+                        x[d] = bf16_to_f32(f32_to_bf16(draw(1.0f) * ((d % 37) == 5 ? 12.0f : 1.0f)));
+                    rad_kvr_put(r, (int)hd, bits, 0, x);
+                    for (long long d = 0; d < hd; ++d) x[d] = bf16_to_f32(f32_to_bf16(draw(1.0f)));
+                    rad_kvr_put(r, (int)hd, bits, 1, x);
+                    rad_kvr_get(r, (int)hd, bits, 0, y);
+                    for (long long d = 0; d < hd; ++d) kx[(size_t)((s * nkv + h) * hd + d)] = y[d];
+                    rad_kvr_get(r, (int)hd, bits, 1, y);
+                    for (long long d = 0; d < hd; ++d) vx[(size_t)((s * nkv + h) * hd + d)] = y[d];
+                }
+            /* The block table permutes the pages, so the device cache is the host's reindexed. */
+            std::vector<int32_t> bt((size_t)nb), su = { (int32_t)ctx };
+            for (long long b = 0; b < nb; ++b) bt[(size_t)b] = (int32_t)((b * 37 + 5) % nb);
+            std::vector<uint8_t> dkv(kv.size());
+            const size_t page = (size_t)(nkv * bs * row);
+            for (long long b = 0; b < nb; ++b)
+                std::memcpy(dkv.data() + (size_t)bt[(size_t)b] * page, kv.data() + (size_t)b * page, page);
+            std::vector<double> ref((size_t)(ql * nh * hd));
+            for (long long r = 0; r < ql; ++r)
+                for (long long h = 0; h < nh; ++h) {
+                    const long long kh = h / gqa, last = ctx - ql + r;
+                    std::vector<double> sc((size_t)(last + 1));
+                    double mx = -1e300;
+                    for (long long j = 0; j <= last; ++j) {
+                        double d = 0;
+                        for (long long e = 0; e < hd; ++e)
+                            d += (double)bf16_to_f32(q[(size_t)((r * nh + h) * hd + e)]) *
+                                 kx[(size_t)((j * nkv + kh) * hd + e)];
+                        sc[(size_t)j] = d * (double)scale;
+                        mx = std::max(mx, sc[(size_t)j]);
+                    }
+                    double sum = 0;
+                    std::vector<double> acc((size_t)hd, 0.0);
+                    for (long long j = 0; j <= last; ++j) {
+                        const double w = std::exp(sc[(size_t)j] - mx);
+                        sum += w;
+                        for (long long e = 0; e < hd; ++e)
+                            acc[(size_t)e] += w * vx[(size_t)((j * nkv + kh) * hd + e)];
+                    }
+                    for (long long e = 0; e < hd; ++e) ref[(size_t)((r * nh + h) * hd + e)] = acc[(size_t)e] / sum;
+                }
+            std::vector<RadParam> p = { pi("q_len", ql), pi("head_dim", hd), pi("gqa", gqa),
+                                        pi("block_size", bs), pi("causal", 1), pi("window", 0),
+                                        pi("n_head", nh), pi("max_seqs", 1), pi("max_ctx", nb * bs),
+                                        ps("q_dtype", "bf16"), ps("kv_dtype", dts),
+                                        RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, (double)scale } };
+            char what[128];
+            std::snprintf(what, sizeof(what), "%s, q_len %lld, %s cache, context %lld", cs.row, ql,
+                          dts, ctx);
+            RadArgs pa{ nullptr, 0, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            const long long bytes = k->scratch ? (long long)k->scratch(&pa) : 0;
+            if (bytes < 0) { fail("%s: the scratch hook gives %lld bytes", what, bytes); continue; }
+            Dev dv;
+            RadTensor t[11] = {};
+            t[0].data = dv.put_vec(q); t[0].dtype = RAD_BF16; t[0].rank = 3;
+            t[0].shape[0] = ql; t[0].shape[1] = nh; t[0].shape[2] = hd;
+            t[0].stride[0] = nh * hd; t[0].stride[1] = hd; t[0].stride[2] = 1;
+            t[7] = t[0]; t[7].data = dv.put(nullptr, q.size() * 2);
+            t[1].data = dv.put_vec(dkv); t[1].dtype = bits == 6 ? RAD_I6R : RAD_I4R; t[1].rank = 4;
+            t[1].shape[0] = nb; t[1].shape[1] = nkv; t[1].shape[2] = bs; t[1].shape[3] = row;
+            t[1].stride[0] = nkv * bs * row; t[1].stride[1] = bs * row; t[1].stride[2] = row;
+            t[1].stride[3] = 1;
+            t[2] = dense(dv.put_vec(bt), RAD_I32, 1, nb);
+            t[3] = vec(dv.put(su.data(), 4), RAD_I32, 1);
+            const long long grows = ql * nh, ng = hd / 128;
+            std::vector<uint16_t> gate((size_t)(grows * hd));
+            for (auto& v : gate) v = f32_to_bf16(draw(4.0f));
+            void* dgate = dv.put_vec(gate);
+            void* dq8 = dv.put(nullptr, (size_t)(grows * hd));
+            void* dsc = dv.put(nullptr, (size_t)(grows * ng) * 4);
+            t[8] = dense(dgate, RAD_BF16, grows, hd);
+            t[9] = dense(dq8, RAD_F8E4M3, grows, hd);
+            t[10] = dense(dsc, RAD_F32, grows, ng);
+            std::vector<RadParam> gp = p;
+            gp.push_back(pi("group", 128));
+            gp.push_back(ps("act", "sigmoid"));
+            RadArgs a{ t, 11, gp.data(), (int)gp.size(), nullptr, 0, nullptr, 0, 1 };
+            a.scratch = bytes > 0 ? dv.put(nullptr, (size_t)bytes) : nullptr;
+            a.scratch_bytes = bytes;
+            const int rc = k->launch(&a, nullptr);
+            hipDeviceSynchronize();
+            if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+            auto got  = StDevScope::get_vec<uint16_t>(t[7].data, q.size());
+            auto gotq = StDevScope::get_vec<uint8_t>(dq8, (size_t)(grows * hd));
+            auto gots = StDevScope::get_vec<float>(dsc, (size_t)(grows * ng));
+            /* (a) the gated out against the double oracle, gated. */
+            std::vector<double> gated((size_t)(grows * hd));
+            for (long long r = 0; r < ql; ++r)
+                for (long long h = 0; h < nh; ++h)
+                    for (long long e = 0; e < hd; ++e) {
+                        const size_t j = (size_t)((r * nh + h) * hd + e);
+                        const double ab = 1.0 / (1.0 + std::exp(-(double)bf16_to_f32(gate[j])));
+                        gated[j] = ab * ref[j];
+                    }
+            compare(what, gated, got, 2e-2);
+            /* (b) the scales byte-for-byte against amax * (1/448) of the row's own out bytes, and
+             * (c) the codes within E4M3's rounding of out / scale, both sides in scale space --
+             * exactly as the bs4 check compares them. */
+            long long sbad = 0, cbad = 0, sfirst = -1, cfirst = -1;
+            for (long long j = 0; j < grows; ++j)
+                for (long long kb = 0; kb < ng; ++kb) {
+                    float m = 0.0f;
+                    for (long long e = kb * 128; e < kb * 128 + 128; ++e)
+                        m = std::max(m, std::fabs(bf16_to_f32(got[(size_t)(j * hd + e)])));
+                    const float sc  = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
+                    const float inv = 1.0f / sc;
+                    const size_t si = (size_t)(j * ng + kb);
+                    uint32_t scbits, wbits;
+                    std::memcpy(&scbits, &gots[si], 4);
+                    std::memcpy(&wbits, &sc, 4);
+                    if (scbits != wbits) { if (sfirst < 0) sfirst = (long long)si; ++sbad; }
+                    for (long long e = kb * 128; e < kb * 128 + 128; ++e) {
+                        const size_t x = (size_t)(j * hd + e);
+                        const double want = (double)(bf16_to_f32(got[x]) * inv);
+                        const double dec  = (double)e4m3_to_f32(gotq[x]);
+                        if (std::fabs(dec - want) > 0.07 * std::max(std::fabs(want), 1.0)) {
+                            if (cfirst < 0) cfirst = (long long)x;
+                            ++cbad;
+                        }
+                    }
+                }
+            if (sbad || cbad)
+                fail("%s: scales %lld of %lld differ bitwise (first %lld), codes %lld of %lld outside E4M3 rounding (first %lld)",
+                     what, sbad, grows * ng, sfirst, cbad, grows * hd, cfirst);
+            else
+                ok("%s: out within tolerance, scales byte-identical, codes within E4M3 rounding", what);
+        }
+    }
+#endif
+}
 /* ---- attn_paged_qrow_tree, by value against libref's attn_paged_tree -------------------------------
- * The same windowed h256 gqa2 kernel with the TREE mask: spec_parent is -2 for an ordinary causal
- * row, else its parent's index within the verify block (-1 the root). Two things are checked.
- * (a) all -2 must be byte-identical to the non-tree `attn_qrow_h256_gqa2_*` row over the same
+ * The windowed kernel with the TREE mask: spec_parent is -2 for an ordinary causal row, else its
+ * parent's index within the verify block (-1 the root). Two things are checked.
+ * (a) all -2 must be byte-identical to the non-tree `attn_qrow_h<HD>_gqa<G>_*` row over the same
  * inputs, since a causal row's mask and the tree one's coincide. (b) a heap tree
- * parent[t] = (t-1)/2 over 16 nodes must agree with libref's ref_attn_paged_tree within 2e-2 max
- * abs: a kernel that ignored the mask (or measured the window from the row, not the block plus
- * depth) departs far past that on the block's later rows. q arrives at its own row pitch, as the
- * qrow rows read it. */
+ * parent[t] = (t-1)/2 over the block's rows must agree with libref's ref_attn_paged_tree within
+ * 2e-2 max abs: a kernel that ignored the mask (or measured the window from the row, not the block
+ * plus depth) departs far past that on the block's later rows. q arrives at its own row pitch, as
+ * the qrow rows read it. The lattice is libhalo's qrow_tree set -- h256 gqa{1,2,4,8} and h512
+ * gqa{1,2,4,8}, both caches -- one verify block a row (q_len * gqa <= 64). */
 static void check_attn_qrow_tree_numerics() {
-    std::printf("== attn_paged_qrow_tree (h256 gqa2, both caches, causal and a 16-node tree), by value\n");
+    std::printf("== attn_paged_qrow_tree (h256/h512 lattice, both caches, causal and a tree), by value\n");
 #ifndef RAD_HAVE_HIP
     skip("built without HIP: attention is not run");
 #else
@@ -7883,7 +10723,7 @@ static void check_attn_qrow_tree_numerics() {
         return nullptr;
     };
     struct Case { const char* row; const char* plain; bool bf; long long q_len, window; bool tree;
-                  long long gqa, nh, ctx, qpad; };
+                  long long gqa, nh, ctx, qpad; long long hd = 256; };
     static const Case cases[] = {
         { "attn_qrow_tree_h256_gqa2_i8",     "attn_qrow_h256_gqa2_i8kv",     false, 6,  0, false, 2, 4, 100, 32 },
         { "attn_qrow_tree_h256_gqa2_i8",     "attn_qrow_h256_gqa2_i8kv",     false, 6,  0, true,  2, 4, 100, 32 },
@@ -7904,9 +10744,41 @@ static void check_attn_qrow_tree_numerics() {
         { "attn_tree_decode_h256_gqa6_bf16kv", "attn_decode_h256_gqa6_bf16kv", true,  6,  0, true,  6, 12, 100, 0 },
         { "attn_tree_decode_h256_gqa6_bf16kv", "attn_decode_h256_gqa6_bf16kv", true,  10, 0, false, 6, 12, 100, 0 },
         { "attn_tree_decode_h256_gqa6_bf16kv", "attn_decode_h256_gqa6_bf16kv", true,  10, 0, true,  6, 12, 100, 0 },
+        /* Port c-gemma4-variants: libhalo's qrow_tree lattice at the rest of its geometries, h256
+         * and h512, one verify block a row (q_len * gqa <= 64): the all-causal form byte-identical
+         * to the plain qrow row, the 16-node (or 8-node, at gqa 8) tree against libref. */
+        { "attn_qrow_tree_h256_gqa1_bf16kv", "attn_qrow_h256_gqa1_bf16kv", true,  16, 0,  false, 1, 2,  100, 32 },
+        { "attn_qrow_tree_h256_gqa1_bf16kv", "attn_qrow_h256_gqa1_bf16kv", true,  16, 16, true,  1, 2,  100, 32 },
+        { "attn_qrow_tree_h256_gqa1_i8kv",   "attn_qrow_h256_gqa1_i8kv",   false, 16, 0,  false, 1, 2,  100, 32 },
+        { "attn_qrow_tree_h256_gqa1_i8kv",   "attn_qrow_h256_gqa1_i8kv",   false, 16, 16, true,  1, 2,  100, 32 },
+        { "attn_qrow_tree_h256_gqa4_bf16kv", "attn_qrow_h256_gqa4_bf16kv", true,  16, 0,  false, 4, 8,  100, 32 },
+        { "attn_qrow_tree_h256_gqa4_bf16kv", "attn_qrow_h256_gqa4_bf16kv", true,  16, 16, true,  4, 8,  100, 32 },
+        { "attn_qrow_tree_h256_gqa4_i8kv",   "attn_qrow_h256_gqa4_i8kv",   false, 16, 0,  false, 4, 8,  100, 32 },
+        { "attn_qrow_tree_h256_gqa4_i8kv",   "attn_qrow_h256_gqa4_i8kv",   false, 16, 16, true,  4, 8,  100, 32 },
+        { "attn_qrow_tree_h256_gqa8_bf16kv", "attn_qrow_h256_gqa8_bf16kv", true,  8,  0,  false, 8, 16, 100, 32 },
+        { "attn_qrow_tree_h256_gqa8_bf16kv", "attn_qrow_h256_gqa8_bf16kv", true,  8,  16, true,  8, 16, 100, 32 },
+        { "attn_qrow_tree_h256_gqa8_i8kv",   "attn_qrow_h256_gqa8_i8kv",   false, 8,  0,  false, 8, 16, 100, 32 },
+        { "attn_qrow_tree_h256_gqa8_i8kv",   "attn_qrow_h256_gqa8_i8kv",   false, 8,  16, true,  8, 16, 100, 32 },
+        { "attn_qrow_tree_h512_gqa1_bf16kv", "attn_qrow_h512_gqa1_bf16kv", true,  16, 0,  false, 1, 2,  100, 32, 512 },
+        { "attn_qrow_tree_h512_gqa1_bf16kv", "attn_qrow_h512_gqa1_bf16kv", true,  16, 16, true,  1, 2,  100, 32, 512 },
+        { "attn_qrow_tree_h512_gqa1_i8kv",   "attn_qrow_h512_gqa1_i8kv",   false, 16, 0,  false, 1, 2,  100, 32, 512 },
+        { "attn_qrow_tree_h512_gqa1_i8kv",   "attn_qrow_h512_gqa1_i8kv",   false, 16, 16, true,  1, 2,  100, 32, 512 },
+        { "attn_qrow_tree_h512_gqa2_bf16kv", "attn_qrow_h512_gqa2_bf16kv", true,  16, 0,  false, 2, 4,  100, 32, 512 },
+        { "attn_qrow_tree_h512_gqa2_bf16kv", "attn_qrow_h512_gqa2_bf16kv", true,  16, 16, true,  2, 4,  100, 32, 512 },
+        { "attn_qrow_tree_h512_gqa2_i8kv",   "attn_qrow_h512_gqa2_i8kv",   false, 16, 0,  false, 2, 4,  100, 32, 512 },
+        { "attn_qrow_tree_h512_gqa2_i8kv",   "attn_qrow_h512_gqa2_i8kv",   false, 16, 16, true,  2, 4,  100, 32, 512 },
+        { "attn_qrow_tree_h512_gqa4_bf16kv", "attn_qrow_h512_gqa4_bf16kv", true,  16, 0,  false, 4, 8,  100, 32, 512 },
+        { "attn_qrow_tree_h512_gqa4_bf16kv", "attn_qrow_h512_gqa4_bf16kv", true,  16, 16, true,  4, 8,  100, 32, 512 },
+        { "attn_qrow_tree_h512_gqa4_i8kv",   "attn_qrow_h512_gqa4_i8kv",   false, 16, 0,  false, 4, 8,  100, 32, 512 },
+        { "attn_qrow_tree_h512_gqa4_i8kv",   "attn_qrow_h512_gqa4_i8kv",   false, 16, 16, true,  4, 8,  100, 32, 512 },
+        { "attn_qrow_tree_h512_gqa8_bf16kv", "attn_qrow_h512_gqa8_bf16kv", true,  8,  0,  false, 8, 16, 100, 32, 512 },
+        { "attn_qrow_tree_h512_gqa8_bf16kv", "attn_qrow_h512_gqa8_bf16kv", true,  8,  16, true,  8, 16, 100, 32, 512 },
+        { "attn_qrow_tree_h512_gqa8_i8kv",   "attn_qrow_h512_gqa8_i8kv",   false, 8,  0,  false, 8, 16, 100, 32, 512 },
+        { "attn_qrow_tree_h512_gqa8_i8kv",   "attn_qrow_h512_gqa8_i8kv",   false, 8,  16, true,  8, 16, 100, 32, 512 },
     };
     const long long hd = 256, bs = 16;
     for (const Case& cs : cases) {
+        const long long hd = cs.hd, bs = 16;   /* per case: 256 by default, 512 for the h512 rows */
         const long long gqa = cs.gqa, nh = cs.nh, nkv = nh / gqa, ctx = cs.ctx;
         const long long nb = (ctx + bs - 1) / bs;
         const RadKernelInfo* k = find_row(cs.row);
@@ -8035,6 +10907,636 @@ static void check_attn_qrow_tree_numerics() {
         if (nan) fail("%s: %lld of %zu outputs are NaN", what, nan, got.size());
         else if (mxd <= 2e-2) ok("%s: max abs diff %.3g", what, mxd);
         else fail("%s: max abs diff %.3g (tolerance 2e-2)", what, mxd);
+    }
+    dlclose(h);
+#endif
+}
+
+
+/* ---- attn_paged_sink and attn_paged_rel, by value ---------------------------------------------
+ * The sink rows are the window kernel with a sink logit per query head (operand 7) before the
+ * output; the rel rows are libhalo's relative-position attention (operand 7 r, 8 rel_proj, 9
+ * sinks, 10 out). Both are libref's ref_attn_paged_sink / ref_attn_paged_rel on the device: each
+ * row's launch against the reference on host copies of the same operands. The rel cases cover the
+ * gqa lattice, both caches, the short gqa 3 band at its upper bound, a d_rel past the WMMA path's
+ * 32 and a windowed, non-causal one. The output plane is at q's pitch, as the rows' own schema
+ * declares; every rel case runs twice, rel_proj f32 (the schema's dtype, which takes the kernel's
+ * generic scalar path) and rel_proj bf16 (the wiring tests/attn_rel_device_test.cpp and the
+ * emulator's test_rel pass, which takes its fast path), the same values both times. */
+static void check_attn_sink_rel_numerics() {
+    std::printf("== attn_paged_sink + attn_paged_rel, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: attention is not run");
+#else
+    using namespace moenum;
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto ref_sink = (Launch)dlsym(h, "ref_attn_paged_sink");
+    auto ref_rel  = (Launch)dlsym(h, "ref_attn_paged_rel");
+    if (!ref_sink || !ref_rel) {
+        skip("libref declares no ref_attn_paged_sink / ref_attn_paged_rel"); dlclose(h); return;
+    }
+    auto find_row = [&](const char* nm) -> const RadKernelInfo* {
+        for (int i = 0; i < rows(); ++i)
+            if (row_at(i) && row_at(i)->name && !std::strcmp(row_at(i)->name, nm)) return row_at(i);
+        return nullptr;
+    };
+    struct Case { const char* row; bool rel; bool bf;
+                  long long gqa, nh, q_len, window, causal, hd, ctx, d_rel, extent; };
+    static const Case cases[] = {
+        /* sink: LiLiCorr's drafter geometries, both caches, causal and not. */
+        /* rel: the gqa lattice, both caches, the short band at its upper bound, a d_rel past the
+         * WMMA path's 32, and a windowed non-causal one. */
+        { "attn_rel_h128_gqa1_bf16kv",       true, true,  1,  1,  4,    0, 1, 128, 128, 32, 256 },
+        { "attn_rel_h128_gqa1_i8kv",         true, false, 1,  1,  2,    0, 1, 128,  64, 16, 128 },
+        { "attn_rel_h128_gqa2_i8kv",         true, false, 2,  4,  6,   64, 1, 128, 128, 32, 256 },
+        { "attn_rel_h128_gqa3_bf16kv",       true, true,  3,  3,  8,    0, 1, 128, 256, 64, 512 },
+        { "attn_rel_h128_gqa3_bf16kv_short", true, true,  3,  3,  8,    0, 1, 128, 256, 64, 512 },
+        { "attn_rel_h128_gqa3_i8kv_short",   true, false, 3,  3,  6,   32, 0, 128, 128, 32, 256 },
+        { "attn_rel_h128_gqa4_i8kv",         true, false, 4,  8,  4,    0, 1, 128, 128, 32, 256 },
+        { "attn_rel_h128_gqa8_bf16kv",       true, true,  8,  8,  5,  128, 1, 128, 256, 32, 256 },
+        { "attn_rel_h128_gqa8_i8kv",         true, false, 8,  8, 16,    0, 0, 128, 256, 16, 128 },
+    };
+    const long long bs = 16;
+    for (const Case& cs : cases) {
+        const long long gqa = cs.gqa, nh = cs.nh, nkv = nh / gqa, ctx = cs.ctx, hd = cs.hd;
+        const long long dr = cs.d_rel, ext = cs.extent;
+        const long long nb = (ctx + bs - 1) / bs;
+        const int nt = cs.rel ? 11 : 9;
+        const RadKernelInfo* k = find_row(cs.row);
+        if (!k || !k->launch) { fail("%s is missing", cs.row); continue; }
+        const long long ql = cs.q_len, row = cs.bf ? 2 * hd : 2 * hd + 4, pitch = nh * hd;
+        const double scale = 1.0 / std::sqrt((double)hd);
+        StXorShift32 rnd(0x514Cu + (uint32_t)(ql * 131 + (cs.rel ? 9 : 0) + (cs.bf ? 3 : 0)
+                                              + (uint32_t)gqa * 17 + (uint32_t)hd + (uint32_t)dr));
+        auto draw = [&](float amp) { return amp * ((float)(rnd() & 0xffff) / 32768.0f - 1.0f); };
+        std::vector<uint16_t> q((size_t)(ql * pitch));
+        for (auto& v : q) v = f32_to_bf16(draw(1.5f));
+        const long long nslot = nb * nkv * bs;
+        std::vector<int8_t> kv((size_t)(nslot * row) * (cs.bf ? 2 : 1));
+        if (!cs.bf) {
+            for (auto& v : kv) v = (int8_t)((int)(rnd() % 255u) - 127);
+            for (long long sl = 0; sl < nslot; ++sl) {   /* the two f16 scales of each row */
+                const uint16_t ks = f32_to_f16(0.002f + 0.006f * (float)(rnd() & 0xff) / 255.0f);
+                const uint16_t vs = f32_to_f16(0.004f + 0.012f * (float)(rnd() & 0xff) / 255.0f);
+                std::memcpy(kv.data() + (size_t)(sl * row + 2 * hd), &ks, 2);
+                std::memcpy(kv.data() + (size_t)(sl * row + 2 * hd + 2), &vs, 2);
+            }
+        } else {
+            for (long long sl = 0; sl < nslot * row; ++sl) {
+                const uint16_t b = f32_to_bf16(draw(1.0f));
+                std::memcpy(kv.data() + (size_t)sl * 2, &b, 2);
+            }
+        }
+        std::vector<int32_t> bt((size_t)nb), su = { (int32_t)ctx };
+        for (long long b = 0; b < nb; ++b) bt[(size_t)b] = (int32_t)((b * 37 + 5) % nb);
+        /* The bias operands: r at q's pitch, rel_proj [d_rel, extent] and the sink logits --
+         * one per query head for the sink op, one per (row, head) for rel's. */
+        std::vector<uint16_t> rr;
+        std::vector<float> rp, sk;
+        if (cs.rel) {
+            rr.resize((size_t)(ql * nh * dr));
+            for (auto& v : rr) v = f32_to_bf16(draw(1.0f));
+            rp.resize((size_t)(dr * ext));
+            for (auto& v : rp) v = draw(0.2f);
+            sk.resize((size_t)(ql * nh));
+            for (auto& v : sk) v = draw(2.0f);
+        } else {
+            sk.resize((size_t)nh);
+            for (auto& v : sk) v = draw(2.0f);
+        }
+        std::vector<RadParam> p = { pi("q_len", ql), pi("head_dim", hd), pi("gqa", gqa),
+                                    pi("block_size", bs), pi("causal", cs.causal),
+                                    pi("window", cs.window), pi("n_head", nh), pi("max_seqs", 1),
+                                    pi("max_ctx", nb * bs), ps("q_dtype", "bf16"),
+                                    ps("kv_dtype", cs.bf ? "bf16" : "i8"),
+                                    RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, scale } };
+        if (cs.rel) { p.push_back(pi("d_rel", dr)); p.push_back(pi("extent", ext)); }
+        char what[192];
+        std::snprintf(what, sizeof(what), "%s, q_len %lld, %s, window %lld, causal %lld",
+                      cs.row, ql, cs.bf ? "bf16" : "i8", cs.window, cs.causal);
+        /* rel_proj as bf16 as well as f32, the same values: f32 is the row schema's dtype and
+         * sends the kernel to its generic scalar path, bf16 to its fast path -- the dtype both
+         * existing rel tests (tests/attn_rel_device_test.cpp, the emulator's test_rel) pass.
+         * Each rel case runs both ways, so a failure says which wiring part ways. */
+        std::vector<uint16_t> rp16;
+        if (cs.rel) {
+            rp16.resize((size_t)(dr * ext));
+            for (size_t i = 0; i < rp16.size(); ++i) rp16[i] = f32_to_bf16(rp[i]);
+        }
+        auto compare = [&](const std::vector<uint16_t>& got_v, const std::vector<uint16_t>& ref_v,
+                           const char* tag) {
+            char nm[224];
+            std::snprintf(nm, sizeof(nm), "%s%s", what, tag);
+            double mxd = 0;
+            long long nan = 0, first = -1;
+            for (size_t i = 0; i < got_v.size(); ++i) {
+                const double a0 = bf16_to_f32(got_v[i]), b0 = bf16_to_f32(ref_v[i]);
+                if (!(a0 == a0) || !(b0 == b0)) { ++nan; if (first < 0) first = (long long)i; continue; }
+                mxd = std::max(mxd, std::fabs(a0 - b0));
+            }
+            if (nan) { fail("%s: %lld of %zu outputs are NaN, first at %lld", nm, nan, got_v.size(), first); return; }
+            if (mxd <= 2e-2) { ok("%s: max abs diff %.3g", nm, mxd); return; }
+            std::printf("      %s: first mismatches past the tolerance:", nm);
+            long long shown = 0;
+            for (size_t i = 0; i < got_v.size() && shown < 3; ++i) {
+                const double a0 = bf16_to_f32(got_v[i]), b0 = bf16_to_f32(ref_v[i]);
+                if (!(a0 == a0) || !(b0 == b0) || std::fabs(a0 - b0) > 2e-2) {
+                    std::printf("  [%lld] got %.5g ref %.5g", (long long)i, a0, b0);
+                    ++shown;
+                }
+            }
+            std::printf("\n");
+            fail("%s: max abs diff %.3g (tolerance 2e-2)", nm, mxd);
+        };
+        RadArgs pa{ nullptr, 0, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const long long bytes = k->scratch ? (long long)k->scratch(&pa) : 0;
+        if (bytes <= 0) { fail("%s: the scratch hook gives %lld bytes from the params alone", what, bytes);
+                          continue; }
+        auto qt = [&](void* d, long long rs, long long cols) {
+            RadTensor t{};
+            t.data = d; t.dtype = RAD_BF16; t.rank = 3;
+            t.shape[0] = ql; t.shape[1] = nh; t.shape[2] = cols;
+            t.stride[0] = rs; t.stride[1] = cols; t.stride[2] = 1;
+            return t;
+        };
+        Dev dv;
+        std::vector<RadTensor> tdv(nt);
+        RadTensor* td = tdv.data();
+        td[0] = qt(dv.put_vec(q), pitch, hd);
+        td[1].data = dv.put_vec(kv);
+        td[1].dtype = cs.bf ? RAD_BF16 : RAD_I8; td[1].rank = 4;
+        td[1].shape[0] = nb; td[1].shape[1] = nkv; td[1].shape[2] = bs; td[1].shape[3] = row;
+        td[1].stride[0] = nkv * bs * row; td[1].stride[1] = bs * row; td[1].stride[2] = row;
+        td[1].stride[3] = 1;
+        td[2] = dense(dv.put_vec(bt), RAD_I32, 1, nb);
+        td[3] = vec(dv.put(su.data(), 4), RAD_I32, 1);
+        if (cs.rel) {
+            td[7]  = qt(dv.put_vec(rr), nh * dr, dr);
+            td[8]  = dense(dv.put_vec(rp), RAD_F32, dr, ext);
+            td[9]  = dense(dv.put_vec(sk), RAD_F32, ql, nh);
+            td[10] = qt(dv.put(nullptr, (size_t)(ql * nh * hd) * 2), pitch, hd);
+        } else {
+            td[7] = vec(dv.put_vec(sk), RAD_F32, nh);
+            td[8] = qt(dv.put(nullptr, (size_t)(ql * nh * hd) * 2), pitch, hd);
+        }
+        RadArgs a{ td, nt, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        a.scratch = dv.put(nullptr, (size_t)bytes);
+        a.scratch_bytes = bytes;
+        const int rc = k->launch(&a, nullptr);
+        hipDeviceSynchronize();
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        const int oi = cs.rel ? 10 : 8;
+        auto got = StDevScope::get_vec<uint16_t>(td[oi].data, (size_t)(ql * nh * hd));
+        /* The same launch with rel_proj as bf16: the kernel's fast path instead of the generic
+         * scalar one, the same values in the same buffers. */
+        std::vector<uint16_t> got2;
+        void* out2 = nullptr;
+        if (cs.rel) {
+            td[8] = dense(dv.put_vec(rp16), RAD_BF16, dr, ext);
+            out2 = dv.put(nullptr, (size_t)(ql * nh * hd) * 2);
+            td[oi].data = out2;
+            const int rc2 = k->launch(&a, nullptr);
+            hipDeviceSynchronize();
+            if (rc2 != 0) fail("%s [rel_proj bf16]: the launch returned %d", what, rc2);
+            else got2 = StDevScope::get_vec<uint16_t>(out2, (size_t)(ql * nh * hd));
+        }
+
+        /* libref's host kernel on host copies of the same operand values. */
+        std::vector<uint16_t> hq = q, hkv((size_t)(nb * nkv * bs * row)), hout(got.size());
+        std::memcpy(hkv.data(), kv.data(), kv.size());
+        std::vector<int32_t> hbt = bt, hsu = su;
+        /* r's host copy at the loop's scope, not the first block's: a copy scoped there dangles
+         * by the time a launch below reads th[7], and the reference then answers on garbage. */
+        std::vector<uint16_t> hrr = rr;
+        std::vector<RadTensor> thv(nt);
+        RadTensor* th = thv.data();
+        th[0] = qt(hq.data(), pitch, hd);
+        th[1] = td[1]; th[1].data = hkv.data();
+        th[2] = dense(hbt.data(), RAD_I32, 1, nb);
+        th[3] = vec(hsu.data(), RAD_I32, 1);
+        if (cs.rel) {
+            th[7]  = qt(hrr.data(), nh * dr, dr);
+            th[8]  = dense(rp.data(), RAD_F32, dr, ext);
+            th[9]  = dense(sk.data(), RAD_F32, ql, nh);
+            th[10] = qt(hout.data(), pitch, hd);
+        } else {
+            th[7] = vec(sk.data(), RAD_F32, nh);
+            th[8] = qt(hout.data(), pitch, hd);
+        }
+        const int rrc = launch_nosync(cs.rel ? ref_rel : ref_sink, th, nt, p);
+        if (rrc != 0) { fail("%s: the reference returned %d", what, rrc); continue; }
+        compare(got, hout, "");
+        if (cs.rel && !got2.empty()) {
+            std::vector<uint16_t> hout2((size_t)(ql * nh * hd));
+            th[7]  = qt(hrr.data(), nh * dr, dr);
+            th[8]  = dense(rp16.data(), RAD_BF16, dr, ext);
+            th[9]  = dense(sk.data(), RAD_F32, ql, nh);
+            th[10] = qt(hout2.data(), pitch, hd);
+            const int rrc2 = launch_nosync(ref_rel, th, nt, p);
+            if (rrc2 != 0) fail("%s [rel_proj bf16]: the reference returned %d", what, rrc2);
+            else compare(got2, hout2, " [rel_proj bf16]");
+        }
+    }
+    dlclose(h);
+#endif
+}
+
+/* ---- libhalo's windowed family, by value (worker D's port) ------------------------------------
+ * attn_window_h256_gqa8_* (Gemma 4's sliding geometry, windowed) and the attn_anchor_window rows
+ * (DSpark's shared-anchor mask) run the same window kernel, so both are libref's ref_attn_paged /
+ * ref_attn_paged_anchor_window on the device: each row's launch is compared against the reference
+ * on host copies of the same operands, as check_attn_qrow_tree_numerics does. The anchor cases use
+ * q_len > 1 with a window, where the shared anchor and a per-row window part ways; one is
+ * non-causal, whose bound the anchor ties to the sequence's first query row as well. The output
+ * plane is at q's pitch, as the rows' own schema declares (a row stride of head_dim alone would
+ * overlap the rows, and the two sides then write the same addresses in different orders). */
+static void check_attn_window_anchor_numerics() {
+    std::printf("== attn_paged windowed h256 gqa8 + attn_paged_anchor_window, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: attention is not run");
+#else
+    using namespace moenum;
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto ref_plain  = (Launch)dlsym(h, "ref_attn_paged");
+    auto ref_anchor = (Launch)dlsym(h, "ref_attn_paged_anchor_window");
+    if (!ref_plain || !ref_anchor) {
+        skip("libref declares no ref_attn_paged(_anchor_window)"); dlclose(h); return;
+    }
+    auto find_row = [&](const char* nm) -> const RadKernelInfo* {
+        for (int i = 0; i < rows(); ++i)
+            if (row_at(i) && row_at(i)->name && !std::strcmp(row_at(i)->name, nm)) return row_at(i);
+        return nullptr;
+    };
+    struct Case { const char* row; bool anchor; bool bf;
+                  long long gqa, nh, q_len, window, causal, hd, ctx; };
+    static const Case cases[] = {
+        /* The windowed h256 gqa 8 pair: decode, a verify and a longer query, the window biting at
+         * each, causal and not. */
+        { "attn_window_h256_gqa8_bf16kv", false, true,  8,  8,  1, 1024, 1, 256, 2048 },
+        { "attn_window_h256_gqa8_i8kv",   false, false, 8,  8,  4,   64, 1, 256,  256 },
+        { "attn_window_h256_gqa8_bf16kv", false, true,  8,  8, 16,  256, 0, 256,  512 },
+        { "attn_window_h256_gqa8_i8kv",   false, false, 8,  8,  8,   16, 1, 256,  128 },
+        /* The anchor rows: q_len > 1 with a window, where the shared anchor and a per-row window
+         * part ways. The drafter's geometries at both caches, gqa 3 (libr4d-only until this port)
+         * and the wide heads. */
+        { "attn_anchor_window_h128_gqa1_bf16kv", true, true,  1,  1,  8,  32, 1, 128, 256 },
+        { "attn_anchor_window_h128_gqa1_i8kv",   true, false, 1,  1,  4,  16, 1, 128, 128 },
+        { "attn_anchor_window_h128_gqa3_bf16kv", true, true,  3,  3,  8,  32, 1, 128, 256 },
+        { "attn_anchor_window_h128_gqa3_i8kv",   true, false, 3,  3,  6,  24, 1, 128, 128 },
+        { "attn_anchor_window_h256_gqa1_bf16kv", true, true,  1,  1,  8,  64, 1, 256, 256 },
+        { "attn_anchor_window_h256_gqa2_i8kv",   true, false, 2,  4,  6,  32, 1, 256, 128 },
+        { "attn_anchor_window_h256_gqa4_bf16kv", true, true,  4,  8,  8,  48, 0, 256, 256 },
+        { "attn_anchor_window_h256_gqa8_i8kv",   true, false, 8,  8,  4,  32, 1, 256, 128 },
+        { "attn_anchor_window_h512_gqa1_bf16kv", true, true,  1,  1,  6,  32, 1, 512, 128 },
+        { "attn_anchor_window_h512_gqa8_i8kv",   true, false, 8,  8,  4,  16, 1, 512,  64 },
+        /* the rest of the lattice, each at one step, causal and not */
+        { "attn_anchor_window_h256_gqa1_i8kv",   true, false, 1,  1,  8,  32, 0, 256, 128 },
+        { "attn_anchor_window_h256_gqa2_bf16kv", true, true,  2,  4,  6,  48, 1, 256, 256 },
+        { "attn_anchor_window_h256_gqa4_i8kv",   true, false, 4,  8,  8,  32, 1, 256, 128 },
+        { "attn_anchor_window_h256_gqa8_bf16kv", true, true,  8,  8,  4,  64, 1, 256, 256 },
+        { "attn_anchor_window_h512_gqa1_i8kv",   true, false, 1,  1,  6,  16, 1, 512,  64 },
+        { "attn_anchor_window_h512_gqa2_bf16kv", true, true,  2,  4,  4,  32, 1, 512, 128 },
+        { "attn_anchor_window_h512_gqa2_i8kv",   true, false, 2,  2,  8,  24, 0, 512,  64 },
+        { "attn_anchor_window_h512_gqa4_bf16kv", true, true,  4,  4,  8,  32, 0, 512, 128 },
+        { "attn_anchor_window_h512_gqa4_i8kv",   true, false, 4,  8,  4,  16, 1, 512,  64 },
+        { "attn_anchor_window_h512_gqa8_bf16kv", true, true,  8,  8,  6,  32, 1, 512, 128 },
+    };
+    const long long bs = 16;
+    for (const Case& cs : cases) {
+        const long long gqa = cs.gqa, nh = cs.nh, nkv = nh / gqa, ctx = cs.ctx, hd = cs.hd;
+        const long long nb = (ctx + bs - 1) / bs;
+        const RadKernelInfo* k = find_row(cs.row);
+        if (!k || !k->launch) { fail("%s is missing", cs.row); continue; }
+        const long long ql = cs.q_len, row = cs.bf ? 2 * hd : 2 * hd + 4, pitch = nh * hd;
+        const double scale = 1.0 / std::sqrt((double)hd);
+        StXorShift32 rnd(0x5D4Du + (uint32_t)(ql * 131 + (cs.anchor ? 7 : 0) + (cs.bf ? 3 : 0)
+                                              + (uint32_t)gqa * 17 + (uint32_t)hd));
+        auto draw = [&](float amp) { return amp * ((float)(rnd() & 0xffff) / 32768.0f - 1.0f); };
+        std::vector<uint16_t> q((size_t)(ql * pitch));
+        for (auto& v : q) v = f32_to_bf16(draw(1.5f));
+        /* A slot is `row` elements: K then V (int8 codes and their two f16 scales, or bf16
+         * values). kv is bytes, so a bf16 element is two of them. */
+        const long long nslot = nb * nkv * bs;
+        std::vector<int8_t> kv((size_t)(nslot * row) * (cs.bf ? 2 : 1));
+        if (!cs.bf) {
+            for (auto& v : kv) v = (int8_t)((int)(rnd() % 255u) - 127);
+            for (long long sl = 0; sl < nslot; ++sl) {   /* the two f16 scales of each row */
+                const uint16_t ks = f32_to_f16(0.002f + 0.006f * (float)(rnd() & 0xff) / 255.0f);
+                const uint16_t vs = f32_to_f16(0.004f + 0.012f * (float)(rnd() & 0xff) / 255.0f);
+                std::memcpy(kv.data() + (size_t)(sl * row + 2 * hd), &ks, 2);
+                std::memcpy(kv.data() + (size_t)(sl * row + 2 * hd + 2), &vs, 2);
+            }
+        } else {
+            for (long long sl = 0; sl < nslot * row; ++sl) {
+                const uint16_t b = f32_to_bf16(draw(1.0f));
+                std::memcpy(kv.data() + (size_t)sl * 2, &b, 2);
+            }
+        }
+        std::vector<int32_t> bt((size_t)nb), su = { (int32_t)ctx };
+        for (long long b = 0; b < nb; ++b) bt[(size_t)b] = (int32_t)((b * 37 + 5) % nb);
+        std::vector<RadParam> p = { pi("q_len", ql), pi("head_dim", hd), pi("gqa", gqa),
+                                    pi("block_size", bs), pi("causal", cs.causal),
+                                    pi("window", cs.window), pi("n_head", nh), pi("max_seqs", 1),
+                                    pi("max_ctx", nb * bs), ps("q_dtype", "bf16"),
+                                    ps("kv_dtype", cs.bf ? "bf16" : "i8"),
+                                    RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, scale } };
+        char what[192];
+        std::snprintf(what, sizeof(what), "%s, q_len %lld, %s, %s, window %lld, causal %lld",
+                      cs.row, ql, cs.bf ? "bf16" : "i8", cs.anchor ? "shared anchor" : "windowed",
+                      cs.window, cs.causal);
+        RadArgs pa{ nullptr, 0, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const long long bytes = k->scratch ? (long long)k->scratch(&pa) : 0;
+        if (bytes <= 0) { fail("%s: the scratch hook gives %lld bytes from the params alone", what, bytes);
+                          continue; }
+        auto qt = [&](void* d, long long rs) {
+            RadTensor t{};
+            t.data = d; t.dtype = RAD_BF16; t.rank = 3;
+            t.shape[0] = ql; t.shape[1] = nh; t.shape[2] = hd;
+            t.stride[0] = rs; t.stride[1] = hd; t.stride[2] = 1;
+            return t;
+        };
+        Dev dv;
+        RadTensor td[8] = {};
+        td[0] = qt(dv.put_vec(q), pitch);
+        td[1].data = dv.put_vec(kv);
+        td[1].dtype = cs.bf ? RAD_BF16 : RAD_I8; td[1].rank = 4;
+        td[1].shape[0] = nb; td[1].shape[1] = nkv; td[1].shape[2] = bs; td[1].shape[3] = row;
+        td[1].stride[0] = nkv * bs * row; td[1].stride[1] = bs * row; td[1].stride[2] = row;
+        td[1].stride[3] = 1;
+        td[2] = dense(dv.put_vec(bt), RAD_I32, 1, nb);
+        td[3] = vec(dv.put(su.data(), 4), RAD_I32, 1);
+        td[7] = qt(dv.put(nullptr, (size_t)(ql * nh * hd) * 2), pitch);
+        RadArgs a{ td, 8, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        a.scratch = dv.put(nullptr, (size_t)bytes);
+        a.scratch_bytes = bytes;
+        const int rc = k->launch(&a, nullptr);
+        hipDeviceSynchronize();
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        auto got = StDevScope::get_vec<uint16_t>(td[7].data, (size_t)(ql * nh * hd));
+
+        /* libref's host kernel on host copies of the same operand values. */
+        std::vector<uint16_t> hq = q, hkv((size_t)(nb * nkv * bs * row)), hout(got.size());
+        std::memcpy(hkv.data(), kv.data(), kv.size());
+        std::vector<int32_t> hbt = bt, hsu = su;
+        RadTensor th[8] = {};
+        th[0] = qt(hq.data(), pitch);
+        th[1] = td[1]; th[1].data = hkv.data();
+        th[2] = dense(hbt.data(), RAD_I32, 1, nb);
+        th[3] = vec(hsu.data(), RAD_I32, 1);
+        th[7] = qt(hout.data(), pitch);
+        const int rrc = launch_nosync(cs.anchor ? ref_anchor : ref_plain, th, 8, p);
+        if (rrc != 0) { fail("%s: the reference returned %d", what, rrc); continue; }
+        double mxd = 0;
+        long long nan = 0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const double a0 = bf16_to_f32(got[i]), b0 = bf16_to_f32(hout[i]);
+            if (!(a0 == a0) || !(b0 == b0)) { ++nan; continue; }
+            mxd = std::max(mxd, std::fabs(a0 - b0));
+        }
+        if (nan) fail("%s: %lld of %zu outputs are NaN", what, nan, got.size());
+        else if (mxd <= 2e-2) ok("%s: max abs diff %.3g", what, mxd);
+        else fail("%s: max abs diff %.3g (tolerance 2e-2)", what, mxd);
+    }
+    dlclose(h);
+#endif
+}
+
+/* ---- attn_paged_sink and attn_paged_rel, by value ---------------------------------------------
+ * The sink rows are the window kernel with a sink logit per query head (operand 7) before the
+ * output; the rel rows are libhalo's relative-position attention (operand 7 r, 8 rel_proj, 9
+ * sinks, 10 out). Both are libref's ref_attn_paged_sink / ref_attn_paged_rel on the device: each
+ * row's launch against the reference on host copies of the same operands. The rel cases cover the
+ * gqa lattice, both caches, the short gqa 3 band at its upper bound, a d_rel past the WMMA path's
+ * 32 and a windowed, non-causal one. The output plane is at q's pitch, as the rows' own schema
+ * declares; every rel case runs twice, rel_proj f32 (the schema's dtype, which takes the kernel's
+ * generic scalar path) and rel_proj bf16 (the wiring tests/attn_rel_device_test.cpp and the
+ * emulator's test_rel pass, which takes its fast path), the same values both times. */
+static void check_attn_window_sink_numerics() {
+    std::printf("== attn_paged_sink, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: attention is not run");
+#else
+    using namespace moenum;
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto ref_sink = (Launch)dlsym(h, "ref_attn_paged_sink");
+    auto ref_rel  = (Launch)dlsym(h, "ref_attn_paged_rel");
+    if (!ref_sink || !ref_rel) {
+        skip("libref declares no ref_attn_paged_sink / ref_attn_paged_rel"); dlclose(h); return;
+    }
+    auto find_row = [&](const char* nm) -> const RadKernelInfo* {
+        for (int i = 0; i < rows(); ++i)
+            if (row_at(i) && row_at(i)->name && !std::strcmp(row_at(i)->name, nm)) return row_at(i);
+        return nullptr;
+    };
+    struct Case { const char* row; bool rel; bool bf;
+                  long long gqa, nh, q_len, window, causal, hd, ctx, d_rel, extent; };
+    static const Case cases[] = {
+        /* sink: LiLiCorr's drafter geometries, both caches, causal and not. */
+        { "attn_window_sink_h64_gqa8_bf16kv",   false, true,  8,  8,  4, 1024, 0,  64, 128,  0, 0 },
+        { "attn_window_sink_h64_gqa8_i8kv",     false, false, 8,  8,  1, 1024, 0,  64,  64,  0, 0 },
+        { "attn_window_sink_h128_gqa8_bf16kv",  false, true,  8,  8,  6,  512, 1, 128, 128,  0, 0 },
+        { "attn_window_sink_h128_gqa8_i8kv",    false, false, 8,  8,  2,  256, 0, 128,  64,  0, 0 },
+        { "attn_window_sink_h128_gqa16_bf16kv", false, true, 16, 16,  4, 1024, 0, 128, 128,  0, 0 },
+        { "attn_window_sink_h128_gqa16_i8kv",   false, false,16, 16,  8,  512, 1, 128, 256,  0, 0 },
+    };
+    const long long bs = 16;
+    for (const Case& cs : cases) {
+        const long long gqa = cs.gqa, nh = cs.nh, nkv = nh / gqa, ctx = cs.ctx, hd = cs.hd;
+        const long long dr = cs.d_rel, ext = cs.extent;
+        const long long nb = (ctx + bs - 1) / bs;
+        const int nt = cs.rel ? 11 : 9;
+        const RadKernelInfo* k = find_row(cs.row);
+        if (!k || !k->launch) { fail("%s is missing", cs.row); continue; }
+        const long long ql = cs.q_len, row = cs.bf ? 2 * hd : 2 * hd + 4, pitch = nh * hd;
+        const double scale = 1.0 / std::sqrt((double)hd);
+        StXorShift32 rnd(0x514Cu + (uint32_t)(ql * 131 + (cs.rel ? 9 : 0) + (cs.bf ? 3 : 0)
+                                              + (uint32_t)gqa * 17 + (uint32_t)hd + (uint32_t)dr));
+        auto draw = [&](float amp) { return amp * ((float)(rnd() & 0xffff) / 32768.0f - 1.0f); };
+        std::vector<uint16_t> q((size_t)(ql * pitch));
+        for (auto& v : q) v = f32_to_bf16(draw(1.5f));
+        const long long nslot = nb * nkv * bs;
+        std::vector<int8_t> kv((size_t)(nslot * row) * (cs.bf ? 2 : 1));
+        if (!cs.bf) {
+            for (auto& v : kv) v = (int8_t)((int)(rnd() % 255u) - 127);
+            for (long long sl = 0; sl < nslot; ++sl) {   /* the two f16 scales of each row */
+                const uint16_t ks = f32_to_f16(0.002f + 0.006f * (float)(rnd() & 0xff) / 255.0f);
+                const uint16_t vs = f32_to_f16(0.004f + 0.012f * (float)(rnd() & 0xff) / 255.0f);
+                std::memcpy(kv.data() + (size_t)(sl * row + 2 * hd), &ks, 2);
+                std::memcpy(kv.data() + (size_t)(sl * row + 2 * hd + 2), &vs, 2);
+            }
+        } else {
+            for (long long sl = 0; sl < nslot * row; ++sl) {
+                const uint16_t b = f32_to_bf16(draw(1.0f));
+                std::memcpy(kv.data() + (size_t)sl * 2, &b, 2);
+            }
+        }
+        std::vector<int32_t> bt((size_t)nb), su = { (int32_t)ctx };
+        for (long long b = 0; b < nb; ++b) bt[(size_t)b] = (int32_t)((b * 37 + 5) % nb);
+        /* The bias operands: r at q's pitch, rel_proj [d_rel, extent] and the sink logits --
+         * one per query head for the sink op, one per (row, head) for rel's. */
+        std::vector<uint16_t> rr;
+        std::vector<float> rp, sk;
+        if (cs.rel) {
+            rr.resize((size_t)(ql * nh * dr));
+            for (auto& v : rr) v = f32_to_bf16(draw(1.0f));
+            rp.resize((size_t)(dr * ext));
+            for (auto& v : rp) v = draw(0.2f);
+            sk.resize((size_t)(ql * nh));
+            for (auto& v : sk) v = draw(2.0f);
+        } else {
+            sk.resize((size_t)nh);
+            for (auto& v : sk) v = draw(2.0f);
+        }
+        std::vector<RadParam> p = { pi("q_len", ql), pi("head_dim", hd), pi("gqa", gqa),
+                                    pi("block_size", bs), pi("causal", cs.causal),
+                                    pi("window", cs.window), pi("n_head", nh), pi("max_seqs", 1),
+                                    pi("max_ctx", nb * bs), ps("q_dtype", "bf16"),
+                                    ps("kv_dtype", cs.bf ? "bf16" : "i8"),
+                                    RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, scale } };
+        if (cs.rel) { p.push_back(pi("d_rel", dr)); p.push_back(pi("extent", ext)); }
+        char what[192];
+        std::snprintf(what, sizeof(what), "%s, q_len %lld, %s, window %lld, causal %lld",
+                      cs.row, ql, cs.bf ? "bf16" : "i8", cs.window, cs.causal);
+        /* rel_proj as bf16 as well as f32, the same values: f32 is the row schema's dtype and
+         * sends the kernel to its generic scalar path, bf16 to its fast path -- the dtype both
+         * existing rel tests (tests/attn_rel_device_test.cpp, the emulator's test_rel) pass.
+         * Each rel case runs both ways, so a failure says which wiring part ways. */
+        std::vector<uint16_t> rp16;
+        if (cs.rel) {
+            rp16.resize((size_t)(dr * ext));
+            for (size_t i = 0; i < rp16.size(); ++i) rp16[i] = f32_to_bf16(rp[i]);
+        }
+        auto compare = [&](const std::vector<uint16_t>& got_v, const std::vector<uint16_t>& ref_v,
+                           const char* tag) {
+            char nm[224];
+            std::snprintf(nm, sizeof(nm), "%s%s", what, tag);
+            double mxd = 0;
+            long long nan = 0, first = -1;
+            for (size_t i = 0; i < got_v.size(); ++i) {
+                const double a0 = bf16_to_f32(got_v[i]), b0 = bf16_to_f32(ref_v[i]);
+                if (!(a0 == a0) || !(b0 == b0)) { ++nan; if (first < 0) first = (long long)i; continue; }
+                mxd = std::max(mxd, std::fabs(a0 - b0));
+            }
+            if (nan) { fail("%s: %lld of %zu outputs are NaN, first at %lld", nm, nan, got_v.size(), first); return; }
+            if (mxd <= 2e-2) { ok("%s: max abs diff %.3g", nm, mxd); return; }
+            std::printf("      %s: first mismatches past the tolerance:", nm);
+            long long shown = 0;
+            for (size_t i = 0; i < got_v.size() && shown < 3; ++i) {
+                const double a0 = bf16_to_f32(got_v[i]), b0 = bf16_to_f32(ref_v[i]);
+                if (!(a0 == a0) || !(b0 == b0) || std::fabs(a0 - b0) > 2e-2) {
+                    std::printf("  [%lld] got %.5g ref %.5g", (long long)i, a0, b0);
+                    ++shown;
+                }
+            }
+            std::printf("\n");
+            fail("%s: max abs diff %.3g (tolerance 2e-2)", nm, mxd);
+        };
+        RadArgs pa{ nullptr, 0, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const long long bytes = k->scratch ? (long long)k->scratch(&pa) : 0;
+        if (bytes <= 0) { fail("%s: the scratch hook gives %lld bytes from the params alone", what, bytes);
+                          continue; }
+        auto qt = [&](void* d, long long rs, long long cols) {
+            RadTensor t{};
+            t.data = d; t.dtype = RAD_BF16; t.rank = 3;
+            t.shape[0] = ql; t.shape[1] = nh; t.shape[2] = cols;
+            t.stride[0] = rs; t.stride[1] = cols; t.stride[2] = 1;
+            return t;
+        };
+        Dev dv;
+        std::vector<RadTensor> tdv(nt);
+        RadTensor* td = tdv.data();
+        td[0] = qt(dv.put_vec(q), pitch, hd);
+        td[1].data = dv.put_vec(kv);
+        td[1].dtype = cs.bf ? RAD_BF16 : RAD_I8; td[1].rank = 4;
+        td[1].shape[0] = nb; td[1].shape[1] = nkv; td[1].shape[2] = bs; td[1].shape[3] = row;
+        td[1].stride[0] = nkv * bs * row; td[1].stride[1] = bs * row; td[1].stride[2] = row;
+        td[1].stride[3] = 1;
+        td[2] = dense(dv.put_vec(bt), RAD_I32, 1, nb);
+        td[3] = vec(dv.put(su.data(), 4), RAD_I32, 1);
+        if (cs.rel) {
+            td[7]  = qt(dv.put_vec(rr), nh * dr, dr);
+            td[8]  = dense(dv.put_vec(rp), RAD_F32, dr, ext);
+            td[9]  = dense(dv.put_vec(sk), RAD_F32, ql, nh);
+            td[10] = qt(dv.put(nullptr, (size_t)(ql * nh * hd) * 2), pitch, hd);
+        } else {
+            td[7] = vec(dv.put_vec(sk), RAD_F32, nh);
+            td[8] = qt(dv.put(nullptr, (size_t)(ql * nh * hd) * 2), pitch, hd);
+        }
+        RadArgs a{ td, nt, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        a.scratch = dv.put(nullptr, (size_t)bytes);
+        a.scratch_bytes = bytes;
+        const int rc = k->launch(&a, nullptr);
+        hipDeviceSynchronize();
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        const int oi = cs.rel ? 10 : 8;
+        auto got = StDevScope::get_vec<uint16_t>(td[oi].data, (size_t)(ql * nh * hd));
+        /* The same launch with rel_proj as bf16: the kernel's fast path instead of the generic
+         * scalar one, the same values in the same buffers. */
+        std::vector<uint16_t> got2;
+        void* out2 = nullptr;
+        if (cs.rel) {
+            td[8] = dense(dv.put_vec(rp16), RAD_BF16, dr, ext);
+            out2 = dv.put(nullptr, (size_t)(ql * nh * hd) * 2);
+            td[oi].data = out2;
+            const int rc2 = k->launch(&a, nullptr);
+            hipDeviceSynchronize();
+            if (rc2 != 0) fail("%s [rel_proj bf16]: the launch returned %d", what, rc2);
+            else got2 = StDevScope::get_vec<uint16_t>(out2, (size_t)(ql * nh * hd));
+        }
+
+        /* libref's host kernel on host copies of the same operand values. */
+        std::vector<uint16_t> hq = q, hkv((size_t)(nb * nkv * bs * row)), hout(got.size());
+        std::memcpy(hkv.data(), kv.data(), kv.size());
+        std::vector<int32_t> hbt = bt, hsu = su;
+        /* r's host copy at the loop's scope, not the first block's: a copy scoped there dangles
+         * by the time a launch below reads th[7], and the reference then answers on garbage. */
+        std::vector<uint16_t> hrr = rr;
+        std::vector<RadTensor> thv(nt);
+        RadTensor* th = thv.data();
+        th[0] = qt(hq.data(), pitch, hd);
+        th[1] = td[1]; th[1].data = hkv.data();
+        th[2] = dense(hbt.data(), RAD_I32, 1, nb);
+        th[3] = vec(hsu.data(), RAD_I32, 1);
+        if (cs.rel) {
+            th[7]  = qt(hrr.data(), nh * dr, dr);
+            th[8]  = dense(rp.data(), RAD_F32, dr, ext);
+            th[9]  = dense(sk.data(), RAD_F32, ql, nh);
+            th[10] = qt(hout.data(), pitch, hd);
+        } else {
+            th[7] = vec(sk.data(), RAD_F32, nh);
+            th[8] = qt(hout.data(), pitch, hd);
+        }
+        const int rrc = launch_nosync(cs.rel ? ref_rel : ref_sink, th, nt, p);
+        if (rrc != 0) { fail("%s: the reference returned %d", what, rrc); continue; }
+        compare(got, hout, "");
+        if (cs.rel && !got2.empty()) {
+            std::vector<uint16_t> hout2((size_t)(ql * nh * hd));
+            th[7]  = qt(hrr.data(), nh * dr, dr);
+            th[8]  = dense(rp16.data(), RAD_BF16, dr, ext);
+            th[9]  = dense(sk.data(), RAD_F32, ql, nh);
+            th[10] = qt(hout2.data(), pitch, hd);
+            const int rrc2 = launch_nosync(ref_rel, th, nt, p);
+            if (rrc2 != 0) fail("%s [rel_proj bf16]: the reference returned %d", what, rrc2);
+            else compare(got2, hout2, " [rel_proj bf16]");
+        }
     }
     dlclose(h);
 #endif
@@ -8295,6 +11797,717 @@ static void check_logits_i8_numerics() {
 #endif
 }
 
+static void check_logits_verify_numerics() {
+    std::printf("== logits_gemm_bf16_verify, gemm by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_logits_gemm_verify_bf16");
+    if (!fn) { fail("r3d_rad_logits_gemm_verify_bf16 is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    struct G { long long M, N, K; };
+    for (const G& g : { G{ 1, 1000, 640 }, G{ 2, 1000, 640 }, G{ 3, 130, 264 }, G{ 4, 257, 512 },
+                        G{ 7, 100, 520 }, G{ 8, 1000, 1024 }, G{ 9, 257, 640 },
+                        G{ 15, 130, 264 }, G{ 16, 1000, 6656 }, G{ 16, 33, 16 } }) {
+        char what[96];
+        std::snprintf(what, sizeof what, "logits_gemm_bf16_verify, M %lld N %lld K %lld", g.M, g.N, g.K);
+        uint32_t st = 0x2B7u + (uint32_t)g.N;
+        std::vector<uint16_t> x((size_t)(g.M * g.K));
+        for (auto& v : x) { st = st * 1664525u + 1013904223u;
+                            v = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f); }
+        std::vector<uint16_t> wv((size_t)(g.N * g.K));
+        for (auto& v : wv) { st = st * 1664525u + 1013904223u;
+                             v = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f); }
+        std::vector<double> ref((size_t)(g.M * g.N), 0.0);
+        for (long long m = 0; m < g.M; ++m)
+            for (long long n = 0; n < g.N; ++n) {
+                double acc = 0.0;
+                for (long long k = 0; k < g.K; ++k)
+                    acc += (double)bf16_to_f32(x[(size_t)(m * g.K + k)]) *
+                           (double)bf16_to_f32(wv[(size_t)(n * g.K + k)]);
+                ref[(size_t)(m * g.N + n)] = acc;
+            }
+        std::vector<float> ynan((size_t)(g.M * g.N), std::nanf(""));
+        Dev dv;
+        RadTensor t[3] = { dense(dv.put_vec(x), RAD_BF16, g.M, g.K),
+                           dense(dv.put_vec(wv), RAD_BF16, g.N, g.K),
+                           dense(dv.put_vec(ynan), RAD_F32, g.M, g.N) };
+        std::vector<RadParam> p = { pi("M", g.M), pi("n_vocab", g.N), pi("n_embd", g.K), ps("dtype", "bf16") };
+        const int rc = launch_sync(fn, t, 3, p);
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        auto y = StDevScope::get_vec<float>(t[2].data, ynan.size());
+        double num = 0.0, den = 0.0;
+        long long nonfinite = 0;
+        for (size_t i = 0; i < y.size(); ++i) {
+            if (!std::isfinite(y[i])) { ++nonfinite; continue; }
+            num += ((double)y[i] - ref[i]) * ((double)y[i] - ref[i]);
+            den += ref[i] * ref[i];
+        }
+        const double rel = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+        if (nonfinite == 0 && rel <= 1e-5) ok("%s: rel_l2 %.2e", what, rel);
+        else fail("%s: rel_l2 %.2e (tolerance 1e-5), %lld non-finite of %zu", what, rel, nonfinite, y.size());
+    }
+    {
+        const long long M = 17, N = 1000, K = 640;
+        uint32_t st = 0x2B7u + (uint32_t)N;
+        std::vector<uint16_t> x((size_t)(M * K)), wv((size_t)(N * K));
+        for (auto& v : x) { st = st * 1664525u + 1013904223u;
+                            v = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f); }
+        for (auto& v : wv) { st = st * 1664525u + 1013904223u;
+                             v = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f); }
+        std::vector<float> ynan((size_t)(M * N), std::nanf(""));
+        Dev dv;
+        RadTensor t[3] = { dense(dv.put_vec(x), RAD_BF16, M, K),
+                           dense(dv.put_vec(wv), RAD_BF16, N, K),
+                           dense(dv.put_vec(ynan), RAD_F32, M, N) };
+        std::vector<RadParam> p = { pi("M", M), pi("n_vocab", N), pi("n_embd", K), ps("dtype", "bf16") };
+        const int rc = launch_sync(fn, t, 3, p);
+        if (rc != 0) ok("verify row refused M=17 (rc %d)", rc);
+        else fail("verify row took M=17");
+    }
+#endif
+}
+
+/* ---- logits_gemm bench (M 1..16) --------------------------------------------------------------
+ * Timed bandwidth bench for the vocab head rows at the verify shapes, enabled only by
+ * R3D_LOGITS_BENCH (unset or "0" returns immediately). The weight is a plain bf16 N x K head
+ * built from a 16M-entry LCG block copied over the buffer; it is far larger than cache, so no
+ * flush is needed between launches. Prints us and GB/s per row, then relative L2 vs libhalo's
+ * row for the native and verify rows. Exits the selftest after the bench so normal checks do
+ * not run in bench mode. */
+
+/* logits_gemm_bf16_wmma, by value: the f32-logits WMMA form of the lm_head projection. The contract
+ * is "product within f32 rounding", NOT byte-identity -- the WMMA summation order differs from the
+ * scalar logits kernel (libr4d's prose). Each case is compared against a host f64 product of the
+ * same bf16 operands; the kernel accumulates in f32, so the relative L2 against the f64 reference
+ * is the f32-rounding band (1e-3, the logits house tol). The fragment algebra is
+ * halo_gemm_bf16_nt_m64_body's (device-verified for gemm_nt_bf16_m64_halo), so a fragment-map
+ * error shows as a large relative error, not rounding-level. Cases cover MT 2/3/4 (M 17/33/64) and
+ * N not a multiple of 16 (the n < N store guard). */
+static void check_logits_gemm_wmma_numerics() {
+    std::printf("== logits_gemm_bf16_wmma, f32 logits by value (tolerance 1e-3: f32 rounding)\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "halo_rad_logits_gemm_bf16_wmma");
+    if (!fn) { fail("halo_rad_logits_gemm_bf16_wmma is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    struct G { long long M, N, K; };
+    for (const G& g : { G{ 17, 1000, 640 }, G{ 32, 512, 256 }, G{ 33, 130, 384 },
+                        G{ 48, 257, 128 }, G{ 64, 513, 256 }, G{ 64, 1000, 640 } }) {
+        char what[96];
+        std::snprintf(what, sizeof what, "logits_gemm_bf16_wmma, M %lld N %lld K %lld", g.M, g.N, g.K);
+        uint32_t st = 0x9E3779B9u + (uint32_t)(g.M * 131 + g.N * 7 + g.K);
+        std::vector<uint16_t> x((size_t)(g.M * g.K));
+        for (auto& v : x) { st = st * 1664525u + 1013904223u;
+                            v = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f); }
+        std::vector<uint16_t> w((size_t)(g.N * g.K));
+        for (auto& v : w) { st = st * 1664525u + 1013904223u;
+                            v = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f); }
+        std::vector<double> ref((size_t)(g.M * g.N), 0.0);
+        for (long long m = 0; m < g.M; ++m)
+            for (long long n = 0; n < g.N; ++n) {
+                double acc = 0.0;
+                for (long long k = 0; k < g.K; ++k)
+                    acc += (double)bf16_to_f32(x[(size_t)(m * g.K + k)]) *
+                           (double)bf16_to_f32(w[(size_t)(n * g.K + k)]);
+                ref[(size_t)(m * g.N + n)] = acc;
+            }
+        std::vector<float> ynan((size_t)(g.M * g.N), std::nanf(""));
+        Dev dv;
+        RadTensor t[3] = { dense(dv.put_vec(x), RAD_BF16, g.M, g.K),
+                           dense(dv.put_vec(w), RAD_BF16, g.N, g.K),
+                           dense(dv.put_vec(ynan), RAD_F32, g.M, g.N) };
+        std::vector<RadParam> p = { pi("M", g.M), pi("n_vocab", g.N), pi("n_embd", g.K),
+                                    ps("dtype", "bf16") };
+        const int rc = launch_sync(fn, t, 3, p);
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        auto y = StDevScope::get_vec<float>(t[2].data, ynan.size());
+        double num = 0.0, den = 0.0;
+        long long nonfinite = 0;
+        for (size_t i = 0; i < y.size(); ++i) {
+            if (!std::isfinite(y[i])) { ++nonfinite; continue; }
+            num += ((double)y[i] - ref[i]) * ((double)y[i] - ref[i]);
+            den += ref[i] * ref[i];
+        }
+        const double rel = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+        if (nonfinite == 0 && rel <= 1e-3) ok("%s: rel_l2 %.2e", what, rel);
+        else fail("%s: rel_l2 %.2e (tolerance 1e-3), %lld non-finite of %zu", what, rel, nonfinite, y.size());
+    }
+#endif
+}
+
+/* ---- stream_gate_add_bf16, by value -----------------------------------------------------------
+ * Worker G-tail's ds41 ledger, batch D1. A TOLERANCE contract, not a roundtrip: the kernel's
+ * reduction (a lane's strided partial, the wave butterfly, the eight waves in order) is a different
+ * f32 sum order than libref's serial one, so agreement is at rounding level -- bf16 boundary flips
+ * are possible and not required to be zero. The oracle is libref's ref_stream_gate_add run over
+ * the same operands in HOST memory (the row's contract is libref's field for field); the device
+ * kernel runs the same values on the card. The band is 1e-3 rel_l2: the flip estimate sits ~2e-4,
+ * a true porting bug is O(1), and both sides round to bf16 exactly once (the store). Masked rows
+ * are the exception: the kernel's contract there is the pure copy ("the reference zeros that
+ * gate"), checked bit for bit against h -- libref does not read the mask operand, so masked rows
+ * are compared to h, not to libref. The out plane starts as a bf16 NaN on both sides: a shim that
+ * returns RAD_OK without launching cannot pass. */
+static void check_stream_gate_add_numerics() {
+    std::printf("== stream_gate_add_bf16 against libref, by value (tolerance 1e-3: reduction order)\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_stream_gate_add");
+    if (!fn) { fail("r3d_rad_stream_gate_add is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    RefOpGuard ref;
+    if (!ref.open("stream_gate_add")) return;
+
+    struct C { long long M, n, hc; int masked; };
+    for (const C& c : { C{ 8, 64, 4, 0 },  C{ 5, 128, 1, 0 }, C{ 64, 512, 16, 0 },
+                        C{ 33, 100, 3, 0 }, C{ 8, 64, 2, 1 } }) {
+        char what[96];
+        std::snprintf(what, sizeof what, "stream_gate_add, M %lld n %lld hc %lld%s",
+                      c.M, c.n, c.hc, c.masked ? ", masked" : "");
+        const long long rows = c.M, cols = c.hc * c.n;
+        std::vector<uint16_t> h((size_t)(rows * cols)), k((size_t)(rows * cols)),
+            v((size_t)(rows * c.n));
+        std::vector<float> w((size_t)cols);
+        std::vector<int32_t> mask((size_t)rows, 0);
+        uint32_t st = 0x9E3779B9u + (uint32_t)(c.M * 131 + c.n * 7 + c.hc);
+        for (auto& x : h) { st = st * 1664525u + 1013904223u;
+                            x = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f); }
+        for (auto& x : k) { st = st * 1664525u + 1013904223u;
+                            x = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f); }
+        for (auto& x : v) { st = st * 1664525u + 1013904223u;
+                            x = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f); }
+        for (auto& x : w) { st = st * 1664525u + 1013904223u;
+                            x = (float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f; }
+        if (c.masked)
+            for (long long r = 0; r < rows; ++r) mask[(size_t)r] = (int32_t)((r % 3) == 0);
+
+        /* The operands twice: once in host memory for libref, once on the card for the kernel. */
+        std::vector<uint16_t> oref((size_t)(rows * cols), 0);
+        std::vector<uint16_t> ynan((size_t)(rows * cols), 0x7fc0u);
+        const int nt = c.masked ? 6 : 5;
+        RadTensor ht[6] = {}, dt[6] = {};
+        ht[0] = dense(h.data(), RAD_BF16, rows, cols);
+        ht[1] = dense(k.data(), RAD_BF16, rows, cols);
+        ht[2] = dense(v.data(), RAD_BF16, rows, c.n);
+        ht[3] = vec(w.data(), RAD_F32, cols);
+        ht[4] = dense(oref.data(), RAD_BF16, rows, cols);
+        Dev dv;
+        dt[0] = dense(dv.put_vec(h), RAD_BF16, rows, cols);
+        dt[1] = dense(dv.put_vec(k), RAD_BF16, rows, cols);
+        dt[2] = dense(dv.put_vec(v), RAD_BF16, rows, c.n);
+        dt[3] = vec(dv.put_vec(w), RAD_F32, cols);
+        dt[4] = dense(dv.put_vec(ynan), RAD_BF16, rows, cols);
+        if (c.masked) {
+            ht[5] = vec(mask.data(), RAD_I32, rows);
+            dt[5] = vec(dv.put_vec(mask), RAD_I32, rows);
+        }
+        const std::vector<RadParam> p = { pi("M", rows), pi("n", c.n), pi("hc", c.hc),
+                                          st_pf("eps", 1e-5), st_pf("gate_eps", 1e-6),
+                                          ps("dtype", "bf16") };
+        RadArgs ar{ ht, nt, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rret = ref.rk->launch(&ar, nullptr);
+        if (rret != 0) { fail("%s: libref returned %d", what, rret); continue; }
+        const int rc = launch_sync(fn, dt, nt, p);
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        const auto y = StDevScope::get_vec<uint16_t>(dt[4].data, ynan.size());
+
+        /* Masked rows: the pure-copy contract, bit for bit against h. */
+        long long copy_bad = 0;
+        if (c.masked)
+            for (long long r = 0; r < rows; ++r)
+                if (mask[(size_t)r])
+                    for (long long i = 0; i < cols; ++i)
+                        if (y[(size_t)(r * cols + i)] != h[(size_t)(r * cols + i)]) ++copy_bad;
+        if (copy_bad) {
+            fail("%s: %lld masked-row elements are not the row's own h bytes", what, copy_bad);
+            continue;
+        }
+        /* The gate rows against libref, at the rounding band. */
+        std::vector<double> gref;
+        std::vector<uint16_t> gy;
+        gref.reserve((size_t)(rows * cols));
+        gy.reserve((size_t)(rows * cols));
+        for (long long r = 0; r < rows; ++r) {
+            if (c.masked && mask[(size_t)r]) continue;
+            for (long long i = 0; i < cols; ++i) {
+                gref.push_back(rad_bf16_to_f32(oref[(size_t)(r * cols + i)]));
+                gy.push_back(y[(size_t)(r * cols + i)]);
+            }
+        }
+        compare(what, gref, gy, 1e-3);
+        if (c.masked) ok("%s: the masked rows are the copy, bit for bit", what);
+    }
+#endif
+}
+
+/* ---- quant_roundtrip, by value (BITWISE) -------------------------------------------------------
+ * Worker G-tail's ds41 ledger, batch D2: both formats. A BITWISE contract, not a tolerance one:
+ * the kernel's x bytes must equal libref's ref_quant_roundtrip byte for byte (the campaign's
+ * roundtrip discipline — a mismatch means the row is NOT landed, never a relaxation). The oracle
+ * is libref's own host kernel over the same initial bytes in host memory (RefOpGuard); the device
+ * kernel runs the same values on the card, in place. Both kernels state the same formulas
+ * (amax -> block_scale -> roundtrip -> one bf16 rounding), the group reduction is a max (order-free,
+ * and r3d_common.h's r3d_xor_max<W> is r4d's, the same fmaxf butterfly), and ds_clamp is libstdc++'s
+ * std::clamp -- so exact equality is the contract, and the liveness count below proves the kernel
+ * actually transformed the plane (an unlaunched shim would leave the initial bytes behind).
+ * Cases cover both formats, all three scale kinds, the group kernels (block 1/8/16/32) and the
+ * serial path (48/256/33 -- non-power-of-two included), plus a tiny-value case that drives the
+ * amax floors (1e-4 fp8, 6*2^-126 fp4 ue8m0, 6*2^-9 fp4 e4m3). */
+static void check_quant_roundtrip_numerics() {
+    std::printf("== quant_roundtrip, by value (bitwise against libref)\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_quant_roundtrip");
+    if (!fn) { fail("r3d_rad_quant_roundtrip is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    RefOpGuard ref;
+    if (!ref.open("quant_roundtrip")) return;
+
+    struct C { long long M, n, block; const char* fmt; const char* scale; int tiny; };
+    for (const C& c : { C{ 8, 64, 8, "fp8_e4m3", "ue8m0", 0 },
+                        C{ 5, 128, 32, "fp8_e4m3", "f32", 0 },
+                        C{ 4, 96, 48, "fp4_e2m1", "ue8m0", 0 },
+                        C{ 3, 64, 1, "fp4_e2m1", "e4m3", 0 },
+                        C{ 16, 256, 256, "fp8_e4m3", "ue8m0", 0 },
+                        C{ 2, 32, 16, "fp4_e2m1", "e4m3", 1 },
+                        C{ 6, 33, 33, "fp4_e2m1", "ue8m0", 0 } }) {
+        char what[128];
+        std::snprintf(what, sizeof what, "quant_roundtrip %s/%s, M %lld n %lld block %lld%s",
+                      c.fmt, c.scale, c.M, c.n, c.block, c.tiny ? ", tiny values" : "");
+        const size_t nel = (size_t)(c.M * c.n);
+        std::vector<uint16_t> xh(nel), x0(nel);
+        uint32_t st = 0x9E3779B9u + (uint32_t)(c.M * 131 + c.n * 7 + c.block) +
+                     (c.fmt[2] == '4' ? 0x51u : 0u);
+        for (size_t i = 0; i < nel; ++i) {
+            st = st * 1664525u + 1013904223u;
+            const float v = (float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f;
+            x0[i] = f32_to_bf16(c.tiny ? v * 1e-6f : v);
+        }
+        xh = x0;
+        /* The operands twice: the same initial bytes in host memory for libref, on the card for
+         * the kernel. */
+        RadTensor ht[1] = {}, dt[1] = {};
+        ht[0] = dense(xh.data(), RAD_BF16, c.M, c.n);
+        Dev dv;
+        dt[0] = dense(dv.put_vec(x0), RAD_BF16, c.M, c.n);
+        const std::vector<RadParam> p = { pi("M", c.M), pi("n", c.n), pi("block", c.block),
+                                          ps("format", c.fmt), ps("scale", c.scale),
+                                          ps("dtype", "bf16") };
+        RadArgs ar{ ht, 1, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rret = ref.rk->launch(&ar, nullptr);
+        if (rret != 0) { fail("%s: libref returned %d", what, rret); continue; }
+        const int rc = launch_sync(fn, dt, 1, p);
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        const auto y = StDevScope::get_vec<uint16_t>(dt[0].data, nel);
+        long long changed = 0, bad = -1;
+        for (size_t i = 0; i < nel; ++i) {
+            if (y[i] != x0[i]) ++changed;
+            if (bad < 0 && y[i] != xh[i]) bad = (long long)i;
+        }
+        if (changed == 0) {
+            fail("%s: the kernel changed nothing -- did it launch?", what);
+        } else if (bad < 0) {
+            ok("%s: exact, %lld of %zu bytes transformed, bitwise equal to libref", what, changed,
+               nel);
+        } else {
+            fail("%s: the first of %zu differs at %lld (device %04x, libref %04x) -- bitwise "
+                 "contract broken, the row is not landed",
+                 what, nel, bad, y[(size_t)bad], xh[(size_t)bad]);
+        }
+    }
+#endif
+}
+
+/* ---- rope_rows_roundtrip, by value (BITWISE) ----------------------------------------------------
+ * Worker G-tail's ds41 ledger, batch D2b: both formats, BOTH kernel paths (the fused lane-group
+ * form and the two-launch rope_rows + quant_roundtrip form, which r4d documents as the same bits).
+ * The oracle is the libref CHAIN the row's prose states: the rope stage applies this port's own
+ * rope law -- the six lines of rope_rows_run over the cos_sin table the case supplies (the table
+ * is the caller's; the kernel reads it, it does not compute frequencies, and libref's ref_rope is
+ * the theta form that never reads a table -- so no frequency law enters here at all) -- then
+ * libref's ref_quant_roundtrip (D2a's bitwise-verified oracle) over the rotated bytes. The device
+ * kernel must match byte for byte; a mismatch means the row is NOT landed, never a relaxation.
+ * Cases: gptj and neox pairings, inverse 0/1, fused blocks 1/8/32, two-launch via neox, an odd
+ * off, and a block of 64; the last row of every case carries an out-of-range position, so the
+ * skip path runs too. */
+static void check_rope_rows_roundtrip_numerics() {
+    std::printf("== rope_rows_roundtrip, by value (bitwise against the rope+quant oracle chain)\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_rope_rows_roundtrip");
+    if (!fn) { fail("r3d_rad_rope_rows_roundtrip is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    RefOpGuard ref;
+    if (!ref.open("quant_roundtrip")) return;
+
+    struct C { long long M, nh, hd, rot, off, inv, block; const char* mode; const char* fmt;
+               const char* scale; };
+    for (const C& c : { C{ 8, 4, 64, 32, 0, 0,  8, "gptj", "fp8_e4m3", "ue8m0" },
+                        C{ 5, 2, 32, 16, 2, 1, 32, "gptj", "fp4_e2m1", "ue8m0" },
+                        C{ 4, 3, 48, 24, 0, 0, 16, "neox", "fp8_e4m3", "f32" },
+                        C{ 3, 2, 30,  8, 1, 0,  4, "gptj", "fp4_e2m1", "e4m3" },
+                        C{ 6, 4, 64, 64, 0, 0, 64, "gptj", "fp8_e4m3", "ue8m0" },
+                        C{ 2, 1, 16, 16, 0, 1,  1, "gptj", "fp4_e2m1", "ue8m0" } }) {
+        const long long n = c.nh * c.hd, half = c.rot / 2;
+        const bool gptj = !std::strcmp(c.mode, "gptj");
+        const bool lanes = gptj && !(c.hd & 1) && !(c.off & 1) &&
+                           (c.block == 1 || c.block == 2 || c.block == 4 || c.block == 8 ||
+                            c.block == 16 || c.block == 32);
+        char what[160];
+        std::snprintf(what, sizeof what,
+                      "rope_rows_roundtrip %s/%s, M %lld nh %lld hd %lld rot %lld off %lld inv "
+                      "%lld block %lld, %s, %s",
+                      c.fmt, c.scale, c.M, c.nh, c.hd, c.rot, c.off, c.inv, c.block, c.mode,
+                      lanes ? "fused lanes" : "two-launch");
+        const size_t nel = (size_t)(c.M * n);
+        const long long tab = c.M + 2;
+        std::vector<uint16_t> x0(nel), xh(nel);
+        std::vector<float> cs((size_t)(tab * c.rot));
+        std::vector<int32_t> pos((size_t)c.M);
+        uint32_t st = 0x9E3779B9u + (uint32_t)(c.M * 131 + c.nh * 17 + c.hd * 3 + c.rot * 5 +
+                                                c.off * 7 + c.block * 11) +
+                     (c.fmt[2] == '4' ? 0x51u : 0u);
+        for (size_t i = 0; i < nel; ++i) {
+            st = st * 1664525u + 1013904223u;
+            x0[i] = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f);
+        }
+        for (size_t i = 0; i < cs.size(); ++i) {
+            st = st * 1664525u + 1013904223u;
+            cs[i] = (float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f;
+        }
+        for (long long m = 0; m < c.M; ++m) pos[(size_t)m] = (int32_t)m;
+        pos[(size_t)(c.M - 1)] = (int32_t)tab;   /* out of range: that row is not rotated */
+        xh = x0;
+
+        /* The oracle: this port's rope law over the supplied table (rope_rows_run's six lines),
+         * then libref's quant roundtrip over the rotated bytes. */
+        const float sign = c.inv ? -1.0f : 1.0f;
+        for (long long m = 0; m < c.M; ++m) {
+            const long long p = pos[(size_t)m];
+            if (p < 0 || p >= tab) continue;
+            for (long long q = 0; q < c.nh * half; ++q) {
+                const long long hh = q / half, i = q - hh * half;
+                const long long ia = hh * c.hd + c.off + (gptj ? 2 * i : i);
+                const long long ib = gptj ? ia + 1 : ia + half;
+                const float cv = cs[(size_t)(p * c.rot + i)];
+                const float sv = sign * cs[(size_t)(p * c.rot + half + i)];
+                const float va = rad_bf16_to_f32(xh[(size_t)(m * n + ia)]);
+                const float vb = rad_bf16_to_f32(xh[(size_t)(m * n + ib)]);
+                xh[(size_t)(m * n + ia)] = f32_to_bf16(va * cv - vb * sv);
+                xh[(size_t)(m * n + ib)] = f32_to_bf16(va * sv + vb * cv);
+            }
+        }
+        RadTensor ht[1] = {};
+        ht[0] = dense(xh.data(), RAD_BF16, c.M, n);
+        const std::vector<RadParam> qp = { pi("n", n), pi("block", c.block), ps("format", c.fmt),
+                                           ps("scale", c.scale) };
+        RadArgs qar{ ht, 1, qp.data(), (int)qp.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rret = ref.rk->launch(&qar, nullptr);
+        if (rret != 0) { fail("%s: libref's quant stage returned %d", what, rret); continue; }
+
+        /* The device: the same initial bytes, the same table, the same positions. */
+        RadTensor dt[3] = {};
+        Dev dv;
+        dt[0] = dense(dv.put_vec(x0), RAD_BF16, c.M, n);
+        dt[1] = dense(dv.put_vec(cs), RAD_F32, tab, c.rot);
+        dt[2] = vec(dv.put_vec(pos), RAD_I32, c.M);
+        const std::vector<RadParam> p = { pi("M", c.M), pi("n_head", c.nh), pi("head_dim", c.hd),
+                                          pi("rot", c.rot), pi("off", c.off), ps("mode", c.mode),
+                                          pi("inverse", c.inv), pi("block", c.block),
+                                          ps("format", c.fmt), ps("scale", c.scale),
+                                          ps("dtype", "bf16") };
+        const int rc = launch_sync(fn, dt, 3, p);
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        const auto y = StDevScope::get_vec<uint16_t>(dt[0].data, nel);
+        long long changed = 0, bad = -1;
+        for (size_t i = 0; i < nel; ++i) {
+            if (y[i] != x0[i]) ++changed;
+            if (bad < 0 && y[i] != xh[i]) bad = (long long)i;
+        }
+        if (changed == 0) {
+            fail("%s: the kernel changed nothing -- did it launch?", what);
+        } else if (bad < 0) {
+            ok("%s: exact, %lld of %zu bytes transformed, bitwise equal to the oracle chain",
+               what, changed, nel);
+        } else {
+            fail("%s: the first of %zu differs at %lld (device %04x, oracle %04x) -- bitwise "
+                 "contract broken, the row is not landed",
+                 what, nel, bad, y[(size_t)bad], xh[(size_t)bad]);
+        }
+    }
+#endif
+}
+
+/* ---- router_scored_topk / _vl, by value (BITWISE) ----------------------------------------------
+ * Worker G-tail's ds41 ledger, batch D3: both rows, all three score functions.
+ *
+ * THE CONTRACT, and the oracle question its recon answered (the D2c discipline applies):
+ *  - The row's contract is the port itself: the kernel's ids and weights bytes must equal the
+ *    r4d kernel's documented arithmetic, transcribed on the host and checked BITWISE (the
+ *    iqr_head_case discipline). The transcription is exact at every stage: the score functions
+ *    use rad_host's definitions (abi/rad_host_common.h:25-27: (float)std::exp((double)x) and
+ *    (float)std::log1p((double)x)) -- which ARE the kernel's ds_exp/ds_log1p contract (r4d's
+ *    float-float fast tables are documented bit-for-bit identical to the double routines for
+ *    every input; this port drops them per the style ref's precedent, so the kernel runs the
+ *    double routines directly); the selection is the rank key's total order (descending rank,
+ *    ties to the lower index), which libref's pick_topk strict-greater scan produces
+ *    identically; the weight sum and the normalisation are f32 in the kernel's own order.
+ *  - libref's oracle (RefOpGuard, both ops exist -- ref_registry.cpp:615/:618) is a SECOND
+ *    cross-check, bitwise where libref is bitwise-compatible: sigmoid (act_sigmoid uses
+ *    rad_host::exp -- the identical contract, f32 intermediates alike) and softmax (std::exp's
+ *    float overload vs the rounded double routine: correctly-rounded expf agrees except at the
+ *    ~2^-29-per-element f32-boundary straddle rate the campaign accepts everywhere).
+ *  - sqrtsoftplus is NOT bitwise-compatible with libref, and that is libref's own documented
+ *    instability, not the port's: libref's softplus (ref_glm.cpp:40) runs glibc's FLOAT
+ *    routines (std::log1p(std::exp(x)) resolves to log1pf/expf), and abi/rad_host_common.h:22-24
+ *    documents that glibc's float routines differ between releases (2.41 made log1pf correctly
+ *    rounded). The kernel runs the double routines rounded once. That leg is therefore checked
+ *    with a disclosed tight band (weights rel_l2 <= 1e-5, ~100x tighter than any real bug; ids
+ *    still bitwise -- the case data is well-separated, so no 1-ulp log1pf difference can flip a
+ *    pick). The row is NOT landed on that weaker leg: its contract is the bitwise primary above.
+ * Cases: sigmoid random (8/64/8, norm); sqrtsoftplus well-separated (5/256/4, unnorm); softmax
+ * random (4/512/12); duplicate experts 10/11 -- an exact tie, both oracles must pick 10
+ * (33/100/1, a block boundary); sqrtsoftplus with a 25.0 spike -- the >20 linear branch (3/300/5);
+ * the vl rows: sqrtsoftplus mask-even (8/128/8), softmax k=ne all-selected (4/8/8), sigmoid
+ * mask [1,0] (2/33/2). */
+static void check_router_scored_topk_numerics() {
+    std::printf("== router_scored_topk, by value (bitwise against the kernel's arithmetic; libref cross-check)\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_router_scored_topk");
+    auto fnvl = (Launch)dlsym(g_h, "r3d_rad_router_scored_topk_vl");
+    if (!fn || !fnvl) { fail("the router entries are missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    RefOpGuard rtopk, rvl;
+    const bool have_ref = rtopk.open("router_scored_topk") | rvl.open("router_scored_topk_vl");
+
+    /* rad_host's definitions (abi/rad_host_common.h:25-27) ARE the kernel's ds_exp/ds_log1p
+     * contract: the double routine rounded once to float. */
+    auto h_exp = [](float x) { return (float)std::exp((double)x); };
+    auto h_log1p = [](float x) { return (float)std::log1p((double)x); };
+
+    struct C { long long M, ne, k; int norm; float factor; const char* score; int vl; int mask_mode;
+               int data_mode; int dup; };
+    for (const C& c : { C{ 8, 64, 8, 1, 1.0f, "sigmoid", 0, 0, 0, 0 },
+                        C{ 5, 256, 4, 0, 2.0f, "sqrtsoftplus", 0, 0, 1, 0 },
+                        C{ 4, 512, 12, 1, 0.5f, "softmax", 0, 0, 0, 0 },
+                        C{ 33, 100, 1, 0, 1.0f, "sigmoid", 0, 0, 0, 1 },
+                        C{ 3, 300, 5, 1, 1.0f, "sqrtsoftplus", 0, 0, 2, 0 },
+                        C{ 8, 128, 8, 1, 1.0f, "sqrtsoftplus", 1, 1, 1, 0 },
+                        C{ 4, 8, 8, 1, 1.0f, "softmax", 1, 2, 0, 0 },
+                        C{ 2, 33, 2, 0, 1.0f, "sigmoid", 1, 3, 0, 0 } }) {
+        char what[160];
+        std::snprintf(what, sizeof what,
+                      "router_scored%s %s, M %lld ne %lld k %lld, norm %d, route_scale %.3g",
+                      c.vl ? "_vl" : "", c.score, c.M, c.ne, c.k, c.norm, (double)c.factor);
+        const size_t nlg = (size_t)(c.M * c.ne), nout = (size_t)(c.M * c.k);
+        std::vector<float> lg(nlg), bias((size_t)c.ne, 0.0f), bvl((size_t)c.ne, 0.0f);
+        std::vector<int32_t> mask((size_t)c.M, 0);
+        uint32_t st = 0x9E3779B9u + (uint32_t)(c.M * 131 + c.ne * 17 + c.k * 3);
+        if (c.data_mode == 0) {
+            for (auto& x : lg) { st = st * 1664525u + 1013904223u;
+                                 x = (float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f; }
+            for (auto& x : bias) { st = st * 1664525u + 1013904223u;
+                                   x = (float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f; }
+            for (auto& x : bvl) { st = st * 1664525u + 1013904223u;
+                                  x = (float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f; }
+        } else {
+            /* Well-separated logits (0.05 spacing, bias 0, bias_vl structured): no accidental
+             * near-tie at the 1-ulp level can flip a pick in the sqrtsoftplus libref leg, whose
+             * glibc float routines may differ from the rounded doubles by 1 ulp. */
+            for (long long m = 0; m < c.M; ++m)
+                for (long long e = 0; e < c.ne; ++e) {
+                    float v = (float)(e - c.ne / 2) * 0.05f + (float)m * 0.01f;
+                    if (c.data_mode == 2 && e % 37 == 0) v += 25.0f;  /* the > 20 linear branch */
+                    lg[(size_t)(m * c.ne + e)] = v;
+                }
+            for (long long e = 0; e < c.ne; ++e) bvl[(size_t)e] = (float)e * 0.01f;
+        }
+        if (c.dup)
+            for (long long m = 0; m < c.M; ++m) {
+                lg[(size_t)(m * c.ne + 11)] = lg[(size_t)(m * c.ne + 10)];  /* an exact tie */
+                bias[(size_t)11] = bias[(size_t)10];
+            }
+        if (c.vl)
+            for (long long m = 0; m < c.M; ++m)
+                mask[(size_t)m] = c.mask_mode == 1 ? (int32_t)(m % 2 == 0)
+                                : c.mask_mode == 2 ? 1
+                                : (m == 0 ? 1 : 0);
+
+        /* The oracle: the kernel's own arithmetic, transcribed (see the header). */
+        std::vector<int32_t> ids_or(nout, -1);
+        std::vector<float> w_or(nout, 0.0f);
+        std::vector<float> scores((size_t)c.ne), sel((size_t)c.ne), chosen((size_t)c.k);
+        std::vector<int32_t> index((size_t)c.k);
+        for (long long m = 0; m < c.M; ++m) {
+            const float* lgr = lg.data() + (size_t)(m * c.ne);
+            float mx = -INFINITY, den = 0.0f;
+            for (long long e = 0; e < c.ne; ++e) mx = std::max(mx, lgr[e]);
+            for (long long e = 0; e < c.ne; ++e) {
+                if (!std::strcmp(c.score, "sigmoid"))
+                    scores[(size_t)e] = 1.0f / (1.0f + h_exp(-lgr[e]));
+                else if (!std::strcmp(c.score, "sqrtsoftplus"))
+                    scores[(size_t)e] = std::sqrt(lgr[e] > 20.0f ? lgr[e]
+                                                  : h_log1p(h_exp(lgr[e])));
+                else { scores[(size_t)e] = h_exp(lgr[e] - mx); den += scores[(size_t)e]; }
+            }
+            const float* bsel = (c.vl && mask[(size_t)m]) ? bvl.data() : bias.data();
+            for (long long e = 0; e < c.ne; ++e) {
+                if (!std::strcmp(c.score, "softmax")) scores[(size_t)e] /= den;
+                sel[(size_t)e] = scores[(size_t)e] + bsel[e];
+            }
+            float sum = 0.0f;
+            for (long long j = 0; j < c.k; ++j) {
+                int best = -1;
+                for (long long e = 0; e < c.ne; ++e)
+                    if (best < 0 || sel[(size_t)e] > sel[(size_t)best]) best = (int)e;
+                index[(size_t)j] = best;
+                chosen[(size_t)j] = scores[(size_t)best];
+                sum += chosen[(size_t)j];
+                sel[(size_t)best] = -INFINITY;
+            }
+            const float mult = c.norm ? c.factor / (sum + 1e-20f) : c.factor;
+            for (long long j = 0; j < c.k; ++j) {
+                ids_or[(size_t)(m * c.k + j)] = index[(size_t)j];
+                w_or[(size_t)(m * c.k + j)] = chosen[(size_t)j] * mult;
+            }
+        }
+
+        /* The device leg: the same initial bytes on the card. ids pre-filled -1, weights NaN --
+         * a kernel that writes nothing fails the bitwise compare below, not silently passes. */
+        std::vector<int32_t> idscan(nout, -1);
+        std::vector<float> wcan(nout, std::nanf(""));
+        RadTensor dt[6] = {};
+        const int nt = c.vl ? 6 : 4;
+        Dev dv;
+        dt[0] = dense(dv.put_vec(lg), RAD_F32, c.M, c.ne);
+        dt[1] = vec(dv.put_vec(bias), RAD_F32, c.ne);
+        if (c.vl) {
+            dt[2] = vec(dv.put_vec(bvl), RAD_F32, c.ne);
+            dt[3] = vec(dv.put_vec(mask), RAD_I32, c.M);
+        }
+        dt[nt - 2] = dense(dv.put_vec(idscan), RAD_I32, c.M, c.k);
+        dt[nt - 1] = dense(dv.put_vec(wcan), RAD_F32, c.M, c.k);
+        const std::vector<RadParam> p = { pi("M", c.M), pi("n_expert", c.ne), pi("top_k", c.k),
+                                          pi("norm", c.norm), st_pf("route_scale", (double)c.factor),
+                                          ps("score", c.score), ps("dtype", "f32") };
+        const int rc = launch_sync(c.vl ? fnvl : fn, dt, nt, p);
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        const auto ids = StDevScope::get_vec<int32_t>(dt[nt - 2].data, nout);
+        const auto wts = StDevScope::get_vec<float>(dt[nt - 1].data, nout);
+
+        /* A kernel that never launched (or trapped before its writes) leaves the -1 canary. The
+         * kernel never writes -1 legitimately (it writes an expert index >= 0), so an all-canary
+         * plane means the launch did not happen -- surface that dispatch-bug class explicitly
+         * rather than as a generic bitwise mismatch (gt7: router_emit's orphaned `return RAD_OK`
+         * skipped every launch for ne > 128). */
+        bool wrote_any = false;
+        for (size_t i = 0; i < nout; ++i)
+            if (ids[i] != -1) { wrote_any = true; break; }
+        if (!wrote_any) {
+            fail("%s: the kernel wrote no ids at all -- it did not launch (or trapped before its "
+                 "writes)", what);
+            continue;
+        }
+
+        /* PRIMARY, bitwise: the row's contract. */
+        long long idbad = -1, wbad = -1;
+        for (size_t i = 0; i < nout; ++i) {
+            if (idbad < 0 && ids[i] != ids_or[i]) idbad = (long long)i;
+            if (wbad < 0 && wts[i] != w_or[i]) wbad = (long long)i;
+        }
+        if (idbad >= 0) {
+            fail("%s: the first ids differ at %lld (device %d, kernel arithmetic %d) -- the row is "
+                 "not landed", what, idbad, ids[(size_t)idbad], ids_or[(size_t)idbad]);
+            continue;
+        }
+        if (wbad >= 0) {
+            uint32_t a = 0, b = 0;
+            std::memcpy(&a, &wts[(size_t)wbad], 4);
+            std::memcpy(&b, &w_or[(size_t)wbad], 4);
+            fail("%s: the first weights differ at %lld (device %08x, kernel arithmetic %08x) -- "
+                 "the row is not landed", what, wbad, a, b);
+            continue;
+        }
+        ok("%s: exact -- ids and weights bitwise equal to the kernel's arithmetic (%lld rows)",
+           what, c.M);
+
+        /* SECONDARY: libref's own oracle over the same host operands. */
+        if (have_ref) {
+            std::vector<int32_t> idref(nout, -1);
+            std::vector<float> wref(nout, 0.0f);
+            RadTensor ht[6] = {};
+            ht[0] = dense(lg.data(), RAD_F32, c.M, c.ne);
+            ht[1] = vec(bias.data(), RAD_F32, c.ne);
+            if (c.vl) {
+                ht[2] = vec(bvl.data(), RAD_F32, c.ne);
+                ht[3] = vec(mask.data(), RAD_I32, c.M);
+            }
+            ht[nt - 2] = dense(idref.data(), RAD_I32, c.M, c.k);
+            ht[nt - 1] = dense(wref.data(), RAD_F32, c.M, c.k);
+            RadArgs ar{ ht, nt, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            const int rret = (c.vl ? rvl.rk : rtopk.rk)->launch(&ar, nullptr);
+            if (rret != 0) { fail("%s: libref returned %d", what, rret); continue; }
+            long long lidbad = -1;
+            for (size_t i = 0; i < nout; ++i)
+                if (idref[i] != ids_or[i]) { lidbad = (long long)i; break; }
+            if (lidbad >= 0) {
+                fail("%s: libref's ids differ from the kernel arithmetic at %lld (%d vs %d)",
+                     what, lidbad, idref[(size_t)lidbad], ids_or[(size_t)lidbad]);
+                continue;
+            }
+            if (!std::strcmp(c.score, "sqrtsoftplus")) {
+                /* The disclosed band: libref's softplus runs glibc's float routines (log1pf/
+                 * expf -- ref_glm.cpp:40), the cross-release instability rad_host_common.h:22-24
+                 * documents; the kernel runs the double routines rounded once. 1-ulp score
+                 * differences are expected on this leg; the ids above are bitwise (the data is
+                 * well-separated, so no pick can flip), and the weights get a band ~100x tighter
+                 * than any real bug. */
+                double num = 0, den = 0;
+                for (size_t i = 0; i < nout; ++i) {
+                    num += ((double)wref[i] - w_or[i]) * ((double)wref[i] - w_or[i]);
+                    den += (double)w_or[i] * w_or[i];
+                }
+                const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+                if (rel <= 1e-5)
+                    ok("%s: libref cross-check: ids exact, weights rel_l2 %.2e (the disclosed "
+                       "sqrtsoftplus band)", what, rel);
+                else
+                    fail("%s: libref cross-check weights rel_l2 %.2e (band 1e-5) -- beyond a "
+                         "1-ulp log1pf artifact", what, rel);
+            } else {
+                long long lwbad = -1;
+                for (size_t i = 0; i < nout; ++i)
+                    if (wref[i] != w_or[i]) { lwbad = (long long)i; break; }
+                if (lwbad < 0)
+                    ok("%s: libref cross-check: ids and weights bitwise", what);
+                else
+                    fail("%s: libref cross-check: the first weights differ at %lld -- %s is "
+                         "bitwise-compatible, so this is a real divergence",
+                         what, lwbad, c.score);
+            }
+        }
+    }
+#endif
+}
+
 /* ---- gdn_conv_recurrent_update_had, by value -----------------------------------------------------
  * The plain row and had_quant_act_i8g run in sequence must produce the same bytes as the fused
  * `_had` row, over the same inputs: the bf16 `o`, the i8 codes and their f32 group scales, and
@@ -8382,7 +12595,9 @@ static void gdn_had_numerics_common(long long GRP, bool is_tree) {
         fail("%s: a launch returned %d %d %d %d %d", tag, rcA, rcA2, rcQ, rcB, rcC);
 
     auto cmp = [&](const char* what, const RadTensor& x, const RadTensor& y) {
-        const size_t bytes = tensor_bytes(x);
+        /* The shorter of the two: the builder describes o_scale at group 128, and the tree
+         * case's own scales (sA) hold only the GRP groups the quantiser writes. */
+        const size_t bytes = std::min(tensor_bytes(x), tensor_bytes(y));
         const long long d = dev_byte_diffs(x.data, y.data, bytes);
         if (d < 0) fail("%s: %s copy failed", tag, what);
         else if (d) fail("%s: %s differs in %lld of %zu bytes", tag, what, d, bytes);
@@ -8830,6 +13045,235 @@ static void check_i8a8_numerics() {
 #endif
 }
 
+/* ---- gemm_nt_q wa8 (w4a8 / w8a8 prefill), by value --------------------------------------------
+ * The six cases each launch one row directly with the layout the rows read: a in quant_act_i8's
+ * step order (bits 2 and 3 of the column swapped), b row-major (i8 for w8a8; for w4a8 two
+ * two's-complement nibbles a byte, the even column in the low nibble), scales an f32 a_scale per
+ * row and an f16 b_scale per group of 128, output bf16. The host mirror sums each group's 128
+ * products exactly in i32, then adds ((sub * a_scale[m]) * b_scale[n, g]) in f32, groups
+ * ascending. An output is within 2^-8 of the sum of |group products| (the wmma rows fuse the
+ * final add, which costs more than a bf16 ulp when the groups cancel). */
+static void check_wa8_numerics() {
+    std::printf("== gemm_nt_q wa8 (w4a8 / w8a8 prefill), against a host mirror\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    StLcg32 rng(0x265Au); auto rnd = [&]() { return rng.next_u16_sym(); };
+
+    struct WC { const char* sym; const char* dtype; long long M, N, K; };
+    for (const WC& c : { WC{"r3d_rad_gemm_nt_q_w4a8_m16", "w4a8", 1, 256, 384},
+                         WC{"r3d_rad_gemm_nt_q_w4a8_m16", "w4a8", 16, 143, 640},
+                         WC{"r3d_rad_gemm_nt_q_w4a8_skinny", "w4a8", 1, 256, 384},
+                         WC{"r3d_rad_gemm_nt_q_w4a8_skinny", "w4a8", 3, 143, 640},
+                         WC{"r3d_rad_gemm_nt_q_w4a8_skinny", "w4a8", 8, 300, 1280},
+                         WC{"r3d_rad_gemm_nt_q_w4a8_skinny", "w4a8", 12, 300, 640},
+                         WC{"r3d_rad_gemm_nt_q_w4a8_skinny", "w4a8", 16, 143, 640},
+                         WC{"r3d_rad_gemm_nt_q_w4a8_skinny", "w4a8", 16, 4096 + 16, 384},
+                         WC{"r3d_rad_gemm_nt_q_w4a8_skinny", "w4a8", 16, 1000, 1664},
+                         WC{"r3d_rad_gemm_nt_q_w4a8_skinny", "w4a8", 2, 12400, 384},
+                         WC{"r3d_rad_gemm_nt_q_w4a8_skinny", "w4a8", 16, 24704, 256},
+                         WC{"r3d_rad_gemm_nt_q_w4a8_skinny", "w4a8", 16, 256, 6144},
+                         WC{"r3d_rad_gemm_nt_q_w4a8_skinny", "w4a8", 3, 300, 12288},
+                         WC{"r3d_rad_gemm_nt_q_w4a8_skinny", "w4a8", 16, 143, 20480},
+                         WC{"r3d_rad_gemm_nt_q_w8a8_m16", "w8a8", 16, 143, 640},
+                         WC{"r3d_rad_gemm_nt_q_w8a8_m64", "w8a8", 17, 127, 256},
+                         WC{"r3d_rad_gemm_nt_q_w8a8_m64", "w8a8", 64, 256, 6656},
+                         WC{"r3d_rad_gemm_nt_q_w8a8_m64", "w8a8", 127, 4096, 1024} }) {
+        char what[128];
+        std::snprintf(what, sizeof(what), "gemm_nt_q wa8 %s M %lld N %lld K %lld",
+                      c.dtype, c.M, c.N, c.K);
+        auto fn = (Launch)dlsym(g_h, c.sym);
+        if (!fn) { skip("%s: entry %s not in this build", what, c.sym); continue; }
+        /* the skinny split cases (K 6144/12288/20480) run split by 2 so the reduce path is checked. */
+        { auto zh = (void (*)(int))dlsym(g_h, "r3d_w4a8_skinny_force_split"); if (zh) zh(c.K >= 6144 ? 2 : 0); }
+        const bool w4 = std::strcmp(c.dtype, "w4a8") == 0;
+        const long long G = c.K / 128;
+
+        /* Logical codes and scales on the host. */
+        auto code8 = [&]() {
+            long long v = std::lrint(rnd() * 254.0f);
+            v = v < -127 ? -127 : (v > 127 ? 127 : v);
+            return (int8_t)v;
+        };
+        std::vector<int8_t> a8((size_t)(c.M * c.K));
+        std::vector<float> as((size_t)c.M);
+        std::vector<uint16_t> bs((size_t)(c.N * G));
+        std::vector<int> w((size_t)(c.N * c.K));
+        for (long long m = 0; m < c.M; ++m) {
+            for (long long k = 0; k < c.K; ++k) a8[(size_t)(m * c.K + k)] = code8();
+            as[(size_t)m] = 0.002f + (rnd() + 0.5f) * 0.02f;
+        }
+        for (long long n = 0; n < c.N; ++n) {
+            for (long long k = 0; k < c.K; ++k) {
+                if (w4) {
+                    int v = (int)std::floor(rnd() * 16.0f);
+                    w[(size_t)(n * c.K + k)] = v < -8 ? -8 : (v > 7 ? 7 : v);
+                } else {
+                    int v = (int)std::floor(rnd() * 256.0f);
+                    w[(size_t)(n * c.K + k)] = v < -128 ? -128 : (v > 127 ? 127 : v);
+                }
+            }
+            for (long long g = 0; g < G; ++g)
+                bs[(size_t)(n * G + g)] = f32_to_f16(0.0005f + (rnd() + 0.5f) * 0.004f);
+        }
+
+        /* Device layouts: a in step order (bits 2 and 3 swapped, self-inverse); b row-major
+         * (nibbles for w4a8); one extra guard row of 0x5a5a after y's M rows. */
+        std::vector<int8_t> ad((size_t)(c.M * c.K));
+        for (long long m = 0; m < c.M; ++m)
+            for (long long k = 0; k < c.K; ++k) {
+                const long long sp = k ^ ((((k >> 2) ^ (k >> 3)) & 1) * 12);
+                ad[(size_t)(m * c.K + sp)] = a8[(size_t)(m * c.K + k)];
+            }
+        std::vector<int8_t> bd8;
+        std::vector<uint8_t> bd4;
+        if (w4) {
+            bd4.assign((size_t)(c.N * c.K / 2), 0);
+            for (long long n = 0; n < c.N; ++n)
+                for (long long k = 0; k < c.K; k += 2) {
+                    const uint32_t lo = (uint32_t)w[(size_t)(n * c.K + k)] & 0xFu;
+                    const uint32_t hi = (uint32_t)w[(size_t)(n * c.K + k + 1)] & 0xFu;
+                    bd4[(size_t)(n * c.K / 2 + k / 2)] = (uint8_t)(lo | (hi << 4));
+                }
+        } else {
+            bd8.resize((size_t)(c.N * c.K));
+            for (long long n = 0; n < c.N; ++n)
+                for (long long k = 0; k < c.K; ++k)
+                    bd8[(size_t)(n * c.K + k)] = (int8_t)w[(size_t)(n * c.K + k)];
+        }
+        const uint16_t kYGuard = 0x5a5au;
+        std::vector<uint16_t> y0((size_t)((c.M + 1) * c.N), kYGuard);
+
+        Dev dv;
+        void* yd = dv.put_vec(y0);
+        if (!yd) { fail("%s: no device memory for y", what); continue; }
+        RadTensor tb = w4 ? dense(dv.put_vec(bd4), RAD_I4, c.N, c.K)
+                          : dense(dv.put_vec(bd8), RAD_I8, c.N, c.K);
+        RadTensor t[7] = { dense(dv.put_vec(ad), RAD_I8, c.M, c.K),
+                           dense(dv.put_vec(as), RAD_F32, c.M, 1),
+                           tb,
+                           dense(dv.put_vec(bs), RAD_F16, c.N, G),
+                           dense(yd, RAD_BF16, c.M, c.N),
+                           RadTensor{}, RadTensor{} };
+        std::vector<RadParam> p = { pi("M", c.M), pi("N", c.N), pi("K", c.K), pi("group", 128),
+                                    ps("dtype", c.dtype) };
+        const int rc = launch_sync(fn, t, 7, p);
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        auto yg = StDevScope::get_vec<uint16_t>(yd, y0.size());
+        long long guard = 0;
+        for (long long i = 0; i < c.N; ++i)
+            if (yg[(size_t)(c.M * c.N + i)] != kYGuard) ++guard;
+
+        long long bad = 0, bm = -1, bn = -1;
+        uint16_t bgot = 0, bwant = 0;
+        for (long long m = 0; m < c.M; ++m) {
+            for (long long n = 0; n < c.N; ++n) {
+                float acc = 0.0f, absacc = 0.0f;
+                for (long long g = 0; g < G; ++g) {
+                    int32_t sub = 0;
+                    for (long long k = g * 128; k < (g + 1) * 128; ++k)
+                        sub += (int32_t)a8[(size_t)(m * c.K + k)] *
+                               (int32_t)w[(size_t)(n * c.K + k)];
+                    volatile float u = (float)sub * as[(size_t)m];
+                    volatile float q = u * f16_to_f32(bs[(size_t)(n * G + g)]);
+                    volatile float s = acc + q;
+                    acc = s;
+                    absacc += std::fabs((float)q);
+                }
+                const uint16_t want = f32_to_bf16(acc);
+                const uint16_t got = yg[(size_t)(m * c.N + n)];
+                const bool off = std::fabs(bf16_to_f32(got) - acc) > absacc * (1.0f / 256.0f);
+                if (off) { if (!bad) { bm = m; bn = n; bgot = got; bwant = want; } ++bad; }
+            }
+        }
+        if (bad || guard)
+            fail("%s: %lld of %lld outputs off (first at m %lld n %lld: 0x%04x want 0x%04x), "
+                 "%lld guard words written", what, bad, c.M * c.N, bm, bn, bgot, bwant, guard);
+        else
+            ok("%s: %lld outputs within 2^-8 of the sum of |group products|", what, c.M * c.N);
+    }
+    { auto zh = (void (*)(int))dlsym(g_h, "r3d_w4a8_skinny_force_split"); if (zh) zh(0); }
+#endif
+}
+
+static void check_w8a8_split_bitexact() {
+#ifndef RAD_HAVE_HIP
+    return;
+#else
+    using namespace moenum;
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_gemm_nt_q_w8a8_m16");
+    if (!fn) { skip("r3d_rad_gemm_nt_q_w8a8_m16 is not in this plugin"); return; }
+    auto splitHook = (void (*)(int))dlsym(g_h, "r3d_inta8_set_split");
+    if (!splitHook) { skip("r3d_inta8_set_split is not in this plugin"); return; }
+    std::printf("== w8a8 ordered split-K bit-exactness\n");
+    hipStream_t hs = nullptr;
+    (void)hipStreamCreate(&hs);
+    struct Shape { long long N, K; };
+    const Shape shapes[] = { {256, 6656}, {264, 640} };
+    for (const Shape& sh : shapes) {
+        const long long N = sh.N, K = sh.K, G = K / 128;
+        const long long mlist[] = {1, 2, 3, 5, 8, 9, 12, 16};
+        for (long long M : mlist) {
+            if (N == 264 && M != 16) continue;
+            StLcg32 rng((uint32_t)(0x1234u + N * 7 + K * 3 + M));
+            std::vector<int8_t> ah((size_t)(M * K));
+            for (int8_t& x : ah) x = (int8_t)rng.next_u8();
+            std::vector<float> ash((size_t)M);
+            for (float& x : ash)
+                x = 0.001f + ((float)(rng.next_u32() >> 8) / 16777216.0f) * 0.019f;
+            std::vector<int8_t> bh((size_t)(N * K));
+            for (int8_t& x : bh) x = (int8_t)rng.next_u8();
+            std::vector<uint16_t> bsh((size_t)(N * G));
+            for (uint16_t& x : bsh) {
+                const float s = 0.0005f + ((float)(rng.next_u32() >> 8) / 16777216.0f) * 0.0015f;
+                x = f32_to_f16(s);
+            }
+            StDevBuf a, as, b, bs, y;
+            a.put_vec(ah);
+            as.put_vec(ash);
+            b.put_vec(bh);
+            bs.put_vec(bsh);
+            y.alloc((size_t)(M * N * 2), false);
+
+            RadTensor t[7] = { dense(a.p, RAD_I8, M, K),
+                               dense(as.p, RAD_F32, M, 1),
+                               dense(b.p, RAD_I8, N, K),
+                               dense(bs.p, RAD_F16, N, G),
+                               dense(y.p, RAD_BF16, M, N),
+                               RadTensor{}, RadTensor{} };
+            std::vector<RadParam> p = { pi("M", M), pi("N", N), pi("K", K), pi("group", 128),
+                                        ps("dtype", "w8a8") };
+            std::vector<uint16_t> y0((size_t)(M * N)), y1((size_t)(M * N));
+            splitHook(0);
+            int rc = launch_nosync(fn, t, 7, p, nullptr, 0, (RadStream)hs);
+            if (rc != 0) { fail("w8a8 split N %lld K %lld M %lld: unsplit launch returned %d", N, K, M, rc); continue; }
+            (void)hipStreamSynchronize(hs);
+            y.get_into(y0);
+            splitHook(1);
+            rc = launch_nosync(fn, t, 7, p, nullptr, 0, (RadStream)hs);
+            if (rc != 0) { fail("w8a8 split N %lld K %lld M %lld: split launch returned %d", N, K, M, rc); continue; }
+            (void)hipStreamSynchronize(hs);
+            y.get_into(y1);
+            long long d = -1;
+            for (size_t i = 0; i < y0.size(); ++i)
+                if (y0[i] != y1[i]) { d = (long long)i; break; }
+            if (d < 0)
+                ok("w8a8 split bit-exact N %lld K %lld M %lld: %zu outputs", N, K, M, y0.size());
+            else
+                fail("w8a8 split N %lld K %lld M %lld: first diff at m %lld n %lld: 0x%04x vs 0x%04x",
+                     N, K, M, d / N, d % N, y0[(size_t)d], y1[(size_t)d]);
+        }
+    }
+    splitHook(1);
+    hipStreamDestroy(hs);
+#endif
+}
+
 /* ---- a plain weight the host cannot read -------------------------------------------------------
  * The engine maps weights through its own pool (core/device/aql.cpp), and on an integrated GPU (a
  * Radeon 860M) the host cannot read those pages, where hipMalloc's can be. Until 2026-11-18
@@ -8944,6 +13388,67 @@ static void run_gemm_bf16_case(moenum::Launch fn, StLcg32& rng, long long M, lon
     compare(label, ref, y, 2e-3);
 }
 #endif
+
+/* DSpark hands gemm_nt a row-pitched BF16 query/result view. The halo m16 row must honour both
+ * pitches, and must not touch the padding rows/columns. */
+static void check_gemm_m16_pitched() {
+    std::printf("== gemm_nt_bf16_m16_halo, row-pitched operands\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    const RadKernelInfo* rk = find_row_any("gemm_nt_bf16_m16_halo");
+    if (!rk || !rk->launch) { fail("gemm_nt_bf16_m16_halo is missing"); return; }
+    const long long M = 5, N = 1024, K = 4096, lda = K + 256, ldc = N + 128;
+    StLcg32 rng(0x6D16A5u);
+    std::vector<uint16_t> a((size_t)(M * lda), 0x7fc0u), w((size_t)(N * K));
+    std::vector<uint16_t> y((size_t)(M * ldc), 0x7fc0u);
+    for (long long m = 0; m < M; ++m)
+        for (long long k = 0; k < K; ++k) a[(size_t)(m * lda + k)] = rng.next_bf16(2.0f);
+    for (auto& v : w) v = rng.next_bf16(1.0f);
+    StDevScope dv;
+    void* da = dv.put_vec(a);
+    void* dw = dv.put_vec(w);
+    void* dy = dv.put_vec(y);
+    if (!da || !dw || !dy) { fail("gemm_nt_bf16_m16_halo pitched: allocation failed"); return; }
+    RadTensor ta = st_tensor(da, RAD_BF16, { M, K });
+    RadTensor tw = st_tensor(dw, RAD_BF16, { N, K });
+    RadTensor ty = st_tensor(dy, RAD_BF16, { M, N });
+    ta.stride[0] = lda;
+    ty.stride[0] = ldc;
+    const RadTensor ts[3] = { ta, tw, ty };
+    const RadParam ps[] = { st_pi("M", M), st_pi("N", N), st_pi("K", K),
+                            st_ps("dtype", "bf16") };
+    RadArgs args{};
+    args.t = ts; args.n_t = 3; args.p = ps; args.n_p = 4; args.world_size = 1;
+    const int rc = rk->launch(&args, nullptr);
+    if (rc != RAD_OK || hipDeviceSynchronize() != hipSuccess) {
+        fail("gemm_nt_bf16_m16_halo pitched: launch returned %d", rc);
+        return;
+    }
+    const std::vector<uint16_t> got = StDevScope::get_vec<uint16_t>(dy, y.size());
+    std::vector<double> ref((size_t)(M * N));
+    for (long long m = 0; m < M; ++m)
+        for (long long n = 0; n < N; ++n) {
+            double s = 0.0;
+            for (long long k = 0; k < K; ++k)
+                s += (double)bf16_to_f32(a[(size_t)(m * lda + k)]) *
+                     bf16_to_f32(w[(size_t)(n * K + k)]);
+            ref[(size_t)(m * N + n)] = s;
+        }
+    std::vector<uint16_t> out((size_t)(M * N));
+    for (long long m = 0; m < M; ++m)
+        for (long long n = 0; n < N; ++n) out[(size_t)(m * N + n)] = got[(size_t)(m * ldc + n)];
+    moenum::compare("gemm_nt_bf16_m16_halo pitched M 5 N 1024 K 4096", ref, out, 2e-3);
+    long long touched = 0;
+    for (long long m = 0; m < M; ++m)
+        for (long long n = N; n < ldc; ++n) touched += got[(size_t)(m * ldc + n)] != 0x7fc0u;
+    if (touched) fail("gemm_nt_bf16_m16_halo pitched: %lld output padding entries were touched",
+                      (long long)touched);
+    else ok("gemm_nt_bf16_m16_halo pitched: output padding untouched");
+#endif
+}
 
 static void check_gemm_device_weight() {
     std::printf("== gemm_nt_bf16_tiled, a plain weight the host cannot read\n");
@@ -9175,6 +13680,781 @@ static void check_w2a8_halo_numerics() {
 #endif
 }
 
+/* ---- gemm_nt_q w8a8 / w4a8 at decode heights, by value against libref -------------------------
+ * Gemma-4's MTP drafter issues gemm_nt_q {N=1024 K=5632 group=128 dtype=w8a8} at M=1: K = 44*128
+ * satisfies the row's K % 128 band, but the dispatcher's chunk 2048 / mt_for(M) does not divide it
+ * (2048 at M=1, 1024 at M=2), and the kernel refused at issue -- the band-coverage gap the
+ * dispatchers' MT=16 fallback closes: the finest tile's chunk is the 128 group, which divides every
+ * K the band admits, and staging zero-fills rows r >= M while the store masks m < M, so MT = 16
+ * serves any M <= 16 as-is. The exact failing geometry runs here at M=1 and M=2 over both grids,
+ * against libref's gemm_nt_q on the same operands; M=4 at the same K is the control, where mt_for's
+ * chunk (512) divides and the fallback must not fire. The device's output is bf16 and the oracle's
+ * f32, so the sums differ only by the store's rounding: 3e-3 relative L2 leaves room for it and
+ * still separates a misplaced scale, group or row. */
+#ifdef RAD_HAVE_HIP
+/* One gemm_nt_q w8a8/w4a8 case by value against libref: the operands drawn from `seed` in the
+ * container's stored forms, `fn` and the reference run on the same bytes, rel_l2 <= 3e-3. */
+struct Inta8Case { long long M, N, K; uint32_t seed; bool w4; const char* what; };
+static void run_inta8_case(moenum::Launch fn, const RefOpGuard& ref, const Inta8Case& cs) {
+    using namespace moenum;
+    const long long M = cs.M, N = cs.N, K = cs.K;
+    const long long kb = K / 128;
+    const char* what = cs.what;
+
+    /* The operands in the container's stored forms: a in the step order (any draw -- libref
+     * and the kernel un-permute the same map), one f32 activation scale a row, the codes
+     * (two an I4 byte, the first in the low nibble), one f16 scale a (row, 128 of K). */
+    StLcg32 rng(cs.seed);
+    std::vector<int8_t> ha((size_t)(M * K));
+    for (auto& x : ha) x = (int8_t)((int)rng.next_u32() % 255 - 127);
+    std::vector<float> has((size_t)M);
+    for (auto& x : has) x = 0.05f + 0.9f * ((float)(rng.next_u32() >> 8) / 16777216.0f);
+    std::vector<uint8_t> hb;
+    if (cs.w4) {
+        hb.resize((size_t)(N * K / 2));
+        for (size_t j = 0; j < hb.size(); ++j) {
+            const int c0 = (int)(rng.next_hi24() % 15u) - 7;
+            const int c1 = (int)(rng.next_hi24() % 15u) - 7;
+            hb[j] = (uint8_t)(((uint32_t)c0 & 0xFu) | (((uint32_t)c1 & 0xFu) << 4));
+        }
+    } else {
+        hb.resize((size_t)(N * K));
+        for (auto& x : hb) x = (uint8_t)((int)rng.next_u32() % 255 - 127);
+    }
+    std::vector<uint16_t> hbs((size_t)(N * kb));
+    for (auto& x : hbs) x = f32_to_f16(rng.next_sym(1.0f));
+
+    std::vector<float> yref((size_t)(M * N), -1.0f);
+    const RadTensor rt[7] = {
+        dense(ha.data(), RAD_I8, M, K), dense(has.data(), RAD_F32, M, 1),
+        dense(hb.data(), cs.w4 ? RAD_I4 : RAD_I8, N, K), dense(hbs.data(), RAD_F16, N, kb),
+        dense(yref.data(), RAD_F32, M, N), RadTensor{}, RadTensor{}
+    };
+    const std::vector<RadParam> rp = { pi("M", M), pi("N", N), pi("K", K), pi("group", 128),
+                                       ps("dtype", cs.w4 ? "w4a8" : "w8a8") };
+    const int rrc = launch_nosync(ref.rk->launch, rt, 7, rp);
+    if (rrc != RAD_OK) { fail("%s: the reference returned %d", what, rrc); return; }
+
+    Dev dv;
+    std::vector<uint8_t> nanf((size_t)(M * N) * 2, 0xff);
+    void* da  = dv.put_vec(ha);
+    void* das = dv.put_vec(has);
+    void* db  = dv.put_vec(hb);
+    void* dbs = dv.put_vec(hbs);
+    void* dy  = dv.put_vec(nanf);
+    if (!da || !das || !db || !dbs || !dy) { fail("%s: hipMalloc failed", what); return; }
+    const RadTensor yt[7] = {
+        dense(da, RAD_I8, M, K), dense(das, RAD_F32, M, 1),
+        dense(db, cs.w4 ? RAD_I4 : RAD_I8, N, K), dense(dbs, RAD_F16, N, kb),
+        dense(dy, RAD_BF16, M, N), RadTensor{}, RadTensor{}
+    };
+    const int rc = launch_nosync(fn, yt, 7, rp);
+    const hipError_t le = hipGetLastError();
+    const int sync = (int)hipDeviceSynchronize();
+    if (rc != RAD_OK || le != hipSuccess || sync != hipSuccess) {
+        fail("%s: the launch returned %d (last error %d, sync %d)", what, rc, (int)le, sync);
+        return;
+    }
+    std::vector<uint16_t> y((size_t)(M * N));
+    if (hipMemcpy(y.data(), dy, y.size() * 2, hipMemcpyDeviceToHost) != hipSuccess) {
+        fail("%s: copying y back failed", what); return;
+    }
+    double num = 0, den = 0, worst = 0;
+    long long nan = 0;
+    for (size_t i = 0; i < y.size(); ++i) {
+        const double v = bf16_to_f32(y[i]), r = (double)yref[i];
+        if (v != v || r != r) { ++nan; continue; }
+        const double d = v - r;
+        num += d * d; den += r * r; worst = std::max(worst, std::fabs(d));
+    }
+    const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    if (!nan && rel <= 3e-3)
+        ok("%s: rel_l2 %.2e over %lld outputs (worst |d| %.3g)", what, rel,
+           (long long)y.size(), worst);
+    else
+        fail("%s: rel_l2 %.2e, %lld NaN (of %lld), worst |d| %.3g", what, rel, nan,
+             (long long)y.size(), worst);
+}
+#endif
+
+static void check_inta8_m16_numerics() {
+    std::printf("== gemm_nt_q w8a8/w4a8 m16, by value against libref\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the inta8 m16 rows are not run");
+#else
+    using namespace moenum;
+    auto fn8 = (Launch)dlsym(g_h, "r3d_rad_gemm_nt_q_w8a8_m16");
+    auto fn4 = (Launch)dlsym(g_h, "r3d_rad_gemm_nt_q_w4a8_m16");
+    if (!fn8 || !fn4) { fail("the w8a8/w4a8 m16 launches are missing (%p, %p)", (void*)fn8, (void*)fn4); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    RefOpGuard ref;
+    if (!ref.open("gemm_nt_q")) return;
+
+    const Inta8Case cases[] = {
+        { 1, 1024, 5632, 0x1A8001u, false, "w8a8, the MTP drafter's geometry, M 1 N 1024 K 5632" },
+        { 2, 1024, 5632, 0x1A8002u, false, "w8a8, the MTP drafter's geometry, M 2 N 1024 K 5632" },
+        { 4, 1024, 5632, 0x1A8004u, false, "w8a8 control, M 4 N 1024 K 5632 (mt_for's chunk divides)" },
+        { 1, 1024, 5632, 0x2A8001u, true,  "w4a8 twin, M 1 N 1024 K 5632" },
+        { 2, 1024, 5632, 0x2A8002u, true,  "w4a8 twin, M 2 N 1024 K 5632" },
+        { 4, 1024, 5632, 0x2A8004u, true,  "w4a8 twin control, M 4 N 1024 K 5632" },
+    };
+    for (const auto& cs : cases) run_inta8_case(cs.w4 ? fn4 : fn8, ref, cs);
+#endif
+}
+
+/* ---- gemm_w4a8_prefill / gemm_w8a8_tiled (libhalo's wa8 tiled kernel), by value against libref --
+ * The kernel reads libr3d's stored form -- row-major codes and the plain f16 scale plane, the m16
+ * rows' -- and builds libhalo's fragment order in LDS; the activation's step order is undone on the
+ * way in. Gemma 4 31B's K = 5376 = 42*128 is not a multiple of the 2048-wide chunks other rows
+ * use; M 17 is the band's first height and ragged against every BM, 129 and 300 are ragged at
+ * larger tiles; N 1024 is a multiple of every variant's BN (256 at most). Both launches run at
+ * every M, though the table gives w8a8 to the m16/m64 rows below 128. */
+static void check_wa8_tiled_numerics() {
+    std::printf("== gemm_w4a8_prefill / gemm_w8a8_tiled, by value against libref\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the wa8 tiled rows are not run");
+#else
+    using namespace moenum;
+    auto fn4 = (Launch)dlsym(g_h, "r3dh_rad_gemm_w4a8_prefill");
+    auto fn8 = (Launch)dlsym(g_h, "r3dh_rad_gemm_w8a8_tiled");
+    if (!fn8 || !fn4) { fail("the wa8 tiled launches are missing (%p, %p)", (void*)fn4, (void*)fn8); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    RefOpGuard ref;
+    if (!ref.open("gemm_nt_q")) return;
+    const Inta8Case cases[] = {
+        {  17, 1024, 5376, 0x3A8011u, true,  "w4a8 prefill, M 17 N 1024 K 5376" },
+        {  64, 1024, 5376, 0x3A8040u, true,  "w4a8 prefill, M 64 N 1024 K 5376" },
+        { 129, 1024, 5376, 0x3A8081u, true,  "w4a8 prefill, M 129 N 1024 K 5376" },
+        { 256, 1024, 5376, 0x3A8100u, true,  "w4a8 prefill, M 256 N 1024 K 5376" },
+        { 300, 1024, 5376, 0x3A812Cu, true,  "w4a8 prefill, M 300 N 1024 K 5376" },
+        {  17, 1024, 5376, 0x4A8011u, false, "w8a8 tiled, M 17 N 1024 K 5376" },
+        {  64, 1024, 5376, 0x4A8040u, false, "w8a8 tiled, M 64 N 1024 K 5376" },
+        { 129, 1024, 5376, 0x4A8081u, false, "w8a8 tiled, M 129 N 1024 K 5376" },
+        { 256, 1024, 5376, 0x4A8100u, false, "w8a8 tiled, M 256 N 1024 K 5376" },
+        { 300, 1024, 5376, 0x4A812Cu, false, "w8a8 tiled, M 300 N 1024 K 5376" },
+    };
+    for (const auto& cs : cases) run_inta8_case(cs.w4 ? fn4 : fn8, ref, cs);
+#endif
+}
+
+/* ---- gemm_bf16x12_nt_m16/_m64/_tiled, by value against the bf16 GEMM rows --------------------
+ *
+ * libquant's bf16x12 keeps a bf16 weight losslessly in four planes (lq_bf16x12.cpp), and the rows'
+ * layout hook arranges them for the kernel (r3dh_bf16x12_layout.cpp, natural k order: gfx11's
+ * fragment is a lane's whole 16-wide k run, r3dh_wmma.h, so natural order is this part's fragment
+ * order). The planes here are written from the format as libquant states it and the stored form
+ * comes from the row's own hooks, so a wrong idea of the format on any side shows as a failed round
+ * trip or unequal bytes (libr4d's x12 section, at the rows' shapes):
+ *   - on the host: the planes decode to the weight; the stored form, read in the order the kernel's
+ *     header states, is the weight; the row's inverse gives the planes back
+ *   - C byte for byte against gemm_nt_bf16_m64_halo at each point of the row's tuning space run
+ *     (wv, sk, mb, form), M 1 to 64 (1 to 16 for _m16); the plain row runs at each point's wv, sk
+ *     and mb, and the decode is lossless, so the bytes are the plain row's
+ *   - the prefill row: C byte for byte against gemm_bf16x12_nt_m64 at the same split (the unpack
+ *     is exact) and against gemm_nt_bf16_tiled_halo over the decoded weight at the same split
+ * A weight with a raw block rides the escape table; the synthetic weights keep every value finite
+ * (exponent fields 100..140), so the comparisons are over finite outputs. */
+
+static unsigned x12_exp(uint16_t v) { return (v >> 7) & 0xFFu; }
+
+/* libquant's planes of an N x K bf16 weight: codes, d, e and an escape table of `cap` rows (0: one
+ * a raw block, at least one). `raw` gets how many blocks are raw; with more than `cap` the planes
+ * are empty (no encoding). */
+static Planes x12_canon(const std::vector<uint16_t>& w, int64_t N, int64_t K, int64_t cap,
+                        int64_t* raw) {
+    const int64_t nb = K / 32;
+    std::vector<uint8_t> top((size_t)(N * nb));      /* E, or 0xFF for a raw block */
+    int64_t n = 0;
+    for (int64_t r = 0; r < N; ++r)
+        for (int64_t b = 0; b < nb; ++b) {
+            unsigned hi = 0, lo = 255;
+            for (int i = 0; i < 32; ++i) {
+                const unsigned ex = x12_exp(w[(size_t)(r * K + b * 32 + i)]);
+                hi = std::max(hi, ex);
+                lo = std::min(lo, ex);
+            }
+            const bool is_raw = hi == 0xFFu || hi - lo > 15;
+            top[(size_t)(r * nb + b)] = (uint8_t)(is_raw ? 0xFFu : hi);
+            n += is_raw;
+        }
+    *raw = n;
+    Planes p;
+    if (cap <= 0) cap = std::max<int64_t>(n, 1);
+    if (n > cap) return p;
+    rad_enc_clear(&p.enc);
+    rad_enc_copy_str(p.enc.scheme, "bf16x12");
+    rad_enc_add_plane(&p.enc, "codes", RAD_U8, 1, 1);
+    rad_enc_add_plane(&p.enc, "d", RAD_U4, 1, 1);
+    rad_enc_add_plane(&p.enc, "e", RAD_U8, 1, 32);
+    rad_enc_add_table(&p.enc, "esc", RAD_BF16, cap, 32);
+    p.size(N, K);
+    uint32_t idx = 0;
+    for (int64_t r = 0; r < N; ++r)
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint16_t* x = &w[(size_t)(r * K + b * 32)];
+            uint8_t* c = &p.data[0][(size_t)(r * K + b * 32)];
+            uint8_t* d = &p.data[1][(size_t)(r * (K / 2) + b * 16)];
+            const unsigned E = top[(size_t)(r * nb + b)];
+            p.data[2][(size_t)(r * nb + b)] = (uint8_t)E;
+            if (E == 0xFFu) {
+                std::memcpy(d, &idx, 4);
+                std::memcpy(&p.data[3][(size_t)idx * 64], x, 64);
+                ++idx;
+                continue;
+            }
+            for (int i = 0; i < 32; ++i) {
+                c[i] = (uint8_t)((x[i] >> 15) << 7 | (x[i] & 0x7Fu));
+                d[i / 2] = (uint8_t)(d[i / 2] | (E - x12_exp(x[i])) << (4 * (i & 1)));
+            }
+        }
+    return p;
+}
+
+/* The planes back to bf16, as libquant's decode hook reads them. */
+static std::vector<uint16_t> x12_decode(const Planes& p, int64_t N, int64_t K) {
+    const int64_t nb = K / 32;
+    std::vector<uint16_t> out((size_t)(N * K), 0);
+    for (int64_t r = 0; r < N; ++r)
+        for (int64_t b = 0; b < nb; ++b) {
+            const unsigned E = p.data[2][(size_t)(r * nb + b)];
+            const uint8_t* c = &p.data[0][(size_t)(r * K + b * 32)];
+            const uint8_t* d = &p.data[1][(size_t)(r * (K / 2) + b * 16)];
+            uint16_t* o = &out[(size_t)(r * K + b * 32)];
+            if (E == 0xFFu) {
+                uint32_t idx;
+                std::memcpy(&idx, d, 4);
+                if ((int64_t)idx < p.rows[3]) std::memcpy(o, &p.data[3][(size_t)idx * 64], 64);
+                continue;
+            }
+            for (int i = 0; i < 32; ++i) {
+                const unsigned off = (d[i / 2] >> (4 * (i & 1))) & 0xFu;
+                o[i] = (uint16_t)((c[i] >> 7) << 15 | ((E - off) & 0xFFu) << 7 | (c[i] & 0x7Fu));
+            }
+        }
+    return out;
+}
+
+/* A stored form read back as the kernel reads it (r3dh_gemm_bf16x12_nt_m64.hip's header): the
+ * regions in natural k order, a raw block's table row by the index in its first D dword. */
+static std::vector<uint16_t> x12_read_stored(const std::vector<uint8_t>& s, int64_t N, int64_t K) {
+    const int64_t nb = K / 32;
+    const R3dhX12Regions g = r3dh_x12_regions(N, K, 0);
+    std::vector<uint16_t> out((size_t)(N * K), 0);
+    if ((int64_t)s.size() < g.esc) return out;
+    const int64_t rows = ((int64_t)s.size() - g.esc) / 64;
+    for (int64_t r = 0; r < N; ++r)
+        for (int64_t b = 0; b < nb; ++b) {
+            const unsigned E = s[(size_t)(g.e + r * nb + b)];
+            const uint8_t* sm = &s[(size_t)(g.sm + r * K + b * 32)];
+            const uint8_t* d = &s[(size_t)(g.d + r * (K / 2) + b * 16)];
+            uint16_t* o = &out[(size_t)(r * K + b * 32)];
+            if (E == 0xFFu) {
+                uint32_t idx;
+                std::memcpy(&idx, d, 4);
+                if ((int64_t)idx < rows) std::memcpy(o, &s[(size_t)(g.esc + idx * 64)], 64);
+                continue;
+            }
+            for (int i = 0; i < 32; ++i) {
+                const unsigned off = (d[i / 2] >> (4 * (i & 1))) & 0xFu;
+                o[i] = (uint16_t)((sm[i] >> 7) << 15 | ((E - off) & 0xFFu) << 7 | (sm[i] & 0x7Fu));
+            }
+        }
+    return out;
+}
+
+static void check_bf16x12_numerics() {
+    std::printf("== gemm_bf16x12 against the bf16 GEMM rows, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the bf16x12 rows are not run");
+#else
+    using namespace moenum;
+    const RadKernelInfo *xk16 = nullptr, *xk64 = nullptr, *xkt = nullptr, *mk = nullptr,
+                       *tk = nullptr;
+    for (int i = 0; i < rows(); ++i) {
+        const RadKernelInfo* r = row_at(i);
+        if (!r || !r->name) continue;
+        if      (!std::strcmp(r->name, "gemm_bf16x12_nt_m16"))    xk16 = r;
+        else if (!std::strcmp(r->name, "gemm_bf16x12_nt_m64"))    xk64 = r;
+        else if (!std::strcmp(r->name, "gemm_bf16x12_nt_tiled"))  xkt = r;
+        else if (!std::strcmp(r->name, "gemm_nt_bf16_m64_halo"))  mk = r;
+        else if (!std::strcmp(r->name, "gemm_nt_bf16_tiled_halo")) tk = r;
+    }
+    if (!xk16 || !xk64 || !xkt || !mk || !tk) {
+        fail("a bf16x12 row or its bf16 references is missing");
+        return;
+    }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+
+    /* Finite bf16 values: exponents 100..140, no inf, NaN or subnormal. */
+    uint32_t seed = 0x1234567u;
+    auto rand_bf16 = [&seed]() {
+        seed = seed * 1664525u + 1013904223u;
+        const uint32_t sign = (seed >> 31) << 15;
+        const uint32_t exp = 100u + (seed >> 24) % 41u;
+        const uint32_t man = (seed >> 8) & 0x7Fu;
+        return (uint16_t)(sign | exp << 7 | man);
+    };
+    auto make_w = [&](long long N, long long K, long long* raw_out) {
+        std::vector<uint16_t> w((size_t)(N * K));
+        for (auto& v : w) v = rand_bf16();
+        /* One forced raw block, finite: 1.0 (exponent 127) against 65536.0 (exponent 143), a span
+         * above 15, so the block rides the escape table. */
+        {
+            uint16_t* x = &w[(size_t)(1 * K + 1 * 32)];
+            x[0] = 0x3F80u;
+            x[1] = 0x4780u;
+        }
+        int64_t raw = 0;
+        Planes p = x12_canon(w, N, K, 0, &raw);
+        *raw_out = raw;
+        return std::make_tuple(std::move(p), std::move(w));
+    };
+
+    /* The packed row against the plain one at one point of the tuning space. */
+    auto run_pair = [&](const RadKernelInfo* xk, long long M, long long N, long long K,
+                        const std::vector<uint16_t>& a_bits, const std::vector<uint8_t>& sbytes,
+                        const std::vector<uint16_t>& w_bits, int wv, int sk, int mb, int form,
+                        const char* what) {
+        Dev dv;
+        void *da = dv.put_vec(a_bits), *dw = dv.put_vec(w_bits), *ds = dv.put_vec(sbytes);
+        std::vector<uint16_t> nan((size_t)(M * N), 0x7FC0u);
+        void *dy = dv.put_vec(nan), *dyr = dv.put_vec(nan);
+        if (!da || !dw || !ds || !dy || !dyr) { fail("%s: hipMalloc failed", what); return; }
+        const RadTensor xt[3] = { dense(da, RAD_BF16, M, K), dense(ds, R3DH_DT_BF16X12, N, K),
+                                  dense(dy, RAD_BF16, M, N) };
+        const std::vector<RadParam> xp = { pi("M", M), pi("N", N), pi("K", K),
+                                           ps("dtype", "bf16x12"), pi("wv", wv), pi("sk", sk),
+                                           pi("mb", mb), pi("form", form) };
+        const int rc = launch_nosync((Launch)xk->launch, xt, 3, xp);
+        const hipError_t le = hipGetLastError();
+        const int sync = (int)hipDeviceSynchronize();
+        if (rc != RAD_OK || le != hipSuccess || sync != hipSuccess) {
+            fail("%s: the packed launch returned %d (last error %d, sync %d)", what, rc, (int)le,
+                 sync);
+            return;
+        }
+        const RadTensor rt[3] = { dense(da, RAD_BF16, M, K), dense(dw, RAD_BF16, N, K),
+                                  dense(dyr, RAD_BF16, M, N) };
+        const std::vector<RadParam> rp = { pi("M", M), pi("N", N), pi("K", K), ps("dtype", "bf16"),
+                                           pi("wv", wv), pi("sk", sk), pi("mb", mb) };
+        const int rc2 = launch_nosync((Launch)mk->launch, rt, 3, rp);
+        const int sync2 = (int)hipDeviceSynchronize();
+        if (rc2 != RAD_OK || sync2 != hipSuccess) {
+            fail("%s: the reference launch returned %d (sync %d)", what, rc2, sync2);
+            return;
+        }
+        std::vector<uint16_t> y = Dev::get_vec<uint16_t>(dy, (size_t)(M * N)),
+                        yr = Dev::get_vec<uint16_t>(dyr, (size_t)(M * N));
+        long long d = 0;
+        for (size_t i = 0; i < y.size(); ++i) if (y[i] != yr[i]) ++d;
+        if (!d) ok("%s: byte-identical to the reference over %lld outputs", what, M * N);
+        else fail("%s: %lld of %lld outputs differ from the reference", what, d, M * N);
+    };
+
+    const struct { long long M, N, K; const char* what; } cases[] = {
+        { 8, 256, 512, "the decode band, M 8 N 256 K 512" },
+        { 16, 64, 256, "the m16 band's edge, M 16 N 64 K 256" },
+    };
+    for (const auto& cs : cases) {
+        const long long M = cs.M, N = cs.N, K = cs.K;
+        char what[160];
+        std::snprintf(what, sizeof what, "gemm_bf16x12, %s", cs.what);
+        long long raw = 0;
+        auto [planes, w] = make_w(N, K, &raw);
+        if (planes.data.empty()) { fail("%s: the weight has no encoding", what); continue; }
+        std::printf("   %s: %lld raw blocks of %lld\n", what, raw, N * (K / 32));
+
+        /* The host round trips: the planes, the stored form as the kernel reads it, the inverse. */
+        std::vector<uint16_t> dec = x12_decode(planes, N, K);
+        if (dec != w) { fail("%s: the planes do not decode to the weight", what); continue; }
+        const std::vector<RadParam> lp = { pi("N", N), pi("K", K), ps("dtype", "bf16x12") };
+        std::vector<uint8_t> sbytes;
+        RadLayout lay;
+        const int src = stored(xk64, lp, 1, planes, { "codes", "d", "e", "esc" }, &sbytes, &lay);
+        if (src != RAD_OK) { fail("%s: the relayout returned %d", what, src); continue; }
+        std::vector<uint16_t> rd = x12_read_stored(sbytes, N, K);
+        if (rd != w) { fail("%s: the stored form, read as the kernel reads it, is not the weight",
+                            what); continue; }
+        std::string why;
+        if (!restores(xk64, lp, 1, planes, { "codes", "d", "e", "esc" }, sbytes, &why))
+            fail("%s: the row's inverse: %s", what, why.c_str());
+
+        std::vector<uint16_t> a_bits((size_t)(M * K));
+        for (auto& v : a_bits) v = rand_bf16();
+        const struct { int wv, sk, mb, form; } pts[] = { { 1, 1, 1, 0 }, { 1, 4, 1, 2 },
+                                                         { 2, 2, 1, 1 }, { 1, 8, 1, 0 } };
+        for (const auto& pt : pts) {
+            char pw[200];
+            std::snprintf(pw, sizeof pw, "%s, wv %d sk %d mb %d form %d", what, pt.wv, pt.sk,
+                          pt.mb, pt.form);
+            run_pair(xk64, M, N, K, a_bits, sbytes, w, pt.wv, pt.sk, pt.mb, pt.form, pw);
+        }
+        if (M <= 16) {
+            char pw[200];
+            std::snprintf(pw, sizeof pw, "%s, the m16 row, wv 1 sk 1 mb 1 form 0", what);
+            run_pair(xk16, M, N, K, a_bits, sbytes, w, 1, 1, 1, 0, pw);
+        }
+    }
+
+    /* The prefill row: M 128 N 128 K 128, its weight unpacked into the op's scratch. */
+    {
+        const long long M = 128, N = 128, K = 128;
+        const char* what = "gemm_bf16x12_nt_tiled, the prefill band, M 128 N 128 K 128";
+        long long raw = 0;
+        auto [planes, w] = make_w(N, K, &raw);
+        if (planes.data.empty()) { fail("%s: the weight has no encoding", what); return; }
+        std::vector<uint16_t> dec = x12_decode(planes, N, K);
+        if (dec != w) { fail("%s: the planes do not decode to the weight", what); return; }
+        const std::vector<RadParam> lp = { pi("N", N), pi("K", K), ps("dtype", "bf16x12") };
+        std::vector<uint8_t> sbytes;
+        const int src = stored(xkt, lp, 1, planes, { "codes", "d", "e", "esc" }, &sbytes, nullptr);
+        if (src != RAD_OK) { fail("%s: the relayout returned %d", what, src); return; }
+        std::vector<uint16_t> rd = x12_read_stored(sbytes, N, K);
+        if (rd != w) { fail("%s: the stored form is not the weight", what); return; }
+
+        std::vector<uint16_t> a_bits((size_t)(M * K));
+        for (auto& v : a_bits) v = rand_bf16();
+        const struct { int sk, tile; } pts[] = { { 2, 0 }, { 1, 2 } };
+        for (const auto& pt : pts) {
+            char pw[200];
+            std::snprintf(pw, sizeof pw, "%s, sk %d tile %d", what, pt.sk, pt.tile);
+            Dev dv;
+            void *da = dv.put_vec(a_bits), *ds = dv.put_vec(sbytes), *dw = dv.put_vec(w);
+            std::vector<uint16_t> nan((size_t)(M * N), 0x7FC0u);
+            void *dy = dv.put_vec(nan), *dyr = dv.put_vec(nan);
+            const int64_t scratch = 2 * N * K;
+            void* dscratch = dv.alloc((size_t)scratch);
+            if (!da || !ds || !dw || !dy || !dyr || !dscratch) {
+                fail("%s: hipMalloc failed", pw); continue;
+            }
+            const RadTensor xt[3] = { dense(da, RAD_BF16, M, K), dense(ds, R3DH_DT_BF16X12, N, K),
+                                      dense(dy, RAD_BF16, M, N) };
+            const std::vector<RadParam> xp = { pi("M", M), pi("N", N), pi("K", K),
+                                               ps("dtype", "bf16x12"), pi("wv", 1), pi("sk", pt.sk),
+                                               pi("mb", 1), pi("tile", pt.tile) };
+            const int rc = launch_nosync((Launch)xkt->launch, xt, 3, xp, dscratch, scratch);
+            const hipError_t le = hipGetLastError();
+            const int sync = (int)hipDeviceSynchronize();
+            if (rc != RAD_OK || le != hipSuccess || sync != hipSuccess) {
+                fail("%s: the tiled launch returned %d (last error %d, sync %d)", pw, rc, (int)le,
+                     sync);
+                continue;
+            }
+            /* The same split through the m64 row, and the same split through the plain tiled row
+             * over the decoded weight. */
+            const RadTensor rt[3] = { dense(da, RAD_BF16, M, K), dense(dw, RAD_BF16, N, K),
+                                      dense(dyr, RAD_BF16, M, N) };
+            const std::vector<RadParam> rp = { pi("M", M), pi("N", N), pi("K", K),
+                                               ps("dtype", "bf16"), pi("wv", 1), pi("sk", pt.sk),
+                                               pi("mb", 1), pi("tile", pt.tile) };
+            const int rc2 = launch_nosync((Launch)tk->launch, rt, 3, rp);
+            const int sync2 = (int)hipDeviceSynchronize();
+            if (rc2 != RAD_OK || sync2 != hipSuccess) {
+                fail("%s: the plain tiled launch returned %d (sync %d)", pw, rc2, sync2);
+                continue;
+            }
+            std::vector<uint16_t> y = Dev::get_vec<uint16_t>(dy, (size_t)(M * N)),
+                            yr = Dev::get_vec<uint16_t>(dyr, (size_t)(M * N));
+            long long d = 0;
+            for (size_t i = 0; i < y.size(); ++i) if (y[i] != yr[i]) ++d;
+            if (!d) ok("%s: byte-identical to the plain tiled row over %lld outputs", pw, M * N);
+            else fail("%s: %lld of %lld outputs differ from the plain tiled row", pw, d, M * N);
+        }
+    }
+#endif
+}
+
+/* ---- gemm_i8a8_row against gemm_nt_q_i8a8_halo_tiled over the same weight, bitwise ------------
+ *
+ * The container-form row reads the weight where it lies -- row-major int8 codes and a bf16 scale
+ * per (row, 128 of K), through the identity layout hook r3dh_rad_layout_i8_rowmajor -- and runs the
+ * prefill tile's MMA and fold, which are gemm_nt_q_i8a8_halo_tiled's. So over the same logical
+ * weight the two rows' bf16 output is byte-identical: the row on the container's row-major planes,
+ * the tiled row on the fragment-order planes its relayout hook writes from those same planes
+ * (libr4d's i8a8_row_numeric). A differing byte is a gather that missed frag_src or a scale read at
+ * the wrong pitch. The cases are past one 64-row band, where the tiled row runs its LDS tile too,
+ * so the comparison isolates the ROWM staging from the narrow/GEMV path; the row's own kernel is
+ * the same 128x128 tile at every M (a partial last band's rows past M are dropped by the store). */
+static void check_i8a8_row_numerics() {
+    std::printf("== gemm_i8a8_row against gemm_nt_q_i8a8_halo_tiled, bitwise\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the container-form row is not run");
+#else
+    using namespace moenum;
+    const RadKernelInfo *row = nullptr, *tiled = nullptr;
+    for (int i = 0; i < rows(); ++i) {
+        const RadKernelInfo* r = row_at(i);
+        if (!r || !r->name) continue;
+        if      (!std::strcmp(r->name, "gemm_i8a8_row"))              row = r;
+        else if (!std::strcmp(r->name, "gemm_nt_q_i8a8_halo_tiled"))  tiled = r;
+    }
+    if (!row || !tiled) { fail("gemm_i8a8_row or its tiled reference is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+
+    const struct { long long M, N, K; } cases[] = {
+        { 128, 256, 512 }, { 192, 128, 256 }, { 256, 384, 128 },
+    };
+    uint32_t seed = 0x18A8Au;
+    auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return seed; };
+    for (const auto& cs : cases) {
+        const long long M = cs.M, N = cs.N, K = cs.K, nkb = K / 128;
+        char what[160];
+        std::snprintf(what, sizeof what, "gemm_i8a8_row, M %lld N %lld K %lld", M, N, K);
+
+        /* The container's row-major planes: int8 codes and a bf16 scale per (row, 128 of K). */
+        Planes p;
+        p.enc = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+        p.size(N, K);
+        for (long long n = 0; n < N; ++n)
+            for (long long g = 0; g < nkb; ++g) {
+                const float sc = 0.02f * (float)(1 + (n + 3 * g) % 7);
+                rad_store_f32(p.data[1].data(), RAD_BF16, n * nkb + g, sc);
+                for (long long j = 0; j < 128; ++j)
+                    p.data[0][(size_t)(n * K + g * 128 + j)] =
+                        (uint8_t)(int8_t)((int)((n * 13 + g * 5 + j * 3 + (int)(rnd() & 7u)) % 251)
+                                          - 125);
+            }
+
+        /* The row's identity hook: the stored plane IS the container's form, so the relayout
+         * refuses -- there is nothing to rewrite. */
+        const std::vector<RadParam> lp = { pi("N", N), pi("K", K), pi("group", 128), pi("w_rb", 1) };
+        std::vector<uint8_t> wrow, srow;
+        const int idw = stored(row, lp, 2, p, { "codes" }, &wrow);
+        const int ids = stored(row, lp, 3, p, { "scale" }, &srow);
+        if (idw != RAD_E_UNSUPPORTED || ids != RAD_E_UNSUPPORTED) {
+            fail("%s: the identity layout returned %d/%d, expected %d", what, idw, ids,
+                 (int)RAD_E_UNSUPPORTED);
+            continue;
+        }
+
+        /* The tiled row's relayout: the same planes into fragment order + tile-major scale. */
+        const std::vector<RadParam> tp = { pi("N", N), pi("K", K), pi("group", 128) };
+        std::vector<uint8_t> wfrag, sfrag;
+        const int rw = stored(tiled, tp, 2, p, { "codes" }, &wfrag);
+        const int rs = stored(tiled, tp, 3, p, { "scale" }, &sfrag);
+        if (rw != RAD_OK || rs != RAD_OK) {
+            fail("%s: the tiled relayout returned %d/%d", what, rw, rs);
+            continue;
+        }
+
+        /* The activation: random int8 codes and f32 scales per (row, 128 of K), shared by both. */
+        std::vector<int8_t> a((size_t)(M * K));
+        for (auto& v : a) v = (int8_t)((int)(rnd() % 251u) - 125);
+        std::vector<float> as((size_t)(M * nkb));
+        for (auto& v : as) v = 0.01f * (float)(1 + (rnd() % 5u));
+
+        Dev dv;
+        void *d_a = dv.put_vec(a), *d_as = dv.put_vec(as);
+        void *d_w = dv.put_vec(p.data[0]), *d_s = dv.put_vec(p.data[1]);   /* the row: row-major */
+        void *d_wf = dv.put_vec(wfrag), *d_sf = dv.put_vec(sfrag);         /* tiled: fragment */
+        const std::vector<uint16_t> nan((size_t)(M * N), 0x7FC0u);
+        void *d_y = dv.put_vec(nan), *d_yt = dv.put_vec(nan);
+        if (!d_a || !d_as || !d_w || !d_s || !d_wf || !d_sf || !d_y || !d_yt) {
+            fail("%s: hipMalloc failed", what);
+            continue;
+        }
+
+        const RadTensor rt[5] = { dense(d_a, RAD_I8, M, K), dense(d_as, RAD_F32, M, nkb),
+                                  dense(d_w, RAD_I8, N, K), dense(d_s, RAD_BF16, N, nkb),
+                                  dense(d_y, RAD_BF16, M, N) };
+        const std::vector<RadParam> rp = { pi("M", M), pi("N", N), pi("K", K), pi("group", 128),
+                                           ps("dtype", "i8a8"), pi("w_rb", 1) };
+        const int rc = launch_nosync((Launch)row->launch, rt, 5, rp);
+        const int sync = (int)hipDeviceSynchronize();
+        if (rc != RAD_OK || sync != hipSuccess) {
+            fail("%s: the row launch returned %d (sync %d)", what, rc, sync);
+            continue;
+        }
+
+        const RadTensor tt[5] = { dense(d_a, RAD_I8, M, K), dense(d_as, RAD_F32, M, nkb),
+                                  dense(d_wf, RAD_I8, N, K), dense(d_sf, RAD_BF16, N, nkb),
+                                  dense(d_yt, RAD_BF16, M, N) };
+        const std::vector<RadParam> tp2 = { pi("M", M), pi("N", N), pi("K", K), pi("group", 128),
+                                            ps("dtype", "i8a8") };
+        const int rc2 = launch_nosync((Launch)tiled->launch, tt, 5, tp2);
+        const int sync2 = (int)hipDeviceSynchronize();
+        if (rc2 != RAD_OK || sync2 != hipSuccess) {
+            fail("%s: the tiled launch returned %d (sync %d)", what, rc2, sync2);
+            continue;
+        }
+
+        std::vector<uint16_t> y = Dev::get_vec<uint16_t>(d_y, (size_t)(M * N)),
+                        yt = Dev::get_vec<uint16_t>(d_yt, (size_t)(M * N));
+        long long d = 0;
+        for (size_t i = 0; i < y.size(); ++i) if (y[i] != yt[i]) ++d;
+        if (!d) ok("%s: byte-identical to gemm_nt_q_i8a8_halo_tiled over %lld outputs", what, M * N);
+        else fail("%s: %lld of %lld outputs differ from gemm_nt_q_i8a8_halo_tiled", what, d, M * N);
+    }
+#endif
+}
+
+/* ---- gemm_i8a8_multi_m16 against a host product, by value ------------------------------------
+ *
+ * The K-parallel multi-slice row: up to five int8 linears in one launch, each slice a 16-row tile
+ * of one weight, the KW waves striding the K groups. Its contract (libr4d's gemm_i8a8_nt_m16) is
+ * "the product within f32 rounding" -- a TOLERANCE contract, not a bitwise one: the kpar tile's
+ * wave-major fold is a different summation order from the narrow row's ascending-group fold, and
+ * gemm_nt_q_multi has no libref reference (r4d's selftest carries no multi harness either). So each
+ * slice is checked against a host f64 product -- the exact int32 group sums scaled by the activation
+ * and weight scales, accumulated in f64 -- at the house GEMM tolerance. The kpar fragment algebra is
+ * r3dh_gemm_i8a8_body's MT=1 arm (device-verified), so a true fragment-map error would show as a
+ * large relative error, not a rounding-level one. Cases: one slice (KW 4), two slices sharing an
+ * input (KW 2), two slices on different inputs (src selection). */
+static void check_i8a8_multi_numerics() {
+    std::printf("== gemm_i8a8_multi_m16 against a host product, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the multi row is not run");
+#else
+    using namespace moenum;
+    const RadKernelInfo* multi = nullptr;
+    for (int i = 0; i < rows(); ++i) {
+        const RadKernelInfo* r = row_at(i);
+        if (r && r->name && !std::strcmp(r->name, "gemm_i8a8_multi_m16")) { multi = r; break; }
+    }
+    if (!multi) { fail("gemm_i8a8_multi_m16 is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+
+    /* The exact product of one slice: y[t][n] = sum_g (sum_{k in g} a[t][k] w[n][k]) * as[t][g] *
+     * ws[n][g], the group sums int32-exact, accumulated in f64. */
+    auto host_product = [](const std::vector<int8_t>& ac, const std::vector<float>& asc,
+                           const Planes& w, long long M, long long Ni, long long K,
+                           long long nkb) {
+        std::vector<double> out((size_t)(M * Ni), 0.0);
+        for (long long t = 0; t < M; ++t)
+            for (long long n = 0; n < Ni; ++n) {
+                double acc = 0.0;
+                for (long long g = 0; g < nkb; ++g) {
+                    int sum = 0;
+                    for (long long j = 0; j < 128; ++j)
+                        sum += (int)ac[(size_t)(t * K + g * 128 + j)]
+                             * (int)(int8_t)w.data[0][(size_t)(n * K + g * 128 + j)];
+                    uint16_t wb;
+                    std::memcpy(&wb, &w.data[1][(size_t)(n * nkb + g) * 2], 2);
+                    acc += (double)sum * ((double)asc[(size_t)(t * nkb + g)]
+                                          * (double)rad_bf16_to_f32(wb));
+                }
+                out[(size_t)(t * Ni + n)] = acc;
+            }
+        return out;
+    };
+
+    const struct { long long M, K; int ns; long long N[5]; int src[5]; } cases[] = {
+        {  8, 512, 1, { 256,   0,   0,   0,   0 }, { 0, 0, 0, 0, 0 } },
+        { 16, 256, 2, { 128, 256,   0,   0,   0 }, { 0, 0, 0, 0, 0 } },
+        { 16, 384, 2, { 128, 256,   0,   0,   0 }, { 0, 1, 0, 0, 0 } },
+    };
+    uint32_t seed = 0x1A8A9u;
+    auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return seed; };
+
+    for (const auto& cs : cases) {
+        const long long M = cs.M, K = cs.K, nkb = K / 128;
+        const int ns = cs.ns;
+        char what[192];
+        std::snprintf(what, sizeof what, "gemm_i8a8_multi_m16, M %lld K %lld, %d slice(s)", M, K, ns);
+
+        /* The activations of the inputs in use (src 0..2), shared by the slices that pick them. */
+        std::vector<int8_t> ac[3];
+        std::vector<float> asc[3];
+        bool used[3] = { false, false, false };
+        for (int i = 0; i < ns; ++i) used[cs.src[i]] = true;
+        for (int s = 0; s < 3; ++s) {
+            if (!used[s]) continue;
+            ac[s].assign((size_t)(M * K), 0);
+            for (auto& v : ac[s]) v = (int8_t)((int)(rnd() % 251u) - 125);
+            asc[s].assign((size_t)(M * nkb), 0.01f);
+            for (auto& v : asc[s]) v = 0.01f * (float)(1 + (rnd() % 5u));
+        }
+
+        /* Each slice's weight in the container's row-major form, then through this row's i8_multi
+         * hooks into the stored fragment-order codes and tile-major scale the kernel reads. */
+        const std::vector<RadParam> lp = { pi("N0", cs.N[0]), pi("N1", cs.N[1]), pi("N2", cs.N[2]),
+                                           pi("N3", cs.N[3]), pi("N4", cs.N[4]), pi("K", K),
+                                           pi("group", 128) };
+        Dev dv;
+        void *d_ac[3] = { nullptr, nullptr, nullptr }, *d_asc[3] = { nullptr, nullptr, nullptr };
+        for (int s = 0; s < 3; ++s)
+            if (used[s]) {
+                d_ac[s] = dv.put_vec(ac[s]);
+                d_asc[s] = dv.put_vec(asc[s]);
+            }
+        std::vector<std::vector<double>> ref(ns);
+        std::vector<void*> d_w(ns, nullptr), d_ws(ns, nullptr), d_y(ns, nullptr);
+        bool bad = false;
+        for (int i = 0; i < ns && !bad; ++i) {
+            const long long Ni = cs.N[i];
+            Planes p;
+            p.enc = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+            p.size(Ni, K);
+            for (long long n = 0; n < Ni; ++n)
+                for (long long g = 0; g < nkb; ++g) {
+                    const float sc = 0.02f * (float)(1 + (n + 3 * g) % 7);
+                    rad_store_f32(p.data[1].data(), RAD_BF16, n * nkb + g, sc);
+                    for (long long j = 0; j < 128; ++j)
+                        p.data[0][(size_t)(n * K + g * 128 + j)] =
+                            (uint8_t)(int8_t)((int)((n * 13 + g * 5 + j * 3 + (int)(rnd() & 7u)) % 251)
+                                              - 125);
+                }
+            std::vector<uint8_t> frag, tsc;
+            const int rw = stored(multi, lp, 6 + 2 * i, p, { "codes" }, &frag);
+            const int rs = stored(multi, lp, 7 + 2 * i, p, { "scale" }, &tsc);
+            if (rw != RAD_OK || rs != RAD_OK) {
+                fail("%s slice %d: the i8_multi relayout returned %d/%d", what, i, rw, rs);
+                bad = true;
+                break;
+            }
+            ref[i] = host_product(ac[cs.src[i]], asc[cs.src[i]], p, M, Ni, K, nkb);
+            d_w[i] = dv.put_vec(frag);
+            d_ws[i] = dv.put_vec(tsc);
+            const std::vector<uint16_t> nan((size_t)(M * Ni), 0x7FC0u);
+            d_y[i] = dv.put_vec(nan);
+        }
+        if (bad) continue;
+        for (int s = 0; s < 3; ++s)
+            if (used[s] && (!d_ac[s] || !d_asc[s])) { fail("%s: hipMalloc failed", what); bad = true; }
+        for (int i = 0; i < ns; ++i)
+            if (!d_w[i] || !d_ws[i] || !d_y[i]) { fail("%s: hipMalloc failed", what); bad = true; }
+        if (bad) continue;
+
+        /* The 21 operands of kRadSo_105: a0 a0_scale | a1 a1_scale | a2 a2_scale | b0 b0_scale ..
+         * b4 b4_scale | y0 .. y4. Unused operands stay null; the entry reads only the slices' own. */
+        RadTensor t[21] = {};
+        for (int s = 0; s < 3; ++s)
+            if (used[s]) {
+                t[2 * s]     = dense(d_ac[s], RAD_I8, M, K);
+                t[2 * s + 1] = dense(d_asc[s], RAD_F32, M, nkb);
+            }
+        for (int i = 0; i < ns; ++i) {
+            t[6 + 2 * i] = dense(d_w[i], RAD_I8, cs.N[i], K);
+            t[7 + 2 * i] = dense(d_ws[i], RAD_BF16, cs.N[i], nkb);
+            t[16 + i]    = dense(d_y[i], RAD_BF16, M, cs.N[i]);
+        }
+        const std::vector<RadParam> pp = { pi("M", M), pi("K", K), pi("group", 128),
+                                           ps("dtype", "i8a8"), pi("N0", cs.N[0]), pi("N1", cs.N[1]),
+                                           pi("N2", cs.N[2]), pi("N3", cs.N[3]), pi("N4", cs.N[4]),
+                                           pi("src0", cs.src[0]), pi("src1", cs.src[1]),
+                                           pi("src2", cs.src[2]), pi("src3", cs.src[3]),
+                                           pi("src4", cs.src[4]) };
+        const int rc = launch_nosync((Launch)multi->launch, t, 21, pp);
+        const int sync = (int)hipDeviceSynchronize();
+        if (rc != RAD_OK || sync != hipSuccess) {
+            fail("%s: the launch returned %d (sync %d)", what, rc, sync);
+            continue;
+        }
+        for (int i = 0; i < ns; ++i) {
+            char sw[208];
+            std::snprintf(sw, sizeof sw, "%s, slice %d (N %lld, src %d)", what, i, cs.N[i], cs.src[i]);
+            auto y = Dev::get_vec<uint16_t>(d_y[i], (size_t)(M * cs.N[i]));
+            compare(sw, ref[i], y, 1e-2);
+        }
+    }
+#endif
+}
+
 /* moe_gemm_iqr against gemm_nt_q_iqr_m64 over the same expert buffers, by value (cases from
  * libhalo's selftest plus Gemma 4 26B-A4B's two geometries at 16 experts). */
 static void check_moe_iqr_numerics() {
@@ -9204,8 +14484,153 @@ static void check_moe_iqr_numerics() {
     shapes.push_back({ "gemma down", 4, 16, 128, 16, 8, 2, 2816, 2816, 768, 768, 1, true, 0 });
     shapes.push_back({ "gemma gate/up, prefill", 4, 16, 128, 16, 8, 64, 1536, 1536, 2816, 2816, 1, false, 3 });
     shapes.push_back({ "gemma down, prefill", 4, 16, 128, 16, 8, 64, 2816, 2816, 768, 768, 1, true, 3 });
+    /* DeepSeek-V4.1-Flash: the fused gate/up class is two parts over nine continuous 512-row
+     * runs, so part two starts at row 2304 inside a run (moe_parts_fit's DS41 exception). */
+    shapes.push_back({ "deepseek gate/up", 2, 15, 512, 6, 6, 1, 4608, 4608, 5120, 5120, 2, false, 0 });
+    shapes.push_back({ "deepseek down", 2, 15, 1024, 6, 6, 1, 5120, 5120, 2304, 2304, 1, true, 0 });
     for (const MoeIqrShape& sh : shapes)
         st_moe_iqr_case(sh, "gemm_nt_q_iqr_m64", find_row, report_ok);
+#endif
+}
+
+/* moe_scatter_inv + moe_gather_inv, by value: the inverse pair is a bitwise contract — scatter_inv
+ * must write the same sort moe_scatter writes plus a table consistent with it, and gather_inv over
+ * that table must return the same bytes moe_gather returns over sorted_tok (the schema's promise:
+ * "the same sums in ascending slot order, the same bytes"). */
+static void check_moe_inv_numerics() {
+    std::printf("== moe_scatter_inv + moe_gather_inv, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the inverse MoE pair is not run");
+#else
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    using namespace moenum;
+    auto sfn  = (Launch)dlsym(g_h, "halo_rad_moe_scatter");
+    auto sifn = (Launch)dlsym(g_h, "halo_rad_moe_scatter_inv");
+    auto gfn  = (Launch)dlsym(g_h, "halo_rad_moe_gather");
+    auto gifn = (Launch)dlsym(g_h, "halo_rad_moe_gather_inv");
+    auto ssc  = (int64_t (*)(const RadArgs*))dlsym(g_h, "halo_rad_moe_scatter_scratch");
+    auto gsc  = (int64_t (*)(const RadArgs*))dlsym(g_h, "halo_rad_moe_gather_scratch");
+    if (!sfn || !sifn || !gfn || !gifn || !ssc || !gsc) {
+        fail("an inverse MoE entry point is missing");
+        return;
+    }
+    const long long M = 12, TK = 4, NE = 16, n = 128;
+    const long long T = M * TK;
+    uint32_t st = 0x4C0DE000u;
+    /* Expert NE means "not on this rank": those slots drop and the sort's tail is -1. */
+    const Route r = route(M, TK, NE, st);
+    std::vector<int32_t> ids((size_t)T, (int32_t)NE);
+    for (long long e = 0; e < NE; ++e)
+        for (long long i = r.off[e]; i < r.off[e + 1]; ++i) ids[(size_t)r.sorted[i]] = (int32_t)e;
+
+    Dev dv;
+    const RadParam sp[] = { pi("M", M), pi("n_expert", NE), pi("top_k", TK) };
+    RadTensor ts[4] = { vec(dv.put_vec(ids), RAD_I32, T),
+                        vec(dv.alloc((size_t)T * 4), RAD_I32, T),
+                        vec(dv.alloc((size_t)(NE + 1) * 4), RAD_I32, NE + 1),
+                        vec(dv.alloc((size_t)NE * 4), RAD_I32, NE) };
+    RadTensor ti[5] = { ts[0],
+                        vec(dv.alloc((size_t)T * 4), RAD_I32, T),
+                        vec(dv.alloc((size_t)(NE + 1) * 4), RAD_I32, NE + 1),
+                        vec(dv.alloc((size_t)NE * 4), RAD_I32, NE),
+                        vec(dv.alloc((size_t)T * 4), RAD_I32, T) };
+    RadArgs sa{}; sa.t = ts; sa.n_t = 4; sa.p = sp; sa.n_p = 3;
+    RadArgs si{}; si.t = ti; si.n_t = 5; si.p = sp; si.n_p = 3;
+    void* sb1 = nullptr; void* sb2 = nullptr;
+    const int64_t nb1 = ssc(&sa), nb2 = ssc(&si);
+    if ((nb1 > 0 && hipMalloc(&sb1, (size_t)nb1) != hipSuccess) ||
+        (nb2 > 0 && hipMalloc(&sb2, (size_t)nb2) != hipSuccess)) {
+        if (sb1) hipFree(sb1);
+        if (sb2) hipFree(sb2);
+        fail("the scatter rows want scratch and none could be allocated");
+        return;
+    }
+    sa.scratch = sb1; sa.scratch_bytes = nb1;
+    si.scratch = sb2; si.scratch_bytes = nb2;
+    const int rc_s  = sfn(&sa, nullptr);
+    const int rc_si = sifn(&si, nullptr);
+    (void)hipDeviceSynchronize();
+    const std::vector<int32_t> sorted1 = StDevScope::get_vec<int32_t>(ts[1].data, (size_t)T),
+                              off1    = StDevScope::get_vec<int32_t>(ts[2].data, (size_t)(NE + 1)),
+                              cnt1    = StDevScope::get_vec<int32_t>(ts[3].data, (size_t)NE),
+                              sorted2 = StDevScope::get_vec<int32_t>(ti[1].data, (size_t)T),
+                              off2    = StDevScope::get_vec<int32_t>(ti[2].data, (size_t)(NE + 1)),
+                              cnt2    = StDevScope::get_vec<int32_t>(ti[3].data, (size_t)NE),
+                              inv     = StDevScope::get_vec<int32_t>(ti[4].data, (size_t)T);
+    if (rc_s != RAD_OK || rc_si != RAD_OK) {
+        fail("the scatter launches returned %d and %d", rc_s, rc_si);
+        if (sb1) hipFree(sb1);
+        if (sb2) hipFree(sb2);
+        return;
+    }
+    if (sorted1 == sorted2 && off1 == off2 && cnt1 == cnt2)
+        ok("moe_scatter_inv: the same sort, offsets and counts as moe_scatter, bit for bit");
+    else
+        fail("moe_scatter_inv wrote a different sort than moe_scatter over the same ids");
+    const std::vector<int32_t> want(r.sorted.begin(), r.sorted.end());
+    if (sorted1 == want)
+        ok("moe_scatter_inv: the sort is the stable counting sort's, expert by expert");
+    else
+        fail("the sort differs from the route's stable order");
+    std::vector<int32_t> winv((size_t)T, -1);
+    for (long long i = 0; i < off1[NE]; ++i) winv[(size_t)sorted1[(size_t)i]] = (int32_t)i;
+    if (inv == winv)
+        ok("moe_scatter_inv: every kept slot's row in the sort, -1 for a dropped slot");
+    else
+        fail("the inverse table is inconsistent with the sort it came from");
+
+    /* ---- the gather pair: gather over sorted_tok vs gather_inv over the written table. */
+    auto rndf = [&]() { st = st * 1664525u + 1013904223u;
+                        return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
+    std::vector<uint16_t> hye((size_t)T * n), hew((size_t)(M * TK)), hsh((size_t)M * n), hsg(M);
+    for (auto& x : hye) x = f32_to_bf16(rndf());
+    for (auto& x : hew) x = f32_to_bf16(rndf());
+    for (auto& x : hsh) x = f32_to_bf16(rndf());
+    for (auto& x : hsg) x = f32_to_bf16(rndf() * 4.0f);
+    const RadParam gp[] = { pi("M", M), pi("n", n), pi("top_k", TK), ps("dtype", "bf16"),
+                            ps("act", "none") };
+    RadTensor tg[6] = { dense(dv.put_vec(hye), RAD_BF16, T, n),
+                        dense(dv.put_vec(hew), RAD_BF16, M, TK),
+                        ts[1],
+                        dense(dv.put_vec(hsh), RAD_BF16, M, n),
+                        dense(dv.put_vec(hsg), RAD_BF16, M, 1),
+                        dense(dv.alloc((size_t)M * n * 2), RAD_BF16, M, n) };
+    RadTensor gi[6] = { tg[0], tg[1], ti[4], tg[3], tg[4],
+                        dense(dv.alloc((size_t)M * n * 2), RAD_BF16, M, n) };
+    RadArgs ag{}; ag.t = tg; ag.n_t = 6; ag.p = gp; ag.n_p = 5;
+    RadArgs ai{}; ai.t = gi; ai.n_t = 6; ai.p = gp; ai.n_p = 5;
+    void* gb1 = nullptr; void* gb2 = nullptr;
+    const int64_t ng1 = gsc(&ag), ng2 = gsc(&ai);
+    if ((ng1 > 0 && hipMalloc(&gb1, (size_t)ng1) != hipSuccess) ||
+        (ng2 > 0 && hipMalloc(&gb2, (size_t)ng2) != hipSuccess)) {
+        if (gb1) hipFree(gb1);
+        if (gb2) hipFree(gb2);
+        if (sb1) hipFree(sb1);
+        if (sb2) hipFree(sb2);
+        fail("the gather rows want scratch and none could be allocated");
+        return;
+    }
+    ag.scratch = gb1; ag.scratch_bytes = ng1;
+    ai.scratch = gb2; ai.scratch_bytes = ng2;
+    const int rc_g  = gfn(&ag, nullptr);
+    const int rc_gi = gifn(&ai, nullptr);
+    (void)hipDeviceSynchronize();
+    const std::vector<uint16_t> y1 = StDevScope::get_vec<uint16_t>(tg[5].data, (size_t)(M * n)),
+                              y2 = StDevScope::get_vec<uint16_t>(gi[5].data, (size_t)(M * n));
+    if (sb1) hipFree(sb1);
+    if (sb2) hipFree(sb2);
+    if (gb1) hipFree(gb1);
+    if (gb2) hipFree(gb2);
+    if (rc_g != RAD_OK || rc_gi != RAD_OK) {
+        fail("the gather launches returned %d and %d", rc_g, rc_gi);
+        return;
+    }
+    bool nz = false;
+    for (uint16_t v : y1) nz |= v != 0;
+    if (y1 != y2) fail("moe_gather_inv returned different bytes than moe_gather over the same tables");
+    else if (!nz) fail("moe_gather returned all zeros, so the pair proves nothing");
+    else ok("moe_gather_inv: the same bytes as moe_gather over sorted_tok and its inverse table");
 #endif
 }
 
@@ -9455,9 +14880,8 @@ static void perf_rope_one(void* h, const char* label, const char* row, long long
 
 static void rope_perf_main(long long M)
 {
-    const RopePerfCase cases[2] = {
+    const RopePerfCase cases[1] = {
         { "neox128h32", "rope_bf16",    "rope_bf16", 128, 32, 0,  "neox",   nullptr },
-        { "imrope256h24", "rope_mc_bf16", "rope_bf16", 256, 24, 64, "imrope", "11 11 10" },
     };
     void* hh = nullptr;
     if (g_halo_path) {
@@ -9555,7 +14979,1700 @@ static void ar_rank_worker(ArRank* t) {
             if (got[(size_t)i] != (float)(3 * (1 + i % 7) * (round + 1))) ++t->bad;
     }
 }
+
+/* ================================================================== the four-class expert GEMMs
+ *
+ * moe_gemm_q_mod4 reads expert e from class e % 4's table at entry e / 4, and the w4a8i8 / w4a8i8h
+ * names of the two-class row read class e % 2 at e / 2. Each form runs over planes the row's own
+ * hooks stored, with the operand each class binds, and is compared with the product on the host:
+ * a group of K summed, scaled by its weight scale and its activation scale, added in f32. */
+#ifdef RAD_HAVE_HIP
+struct MoeClsSpec {
+    const char* fn; int ncls; const char* dtype; long long M, N, K, NE, TK, AG; bool sorted; uint32_t seed;
+};
+
+static void check_moe_cls_case(const MoeClsSpec& sp) {
+    using namespace moenum;
+    const std::string dt(sp.dtype);
+    const bool i8w = dt.rfind("i8a8", 0) == 0, ai8 = i8w || dt.find("a8i8") != std::string::npos;
+    const int G = dt.rfind("w4nl64", 0) == 0 ? 64 : dt.rfind("w4nl32", 0) == 0 ? 32 : 128;
+    const bool nl = G != 128;
+    const long long N = sp.N, K = sp.K, NE = sp.NE, T = sp.M * sp.TK, NG = K / G, AR = sp.sorted ? T : sp.M;
+    const std::string what = fmt("%s %s M %lld N %lld K %lld NE %lld TK %lld a_group %lld %s", sp.fn + 9, sp.dtype, sp.M, N,
+                                 K, NE, sp.TK, sp.AG, sp.sorted ? "sorted" : "token");
+    auto fn = (Launch)dlsym(g_h, sp.fn);
+    using LayoutFn = int (*)(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+    using RelayoutFn = int (*)(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+    auto lay = (LayoutFn)dlsym(g_h, sp.ncls == 4 ? "halo_rad_layout_moe_w4_mod4" : "halo_rad_layout_moe_w4");
+    auto rel = (RelayoutFn)dlsym(g_h, sp.ncls == 4 ? "halo_rad_relayout_moe_w4_mod4" : "halo_rad_relayout_moe_w4");
+    if (!fn || !lay || !rel) { fail("%s: an entry point is missing", what.c_str()); return; }
+    std::vector<RadParam> p = { pi("M", sp.M), pi("N", N), pi("K", K), pi("n_expert", NE), pi("top_k", sp.TK),
+                                pi("group", 128), ps("a_order", sp.sorted ? "sorted" : "token"), ps("dtype", sp.dtype),
+                                pi("parts", 1), pi("a_group", sp.AG) };
+
+    RadEncoding enc;
+    std::memset(&enc, 0, sizeof enc);
+    rad_enc_copy_str(enc.scheme, "affine");
+    if (dt.back() == 'h') rad_enc_copy_str(enc.transform, "fwht128");
+    auto plane = [&](int i, const char* role, uint32_t d, int kind, long long b0, long long b1) {
+        rad_enc_copy_str(enc.plane[i].role, role);
+        enc.plane[i].dtype = d; enc.plane[i].kind = kind;
+        enc.plane[i].block[0] = b0; enc.plane[i].block[1] = b1;
+    };
+    enc.n_planes = nl ? 4 : 2;
+    plane(0, "codes", nl ? RAD_U4 : RAD_I4, RAD_PLANE_TILED, 1, 1);
+    plane(1, "scale", nl ? RAD_F8E4M3 : RAD_BF16, RAD_PLANE_TILED, 1, G);
+    if (nl) {
+        plane(2, "scale.1", RAD_F32, RAD_PLANE_TILED, 0, 0);
+        plane(3, "table", RAD_F32, RAD_PLANE_TABLE, 0, 0);
+        enc.plane[3].extent[0] = 1; enc.plane[3].extent[1] = 16;
+    }
+
+    StLcg32 rnd(sp.seed);
+    std::vector<uint8_t> a((size_t)(AR * K));
+    std::vector<float> av(a.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (ai8) { const int c = (int)(rnd.next_u16() % 255u) - 127; a[i] = (uint8_t)(int8_t)c; av[i] = (float)c; }
+        else     { a[i] = f32_to_e4m3(rnd.next_sym(64.0f)); av[i] = e4m3_to_f32(a[i]); }
+    }
+    std::vector<float> as((size_t)(AR * (K / sp.AG)));
+    for (float& x : as) x = 0.002f + 0.01f * (float)rnd.next_u8() / 255.0f;
+    std::vector<int32_t> sorted((size_t)T), off((size_t)(NE + 1));
+    for (long long i = 0; i < T; ++i) sorted[(size_t)i] = (int32_t)((i * 7) % T);
+    for (long long e = 0; e <= NE; ++e) off[(size_t)e] = (int32_t)(e * T / NE);
+
+    /* Every expert: its values on the host, and its planes as the hooks store them, on the card. */
+    StDevScope dv;
+    std::vector<std::vector<float>> wv((size_t)NE), sv((size_t)NE);
+    std::vector<std::vector<void*>> wp((size_t)sp.ncls), wsp((size_t)sp.ncls);
+    uint32_t wdt = RAD_I8;
+    for (long long e = 0; e < NE; ++e) {
+        std::vector<uint8_t> code((size_t)(i8w ? N * K : N * K / 2)), sc((size_t)(N * NG * (nl ? 1 : 2)));
+        for (uint8_t& x : code) x = i8w ? (uint8_t)(int8_t)((int)(rnd.next_u16() % 255u) - 127) : (uint8_t)rnd.next_u8();
+        wv[(size_t)e].resize((size_t)(N * K));
+        for (long long j = 0; j < N * K; ++j) {
+            const int c = i8w ? (int8_t)code[(size_t)j] : (code[(size_t)(j >> 1)] >> (4 * (j & 1))) & 15;
+            wv[(size_t)e][(size_t)j] = nl ? kW4nlTable[c] : (float)(i8w || c < 8 ? c : c - 16);
+        }
+        sv[(size_t)e].resize((size_t)(N * NG));
+        for (long long j = 0; j < N * NG; ++j) {
+            if (nl) {
+                sc[(size_t)j] = (uint8_t)((((rnd.next_u8() % 8u) + 4u) << 3) | (rnd.next_u8() & 7u));
+                sv[(size_t)e][(size_t)j] = e4m3_to_f32(sc[(size_t)j]) * kW4G64Scale;
+            } else {
+                const uint16_t b = f32_to_bf16(0.001f + 0.02f * (float)rnd.next_u8() / 255.0f);
+                std::memcpy(sc.data() + 2 * j, &b, 2);
+                sv[(size_t)e][(size_t)j] = bf16_to_f32(b);
+            }
+        }
+        const int q = (int)(e % sp.ncls), wo = q ? 4 + 2 * q : 2;   /* operands 2/3, 6/7, 8/9, 10/11 */
+        if (!i8w) {
+            float tab[16], lvl = kW4G64Scale;
+            std::memcpy(tab, kW4nlTable, sizeof tab);
+            const RadTensor pw[2] = { dense(code.data(), enc.plane[0].dtype, N, K), dense(tab, RAD_F32, 1, 16) };
+            const RadTensor pss[2] = { dense(sc.data(), RAD_F8E4M3, N, NG), dense(&lvl, RAD_F32, 1, 1) };
+            const int sel_w[2] = { 0, 3 }, sel_s[2] = { 1, 2 }, np = nl ? 2 : 1;
+            RadLayout L{};
+            if (lay(p.data(), (int)p.size(), wo, &enc, sel_w, pw, np, &L) != RAD_OK) { fail("%s: the weight hook refused", what.c_str()); return; }
+            wdt = (uint32_t)L.dtype;
+            std::vector<uint8_t> st((size_t)L.bytes);
+            if (rel(p.data(), (int)p.size(), wo, &enc, sel_w, pw, np, st.data(), L.bytes) != RAD_OK) { fail("%s: the weight relayout refused", what.c_str()); return; }
+            code.swap(st);
+            if (nl) {
+                if (lay(p.data(), (int)p.size(), wo + 1, &enc, sel_s, pss, 2, &L) != RAD_OK) { fail("%s: the scale hook refused", what.c_str()); return; }
+                st.assign((size_t)L.bytes, 0);
+                if (rel(p.data(), (int)p.size(), wo + 1, &enc, sel_s, pss, 2, st.data(), L.bytes) != RAD_OK) { fail("%s: the scale relayout refused", what.c_str()); return; }
+                sc.swap(st);
+            }
+        }
+        wp[(size_t)q].push_back(dv.put_vec(code));
+        wsp[(size_t)q].push_back(dv.put_vec(sc));
+    }
+    std::vector<RadTensor> t(sp.ncls == 4 ? 14 : 10);
+    t[0] = dense(dv.put_vec(a), ai8 ? RAD_I8 : RAD_F8E4M3, AR, K);
+    t[1] = dense(dv.put_vec(as), RAD_F32, AR, K / sp.AG);
+    t[4] = vec(dv.put_vec(sorted), RAD_I32, T);
+    t[5] = vec(dv.put_vec(off), RAD_I32, NE + 1);
+    for (int q = 0; q < sp.ncls; ++q) {
+        const int wo = q ? 4 + 2 * q : 2;
+        t[(size_t)wo] = st_tensor(dv.put_vec(wp[(size_t)q]), wdt, { (int64_t)wp[(size_t)q].size(), N, K });
+        t[(size_t)wo + 1] = st_tensor(dv.put_vec(wsp[(size_t)q]), nl ? RAD_F8E4M3 : RAD_BF16, { (int64_t)wp[(size_t)q].size(), N, NG });
+        t[(size_t)wo].stride[0] = t[(size_t)wo + 1].stride[0] = 0;
+    }
+    const size_t yo = sp.ncls == 4 ? 12 : 8;
+    t[yo] = dense(dv.put_vec(std::vector<uint16_t>((size_t)(T * N), 0x7fc0u)), RAD_BF16, T, N);
+    const int rc = launch_sync(fn, t.data(), (int)t.size(), p);
+    if (rc != RAD_OK) { fail("%s: the launch returned %d", what.c_str(), rc); return; }
+
+    std::vector<double> ref((size_t)(T * N));
+    for (long long e = 0; e < NE; ++e)
+        for (long long i = off[(size_t)e]; i < off[(size_t)e + 1]; ++i) {
+            const long long r = sp.sorted ? i : sorted[(size_t)i] / sp.TK;
+            for (long long n = 0; n < N; ++n) {
+                double acc = 0;
+                for (long long g = 0; g < NG; ++g) {
+                    double sub = 0;
+                    for (long long k = g * G; k < (g + 1) * G; ++k)
+                        sub += (double)av[(size_t)(r * K + k)] * wv[(size_t)e][(size_t)(n * K + k)];
+                    acc += sub * sv[(size_t)e][(size_t)(n * NG + g)] * as[(size_t)(r * (K / sp.AG) + g * G / sp.AG)];
+                }
+                ref[(size_t)(i * N + n)] = acc;
+            }
+        }
+    compare(what.c_str(), ref, StDevScope::get_vec<uint16_t>(t[yo].data, (size_t)(T * N)), 3e-3);
+}
+
+/* moe_gemm_iqr's own cases through the four-class row: a launch over the even and odd experts'
+ * tables becomes one over classes 0 to 3 of the same entries, so every check of st_moe_iqr_case
+ * holds for it as it is. */
+static RadLaunchFn g_iqr_mod4 = nullptr;
+static int iqr_as_mod4(const RadArgs* a, RadStream s) {
+    std::vector<RadTensor> t(14);
+    StDevScope dv;
+    for (int o : { 0, 1, 4, 5 }) t[(size_t)o] = a->t[o];
+    t[12] = a->t[8];
+    for (int q = 0; q < 4; ++q)
+        for (int sc = 0; sc < 2; ++sc) {
+            RadTensor x = a->t[(q & 1 ? 6 : 2) + sc];
+            std::vector<void*> all((size_t)x.shape[0]), mine;
+            if (hipMemcpy(all.data(), x.data, all.size() * sizeof(void*), hipMemcpyDeviceToHost) != hipSuccess) return RAD_E_DEVICE;
+            for (size_t i = (size_t)(q >> 1); i < all.size(); i += 2) mine.push_back(all[i]);
+            x.data = dv.put_vec(mine);
+            x.shape[0] = (int64_t)mine.size();
+            t[(size_t)((q ? 4 + 2 * q : 2) + sc)] = x;
+        }
+    std::vector<RadParam> p;
+    for (int i = 0; i < a->n_p; ++i) {
+        const RadParam& x = a->p[i];
+        const char* const to[4][3] = { { "N", "N", "N_2" }, { "K", "K", "K_2" }, { "N_odd", "N_1", "N_3" }, { "K_odd", "K_1", "K_3" } };
+        bool split = false;
+        for (const auto& m : to)
+            if (!std::strcmp(x.key, m[0])) {
+                p.push_back(st_pi(m[1], x.ival));
+                p.push_back(st_pi(m[2], x.ival));
+                split = true;
+            }
+        if (!split) p.push_back(x);
+    }
+    RadArgs b = *a;
+    b.t = t.data(); b.n_t = 14; b.p = p.data(); b.n_p = (int)p.size();
+    const int rc = g_iqr_mod4(&b, s);
+    (void)hipDeviceSynchronize();   /* before this scope's tables go */
+    return rc;
+}
 #endif
+
+static void check_moe_mod4_numerics() {
+    std::printf("== the four-class expert GEMMs, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    /* A decode step, a prefill chunk, and an expert count 4 does not divide. */
+    const char* const w4i = "r3dh_rad_moe_gemm_w4a8i8_mod4";
+    const char* const w4e = "r3dh_rad_moe_gemm_w4a8_mod4";
+    const char* const i8i = "r3dh_rad_moe_gemm_i8a8_mod4";
+    const MoeClsSpec cs[] = {
+        { i8i, 4, "i8a8h", 2, 1024, 512, 8, 8, 256, false, 0xB001u },  { i8i, 4, "i8a8", 40, 128, 512, 7, 4, 128, true, 0xB002u },
+        { w4i, 4, "w4nl64a8i8h", 2, 1024, 512, 8, 8, 128, false, 0xB003u }, { w4i, 4, "w4nl32a8i8h", 40, 128, 512, 7, 4, 256, true, 0xB004u },
+        { w4i, 4, "w4a8i8h", 2, 1024, 512, 8, 8, 256, false, 0xB005u }, { w4i, 4, "w4a8i8", 40, 128, 512, 7, 4, 128, true, 0xB006u },
+        { w4e, 4, "w4a8", 2, 1024, 512, 8, 8, 128, false, 0xB007u },   { w4e, 4, "w4a8h", 40, 128, 512, 7, 4, 128, true, 0xB008u },
+        { w4e, 4, "w4nl64a8h", 2, 1024, 512, 8, 8, 128, false, 0xB009u }, { w4e, 4, "w4nl32a8h", 40, 128, 512, 7, 4, 128, true, 0xB00Au },
+        { "r3dh_rad_moe_gemm_w4a8i8", 2, "w4a8i8h", 2, 1024, 512, 8, 8, 128, false, 0xB00Bu },
+        { "r3dh_rad_moe_gemm_w4a8i8", 2, "w4a8i8", 40, 128, 512, 7, 4, 256, true, 0xB00Cu },
+    };
+    for (const MoeClsSpec& sp : cs) check_moe_cls_case(sp);
+
+    auto row = [](const char* name) -> const RadKernelInfo* {
+        for (int i = 0; i < rows(); ++i)
+            if (row_at(i) && !std::strcmp(row_at(i)->name, name)) return row_at(i);
+        return nullptr;
+    };
+    if (!row("moe_gemm_iqr_mod4")) { skip("moe_gemm_iqr_mod4 is not in this build"); return; }
+    static RadKernelInfo as4;
+    as4 = *row("moe_gemm_iqr");
+    g_iqr_mod4 = row("moe_gemm_iqr_mod4")->launch;
+    as4.launch = iqr_as_mod4;
+    auto find = [&](const char* name) { return std::strcmp(name, "moe_gemm_iqr") ? row(name) : (const RadKernelInfo*)&as4; };
+    auto report = [](const char* what, bool good, const std::string& why) {
+        if (good) ok("mod4 of %s: %s", what, why.c_str());
+        else fail("mod4 of %s: %s", what, why.c_str());
+    };
+    for (const MoeIqrShape& sh : st_moe_iqr_base_shapes()) st_moe_iqr_case(sh, "gemm_nt_q_iqr_m64", find, report);
+#endif
+}
+
+/* ================================================================== the GEMM and logits rows
+ *
+ * The stored forms over planes the row's own hooks wrote, against the product on the host. */
+#ifdef RAD_HAVE_HIP
+static void check_i8a8_rb_case(const RadKernelInfo* r, long long rb, long long M, long long N, long long K, const char* dtype) {
+    using namespace moenum;
+    const long long nkb = K / 128;
+    const std::string what = fmt("%s, M %lld N %lld K %lld %s", r->name, M, N, K, dtype);
+    StLcg32 rnd((uint32_t)(0xB100 + rb + M));
+    Planes p;
+    p.enc = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    if (!std::strcmp(dtype, "i8a8h")) rad_enc_copy_str(p.enc.transform, "fwht128");
+    p.size(N, K);
+    for (uint8_t& x : p.data[0]) x = (uint8_t)(int8_t)((int)(rnd.next_u16() % 255u) - 127);
+    std::vector<float> ws((size_t)(N * nkb));
+    for (long long n = 0; n < N; ++n)
+        for (long long g = 0; g < nkb; ++g) {
+            /* every row of a block holds the block's scale */
+            const float v = n % rb ? ws[(size_t)((n - n % rb) * nkb + g)] : 0.001f + 0.02f * (float)rnd.next_u8() / 255.0f;
+            rad_store_f32(p.data[1].data(), RAD_BF16, n * nkb + g, v);
+            ws[(size_t)(n * nkb + g)] = rad_load_f32(p.data[1].data(), RAD_BF16, n * nkb + g);
+        }
+    const std::vector<RadParam> prm = { pi("M", M), pi("N", N), pi("K", K), pi("group", 128), ps("dtype", dtype), pi("w_rb", rb) };
+    std::vector<uint8_t> w, s;
+    const int rw = stored(r, prm, 2, p, { "codes" }, &w), rs = stored(r, prm, 3, p, { "scale" }, &s);
+    if (rw != RAD_OK || rs != RAD_OK) { fail("%s: the relayout returned %d/%d", what.c_str(), rw, rs); return; }
+    std::vector<int8_t> a((size_t)(M * K));
+    for (int8_t& x : a) x = (int8_t)((int)(rnd.next_u16() % 255u) - 127);
+    std::vector<float> as((size_t)(M * nkb));
+    for (float& x : as) x = 0.002f + 0.01f * (float)rnd.next_u8() / 255.0f;
+    StDevScope dv;
+    const RadTensor t[5] = { dense(dv.put_vec(a), RAD_I8, M, K), dense(dv.put_vec(as), RAD_F32, M, nkb),
+                             dense(dv.put_vec(w), RAD_I8, N, K), dense(dv.put_vec(s), RAD_BF16, N, nkb),
+                             dense(dv.put_vec(std::vector<uint16_t>((size_t)(M * N), 0x7fc0u)), RAD_BF16, M, N) };
+    const int rc = launch_sync((Launch)r->launch, t, 5, prm);
+    if (rc != RAD_OK) { fail("%s: the launch returned %d", what.c_str(), rc); return; }
+    std::vector<double> ref((size_t)(M * N));
+    for (long long m = 0; m < M; ++m)
+        for (long long n = 0; n < N; ++n)
+            for (long long g = 0; g < nkb; ++g) {
+                long long sub = 0;
+                for (long long k = g * 128; k < (g + 1) * 128; ++k)
+                    sub += (long long)a[(size_t)(m * K + k)] * (int8_t)p.data[0][(size_t)(n * K + k)];
+                ref[(size_t)(m * N + n)] += (double)sub * ws[(size_t)(n * nkb + g)] * as[(size_t)(m * nkb + g)];
+            }
+    compare(what.c_str(), ref, StDevScope::get_vec<uint16_t>(t[4].data, (size_t)(M * N)), 3e-3);
+}
+
+static void check_logits_iqr_case(const RadKernelInfo* r, int bits, long long M, long long N, long long K) {
+    using namespace moenum;
+    static const uint32_t kU[] = { 0, 0, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6 };
+    const long long nkb = K / 128, nt = 1ll << bits;
+    const std::string what = fmt("logits_gemm_iqr, %d bits, M %lld n_vocab %lld n_embd %lld", bits, M, N, K);
+    StLcg32 rnd((uint32_t)(0xB200 + bits + M));
+    Planes p;
+    p.enc = rad_enc_affine(kU[bits], RAD_BF16, 1, 128);
+    const int ti = rad_enc_add_table(&p.enc, "table", RAD_I8, 1, (int)nt);
+    p.data = { std::vector<uint8_t>((size_t)(N * K * bits / 8)), std::vector<uint8_t>((size_t)(N * nkb * 2)), std::vector<uint8_t>((size_t)nt) };
+    p.rows = { N, N, 1 };
+    p.cols = { K, nkb, nt };
+    if (ti != 2) { fail("%s: the encoding's planes are not in order", what.c_str()); return; }
+    for (uint8_t& x : p.data[2]) x = (uint8_t)(int8_t)((int)(rnd.next_u16() % 255u) - 127);
+    std::vector<int> w((size_t)(N * K));
+    for (long long j = 0; j < N * K; ++j) {
+        const uint32_t c = rnd.next_u16() & (uint32_t)(nt - 1);
+        for (int b = 0; b < bits; ++b)
+            if ((c >> b) & 1u) p.data[0][(size_t)((j * bits + b) >> 3)] |= (uint8_t)(1u << ((j * bits + b) & 7));
+        w[(size_t)j] = (int8_t)p.data[2][c];
+    }
+    for (long long j = 0; j < N * nkb; ++j) rad_store_f32(p.data[1].data(), RAD_BF16, j, 0.001f + 0.02f * (float)rnd.next_u8() / 255.0f);
+    const std::vector<RadParam> prm = { pi("M", M), pi("n_vocab", N), pi("n_embd", K), ps("dtype", "i8") };
+    std::vector<uint8_t> img;
+    RadLayout L{};
+    const int rw = stored(r, prm, 1, p, { "codes", "scale", "table" }, &img, &L);
+    if (rw != RAD_OK) { fail("%s: the relayout returned %d", what.c_str(), rw); return; }
+    std::vector<uint16_t> x((size_t)(M * K));
+    for (uint16_t& v : x) v = rnd.next_bf16(4.0f);
+    StDevScope dv;
+    const RadTensor t[3] = { dense(dv.put_vec(x), RAD_BF16, M, K), dense(dv.put_vec(img), (uint32_t)L.dtype, N, K),
+                             dense(dv.put_vec(std::vector<float>((size_t)(M * N), std::nanf(""))), RAD_F32, M, N) };
+    const int rc = launch_sync((Launch)r->launch, t, 3, prm);
+    if (rc != RAD_OK) { fail("%s: the launch returned %d", what.c_str(), rc); return; }
+    const std::vector<float> y = StDevScope::get_vec<float>(t[2].data, (size_t)(M * N));
+    double num = 0, den = 0;
+    for (long long m = 0; m < M; ++m)
+        for (long long n = 0; n < N; ++n) {
+            double acc = 0;
+            for (long long g = 0; g < nkb; ++g) {
+                double sub = 0;
+                for (long long k = g * 128; k < (g + 1) * 128; ++k) sub += (double)bf16_to_f32(x[(size_t)(m * K + k)]) * w[(size_t)(n * K + k)];
+                acc += sub * rad_load_f32(p.data[1].data(), RAD_BF16, n * nkb + g);
+            }
+            num += (y[(size_t)(m * N + n)] - acc) * (y[(size_t)(m * N + n)] - acc);
+            den += acc * acc;
+        }
+    const double rel = std::sqrt(num / den);
+    if (rel <= 2e-5) ok("%s: rel_l2 %.2e", what.c_str(), rel);
+    else fail("%s: rel_l2 %.2e over 2e-5", what.c_str(), rel);
+}
+/* gemm_bf16_nt_multi: each slice against the product on the host. */
+static void check_nt_multi_case(const RadKernelInfo* r, long long M, long long K, const std::vector<long long>& N, const std::vector<long long>& src) {
+    using namespace moenum;
+    const RadOpSchema* s = find_schema("gemm_nt_multi");
+    auto at = [&](const std::string& name) { for (int i = 0; s && i < s->n_operands; ++i) if (name == s->operands[i].name) return i; return -1; };
+    StLcg32 rnd((uint32_t)(0xB300 + M + K));
+    StDevScope dv;
+    std::vector<RadTensor> t((size_t)(s ? s->n_operands : 0));
+    std::vector<RadParam> p = { pi("M", M), pi("K", K), ps("dtype", "bf16") };
+    static const char* const kN[] = { "N0", "N1", "N2" };
+    static const char* const kS[] = { "src0", "src1", "src2" };
+    std::vector<uint16_t> a[2];
+    std::vector<std::vector<uint16_t>> b(N.size());
+    for (int q = 0; q < 2; ++q) {
+        a[q].resize((size_t)(M * K));
+        for (uint16_t& x : a[q]) x = rnd.next_bf16(2.0f);
+        const int o = at(fmt("a%d", q));
+        if (o < 0) { fail("gemm_bf16_nt_multi: the schema has no operand a%d", q); return; }
+        t[(size_t)o] = dense(dv.put_vec(a[q]), RAD_BF16, M, K);
+    }
+    for (size_t i = 0; i < N.size(); ++i) {
+        b[i].resize((size_t)(N[i] * K));
+        for (uint16_t& x : b[i]) x = rnd.next_bf16(2.0f);
+        p.push_back(pi(kN[i], N[i]));
+        p.push_back(pi(kS[i], src[i]));
+        const int ob = at(fmt("b%d", (int)i)), oy = at(fmt("y%d", (int)i));
+        if (ob < 0 || oy < 0) { fail("gemm_bf16_nt_multi: the schema has no operand b%d or y%d", (int)i, (int)i); return; }
+        t[(size_t)ob] = dense(dv.put_vec(b[i]), RAD_BF16, N[i], K);
+        t[(size_t)oy] = dense(dv.put_vec(std::vector<uint16_t>((size_t)(M * N[i]), 0x7fc0u)), RAD_BF16, M, N[i]);
+    }
+    const int rc = launch_sync((Launch)r->launch, t.data(), (int)t.size(), p);
+    if (rc != RAD_OK) { fail("gemm_bf16_nt_multi, M %lld K %lld: the launch returned %d", M, K, rc); return; }
+    for (size_t i = 0; i < N.size(); ++i) {
+        std::vector<double> ref((size_t)(M * N[i]));
+        for (long long m = 0; m < M; ++m)
+            for (long long n = 0; n < N[i]; ++n) {
+                double acc = 0;
+                for (long long k = 0; k < K; ++k)
+                    acc += (double)bf16_to_f32(a[src[i]][(size_t)(m * K + k)]) * bf16_to_f32(b[i][(size_t)(n * K + k)]);
+                ref[(size_t)(m * N[i] + n)] = acc;
+            }
+        compare(fmt("gemm_bf16_nt_multi, M %lld K %lld, slice %d of %d (N %lld, src %lld)", M, K, (int)i, (int)N.size(), N[i], src[i]).c_str(),
+                ref, StDevScope::get_vec<uint16_t>(t[(size_t)at(fmt("y%d", (int)i))].data, (size_t)(M * N[i])), 3e-3);
+    }
+}
+
+/* logits_gemm_bf16_cols states logits_gemm_bf16_halo's bytes. */
+static void check_logits_cols_case(const RadKernelInfo* cols, const RadKernelInfo* plain, long long M, long long N) {
+    using namespace moenum;
+    const long long K = 4096;
+    StLcg32 rnd((uint32_t)(0xB400 + M));
+    std::vector<uint16_t> x((size_t)(M * K)), w((size_t)(N * K));
+    for (uint16_t& v : x) v = rnd.next_bf16(4.0f);
+    for (uint16_t& v : w) v = rnd.next_bf16(0.1f);
+    const std::vector<RadParam> p = { pi("M", M), pi("n_vocab", N), pi("n_embd", K), ps("dtype", "bf16") };
+    StDevScope dv;
+    const RadTensor tx = dense(dv.put_vec(x), RAD_BF16, M, K), tw = dense(dv.put_vec(w), RAD_BF16, N, K);
+    std::vector<uint32_t> y[2];
+    int rc[2];
+    for (int i = 0; i < 2; ++i) {
+        const RadTensor t[3] = { tx, tw, dense(dv.put_vec(std::vector<uint32_t>((size_t)(M * N), i ? 0x7fc00001u : 0x7fc00002u)), RAD_F32, M, N) };
+        rc[i] = launch_sync((Launch)(i ? plain : cols)->launch, t, 3, p);
+        y[i] = StDevScope::get_vec<uint32_t>(t[2].data, (size_t)(M * N));
+    }
+    if (rc[0] != RAD_OK || rc[1] != RAD_OK) fail("logits_gemm_bf16_cols, M %lld n_vocab %lld: the launches returned %d/%d", M, N, rc[0], rc[1]);
+    else if (y[0] == y[1]) ok("logits_gemm_bf16_cols, M %lld n_vocab %lld: byte-identical to logits_gemm_bf16_halo", M, N);
+    else fail("logits_gemm_bf16_cols, M %lld n_vocab %lld: differs from logits_gemm_bf16_halo", M, N);
+}
+#endif
+
+static void check_gemm_logits_numerics() {
+    std::printf("== gemm_i8a8_rb8 / rb32_tiled, gemm_bf16_nt_multi and the logits rows, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    bool head = false;
+    const RadKernelInfo *cols = nullptr, *plain = nullptr;
+    for (int i = 0; i < rows(); ++i) {
+        const RadKernelInfo* r = row_at(i);
+        if (!r) continue;
+        if (!std::strcmp(r->name, "gemm_i8a8_rb8_tiled")) {
+            check_i8a8_rb_case(r, 8, 128, 256, 512, "i8a8");
+            check_i8a8_rb_case(r, 8, 37, 128, 384, "i8a8h");
+        } else if (!std::strcmp(r->name, "gemm_i8a8_rb32_tiled")) {
+            check_i8a8_rb_case(r, 32, 128, 256, 512, "i8a8");
+            check_i8a8_rb_case(r, 32, 37, 128, 384, "i8a8h");
+        } else if (!std::strcmp(r->name, "gemm_bf16_nt_multi")) {
+            check_nt_multi_case(r, 3, 1024, { 1000 }, { 0 });
+            check_nt_multi_case(r, 16, 1024, { 256, 512, 128 }, { 0, 1, 0 });
+            check_nt_multi_case(r, 200, 512, { 256, 512 }, { 1, 0 });
+        } else if (!std::strcmp(r->name, "logits_gemm_bf16_cols")) {
+            cols = r;
+        } else if (!std::strcmp(r->name, "logits_gemm_bf16_halo")) {
+            plain = r;
+        } else if (!std::strcmp(r->name, "logits_gemm_iqr")) {
+            head = true;
+            for (int b = 2; b <= 6; ++b) {
+                check_logits_iqr_case(r, b, 1, 1000, 640);
+                check_logits_iqr_case(r, b, 40, 1000, 256);
+            }
+        }
+    }
+    if (!head) skip("logits_gemm_iqr is not in this build");
+    if (!cols || !plain) { fail("logits_gemm_bf16_cols or logits_gemm_bf16_halo is missing"); return; }
+    check_logits_cols_case(cols, plain, 1, 1000);
+    check_logits_cols_case(cols, plain, 8, 1001);
+#endif
+}
+
+#endif
+
+/* mla_attn's six rows against libref's oracle (ref_mla_attn), both sides in value space: the
+ * oracle runs on host memory over the same bytes the device rows read, and the comparison is
+ * r4d's -- |actual - want| <= 1e-5 + 0.008 * |want|, the accumulation order differing from the
+ * oracle's by a few ulps of the exact bf16 products. The matrix and rows rows refuse head counts
+ * outside their bands with RAD_E_UNSUPPORTED and no launch, as libr4d does. */
+static void check_mla_attn_numerics() {
+    std::printf("== mla_attn, by value against the reference\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the MLA attention is not run");
+#else
+#define MLA_PI(k, v) { (k), RAD_P_INT, (long long)(v), 0, nullptr, 0.0 }
+#define MLA_PF(k, v) { (k), RAD_P_F64, 0, 0, nullptr, (double)(v) }
+#define MLA_PS(k, v) { (k), RAD_P_STR, 0, 0, (v), 0.0 }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    vtrace("loading libref.so: %s", path.c_str());
+    void* ref = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!ref) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    /* Identify the library actually loaded. A stale libref.so on the run machine would explain
+     * a shape hook that misbehaves there but not in a fresh build of this tree: size and mtime
+     * pin the identity. */
+    {
+        struct stat sb{};
+        if (stat(path.c_str(), &sb) == 0)
+            vtrace("libref.so identity: %zu bytes, mtime %lld (epoch seconds)", (size_t)sb.st_size,
+                   (long long)sb.st_mtime);
+    }
+    auto rcount = (int (*)())dlsym(ref, "rad_kernel_count");
+    auto rat    = (const RadKernelInfo* (*)(int))dlsym(ref, "rad_kernel_at");
+    const RadKernelInfo* oracle = nullptr;
+    if (rcount && rat)
+        for (int i = 0; i < rcount() && !oracle; ++i)
+            if (rat(i) && rat(i)->op && !std::strcmp(rat(i)->op, "mla_attn")) oracle = rat(i);
+    if (!oracle) { fail("libref declares no mla_attn row"); dlclose(ref); return; }
+    vtrace("oracle row: name=%s op=%s", oracle->name ? oracle->name : "?",
+           oracle->op ? oracle->op : "?");
+
+    struct RowCase { const char* name; long long heads; bool fp8; };
+    const RowCase cases[] = {
+        { "mla_attn_bf16",          5,  false },
+        { "mla_attn_matrix_bf16",   16, false },
+        { "mla_attn_rows_bf16",     64, false },
+        { "mla_attn_fp8kv",         5,  true  },
+        { "mla_attn_matrix_fp8kv",  16, true  },
+        { "mla_attn_rows_fp8kv",    64, true  },
+    };
+    const long long M = 8, blocks = 16, bs = 4, D = 512;
+    const long long pages = std::max(2ll, blocks * M);
+    for (const RowCase& rc : cases) {
+        const RadKernelInfo* row = nullptr;
+        for (int i = 0; i < rows() && !row; ++i)
+            if (row_at(i) && row_at(i)->name && !std::strcmp(row_at(i)->name, rc.name)) row = row_at(i);
+        if (!row) { fail("%s: row absent", rc.name); continue; }
+        std::vector<RadParam> ps = { MLA_PI("M", M), MLA_PI("latent_dim", D), MLA_PI("heads", rc.heads),
+                                     MLA_PI("blocks", blocks), MLA_PI("block_size", bs),
+                                     MLA_PF("scale", 0.0625), MLA_PS("dtype", "bf16") };
+        if (rc.fp8) ps.push_back(RadParam MLA_PS("kv_dtype", "fp8_e4m3"));
+
+        /* The oracle's description sizes the operands; the fills are the same bytes on both sides. */
+        std::vector<RadTensor> host(5), dev(5);
+        std::vector<std::vector<uint8_t>> bytes(5);
+        std::vector<void*> allocs(5, nullptr);
+        bool shaped = true;
+        vtrace("%s: shaping operands", rc.name);
+        for (int o = 0; o < 5 && shaped; ++o) {
+            RadOpdDesc d{};
+            /* The pointer and the arguments, before the call: if this hangs on the run
+             * machine, the trace above says exactly what was called and with what. dladdr
+             * turns the pointer into an offset in libref.so, comparable against nm's
+             * 0x1ba270 for ref_mla_attn_shape without knowing the load base. */
+            Dl_info di{};
+            const void* fn = (const void*)oracle->opd_shape;
+            if (dladdr(fn, &di))
+                vtrace("%s: opd %d: calling the shape hook: row '%s', opd_shape=%p, "
+                       "libref base=%p, offset=0x%lx (expect 0x1ba270), n_p=%d",
+                       rc.name, o, oracle->name ? oracle->name : "?", fn, (void*)di.dli_fbase,
+                       (unsigned long)((const char*)fn - (const char*)di.dli_fbase),
+                       (int)ps.size());
+            else
+                vtrace("%s: opd %d: calling the shape hook: row '%s', opd_shape=%p "
+                       "(dladdr failed), n_p=%d",
+                       rc.name, o, oracle->name ? oracle->name : "?", fn, (int)ps.size());
+            for (size_t q = 0; q < ps.size(); ++q) {
+                const RadParam& fp = ps[q];
+                if (fp.kind == RAD_P_INT)
+                    vtrace("  ps[%zu]: %s = %lld (INT)", q, fp.key ? fp.key : "?", fp.ival);
+                else if (fp.kind == RAD_P_STR)
+                    vtrace("  ps[%zu]: %s = %s (STR)", q, fp.key ? fp.key : "?",
+                           fp.sval ? fp.sval : "(null)");
+                else if (fp.kind == RAD_P_F64)
+                    vtrace("  ps[%zu]: %s = %.9g (F64)", q, fp.key ? fp.key : "?", fp.dval);
+                else
+                    vtrace("  ps[%zu]: %s kind=%d ival=%lld ihi=%lld (RANGE/other)", q,
+                           fp.key ? fp.key : "?", fp.kind, fp.ival, fp.ihi);
+            }
+            /* The watchdog: the hook returns in microseconds or this is the hang. Run it on
+             * a thread and give up after 30s -- abort with the trace above already printed,
+             * so no device run can hang forever. */
+            auto fut = std::async(std::launch::async, [&]() {
+                return oracle->opd_shape(ps.data(), (int)ps.size(), o, &d);
+            });
+            if (fut.wait_for(std::chrono::seconds(30)) == std::future_status::timeout) {
+                fail("%s: the shape hook for operand %d did not return within 30s -- aborting",
+                     rc.name, o);
+                std::fflush(stdout);
+                std::abort();
+            }
+            shaped = fut.get() == RAD_OK && !(d.flags & RAD_OPD_F_ABSENT);
+            if (!shaped) break;
+            RadTensor t{};
+            t.dtype = d.dtype; t.rank = d.rank;
+            for (uint32_t r = 0; r < d.rank; ++r) { t.shape[r] = d.shape[r]; t.stride[r] = 1; }
+            long long acc = 1;
+            for (int r = (int)t.rank - 1; r >= 0; --r) { t.stride[r] = acc; acc *= t.shape[r]; }
+            long long nel = 1;
+            for (uint32_t r = 0; r < t.rank; ++r) nel *= t.shape[r];
+            const size_t nb = (size_t)nel * dt_bytes(t.dtype);
+            vtrace("%s: opd %d: dtype=%u rank=%u nel=%lld nb=%zu", rc.name, o, (unsigned)d.dtype,
+                   (unsigned)d.rank, nel, nb);
+            /* A descriptor this absurd means the shape hook computed something we did not
+             * intend; refuse the case instead of filling and folding gigabytes. The real
+             * operands here are under a megabyte. */
+            if (nb > ((size_t)256 << 20)) {
+                fail("%s: operand %d described absurdly (%zu bytes); refusing the case",
+                     rc.name, o, nb);
+                shaped = false;
+                break;
+            }
+            bytes[o].assign(nb + 256, 0xa5);
+            t.data = bytes[o].data() + 128;
+            uint32_t s = 0x9E3779B9u + (uint32_t)o * 7919u;
+            vtrace("%s: filling opd %d: %lld elements", rc.name, o, nel);
+            for (long long e = 0; e < nel; ++e) {
+                double v = 0.0;
+                for (int k = 0; k < 4; ++k) v += (double)xorshift(s) / 4294967296.0;
+                v = v / 4.0 * 2.0 - 1.0;
+                if (t.dtype == RAD_BF16)
+                    ((uint16_t*)t.data)[e] = f32_to_bf16((float)(o == 0 ? v * 0.25 : v));
+                else if (t.dtype == RAD_F8E4M3)
+                    ((uint8_t*)t.data)[e] = f32_to_e4m3((float)(v * v * v * 8.0));
+                else if (t.dtype == RAD_I32) {
+                    /* The page table indexes the cache; the length indexes the capacity. */
+                    const long long mx = (o == 2) ? pages : (o == 3 ? blocks * bs : 1);
+                    ((int32_t*)t.data)[e] = (int32_t)(xorshift(s) % (uint32_t)mx);
+                }
+            }
+            host[o] = t;
+            vtrace("%s: hipMalloc+hipMemcpy opd %d: %zu bytes", rc.name, o, bytes[o].size());
+            if (hipMalloc(&allocs[o], bytes[o].size()) != hipSuccess ||
+                hipMemcpy(allocs[o], bytes[o].data(), bytes[o].size(), hipMemcpyHostToDevice) !=
+                    hipSuccess) {
+                fail("%s: device setup failed", rc.name); shaped = false; break;
+            }
+            t.data = (char*)allocs[o] + 128;
+            dev[o] = t;
+        }
+        if (!shaped) { for (void* p : allocs) if (p) hipFree(p); continue; }
+
+        /* The oracle over the host bytes. */
+        RadArgs oa{};
+        oa.t = host.data(); oa.n_t = 5; oa.p = ps.data(); oa.n_p = (int)ps.size();
+        vtrace("%s: oracle fold on host", rc.name);
+        const int orc = oracle->launch(&oa, nullptr);
+        if (orc != RAD_OK) fail("%s: host oracle refused (%d)", rc.name, orc);
+
+        /* The row over the device bytes, scratch and all. */
+        const int64_t need = row->scratch ? row->scratch(&oa) : 0;
+        void* scratch = nullptr;
+        if (need > 0 && hipMalloc(&scratch, (size_t)need) != hipSuccess) scratch = nullptr;
+        RadArgs ra{};
+        ra.t = dev.data(); ra.n_t = 5; ra.p = ps.data(); ra.n_p = (int)ps.size();
+        ra.scratch = scratch; ra.scratch_bytes = need;
+        vtrace("%s: row launch", rc.name);
+        const int grc = row->launch(&ra, nullptr);
+        vtrace("%s: device sync", rc.name);
+        const hipError_t he = hipDeviceSynchronize();
+        bool matches = orc == RAD_OK && grc == RAD_OK && he == hipSuccess;
+        double max_error = 0;
+        if (matches) {
+            std::vector<uint8_t> got((size_t)host[4].shape[0] * host[4].stride[0] *
+                                     dt_bytes(RAD_BF16) + 256);
+            if (hipMemcpy(got.data(), allocs[4], got.size(), hipMemcpyDeviceToHost) != hipSuccess)
+                matches = false;
+            const uint16_t* gout = (const uint16_t*)(got.data() + 128);
+            const uint16_t* want = (const uint16_t*)host[4].data;
+            for (long long r = 0; r < host[4].shape[0] && matches; ++r)
+                for (long long h = 0; h < host[4].shape[1]; ++h)
+                    for (long long dd = 0; dd < D; ++dd) {
+                        const long off = r * host[4].stride[0] + h * host[4].stride[1] + dd;
+                        const float w = bf16_to_f32(want[off]), a = bf16_to_f32(gout[off]);
+                        const double err = std::fabs((double)a - (double)w);
+                        max_error = std::max(max_error, err);
+                        matches = matches && std::isfinite(a) &&
+                                  err <= 1e-5 + 0.008 * std::fabs((double)w);
+                    }
+        }
+        if (matches)
+            ok(fmt("%s: M=%lld heads=%lld blocks=%lld %s cache, max error %.8g", rc.name,
+                   (long long)M, (long long)rc.heads, (long long)blocks,
+                   rc.fp8 ? "E4M3" : "bf16", max_error)
+                   .c_str());
+        else
+            fail("%s: M=%lld heads=%lld blocks=%lld %s cache: oracle %d, launch %d, sync %d, "
+                 "max error %.8g",
+                 rc.name, (long long)M, (long long)rc.heads, (long long)blocks,
+                 rc.fp8 ? "E4M3" : "bf16", orc, grc, (int)he, max_error);
+
+        /* The head bands' refusals, as libr4d's launchers answer them. */
+        const bool matrix_row = !std::strcmp(rc.name, "mla_attn_matrix_bf16") ||
+                                !std::strcmp(rc.name, "mla_attn_matrix_fp8kv");
+        const bool rows_row = !std::strcmp(rc.name, "mla_attn_rows_bf16") ||
+                              !std::strcmp(rc.name, "mla_attn_rows_fp8kv");
+        if (matrix_row || rows_row) {
+            const long long bad_heads = matrix_row ? 5 : 16;
+            std::vector<RadParam> bp = { MLA_PI("M", M), MLA_PI("latent_dim", D),
+                                         MLA_PI("heads", bad_heads), MLA_PI("blocks", blocks),
+                                         MLA_PI("block_size", bs), MLA_PF("scale", 0.0625),
+                                         MLA_PS("dtype", "bf16") };
+            if (rc.fp8) bp.push_back(RadParam MLA_PS("kv_dtype", "fp8_e4m3"));
+            /* The band refusal can only fire on geometrically consistent arguments: r4d (and
+             * this port, faithfully) validates the geometry first, so operands shaped for the
+             * positive case's head count answer RAD_E_SHAPE before HEAD_MOD is ever reached.
+             * Re-shape q and o to bad_heads -- contiguous, backed by throwaway host buffers
+             * the refusal never reads -- and keep kv/bt/len from the positive case; their
+             * shapes are head-count independent. */
+            std::vector<uint16_t> badq((size_t)M * bad_heads * D, 0),
+                bado((size_t)M * bad_heads * D, 0);
+            RadTensor bn[5];
+            for (int i = 0; i < 5; ++i) bn[i] = host[i];
+            bn[0].shape[0] = M; bn[0].shape[1] = bad_heads; bn[0].shape[2] = D;
+            bn[0].stride[0] = bad_heads * D; bn[0].stride[1] = D; bn[0].stride[2] = 1;
+            bn[0].data = badq.data();
+            bn[4].shape[0] = M; bn[4].shape[1] = bad_heads; bn[4].shape[2] = D;
+            bn[4].stride[0] = bad_heads * D; bn[4].stride[1] = D; bn[4].stride[2] = 1;
+            bn[4].data = bado.data();
+            RadArgs ba{};
+            ba.t = bn; ba.n_t = 5; ba.p = bp.data(); ba.n_p = (int)bp.size();
+            const int brc = row->launch(&ba, nullptr);
+            if (brc == RAD_E_UNSUPPORTED)
+                ok(fmt("%s refuses heads=%lld (outside its band) with RAD_E_UNSUPPORTED, no launch",
+                       rc.name, bad_heads)
+                       .c_str());
+            else
+                fail("%s: heads=%lld answered %d, expected RAD_E_UNSUPPORTED", rc.name, bad_heads,
+                     brc);
+        }
+        for (void* p : allocs) if (p) hipFree(p);
+        if (scratch) hipFree(scratch);
+    }
+#undef MLA_PI
+#undef MLA_PF
+#undef MLA_PS
+    dlclose(ref);
+#endif
+}
+
+/* mla_expand_paged against its host algebra: the block's latent cache rows through the page
+ * table, expanded by kv_b into the scratch's page-first slot [pages, heads, bs, 512], one slot
+ * per sequence, the slot's row i at slot page i / bs, row i % bs. K_nope and V are F32 GEMMs
+ * over the 512-wide latent, and the wave's xor-sum adds in another order than the host's f64
+ * fold, so they are checked in the family bound; the rope copy and the two pads, and every row
+ * the table or the sequence length does not keep live, are bit for bit (a partial block must
+ * leave no stale bytes in a reused page). Pitched rows, poisoned margins, one case carries an
+ * offset into the block, one table entry is a dead page. libref (stock 2.3.0) has no row for
+ * this op, so the reference is the host fold, as in the emu gate. (libr4d's mla_expand_case.) */
+static void check_mla_expand_paged() {
+    std::printf("== mla_expand_paged, by value against the host fold\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the expand is not run");
+#else
+#define EP_PI(k, v) { (k), RAD_P_INT, (long long)(v), 0, nullptr, 0.0 }
+#define EP_PS(k, v) { (k), RAD_P_STR, 0, 0, (v), 0.0 }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    const RadKernelInfo* row = nullptr;
+    for (int i = 0; i < rows() && !row; ++i)
+        if (row_at(i) && row_at(i)->name && !std::strcmp(row_at(i)->name, "mla_expand_paged_bf16"))
+            row = row_at(i);
+    if (!row) { fail("mla_expand_paged_bf16: row absent"); return; }
+
+    const long long D = 512, RD = 64, W = 576;
+    struct CaseIn { long long heads, bs, Mband, rows, offset, seqused, dead; };
+    const CaseIn ins[] = {
+        { 8, 16,  8,  5, 2,  6, -1 },   /* an offset into the block, one dead row past seqused */
+        { 8, 16, 24, 20, 0, 18,  0 },   /* a dead first block, then a partially live second */
+    };
+    for (const CaseIn& ci : ins) {
+        const long long heads = ci.heads, bs = ci.bs, Mband = ci.Mband, rows = ci.rows,
+                        offset = ci.offset, seqused = ci.seqused;
+        const long long blocks = (offset + rows + bs - 1) / bs, pages = blocks + 2;
+        /* One sequence, one slot: pps = ceil(rows / bs) scratch pages at the slot's front. */
+        const long long slots = 1, pps = (rows + bs - 1) / bs, P = slots * pps;
+        /* Page first: a head's rows run to (bs - 1) * orr + 511, so the page stride must span the
+         * head stride, not only the head's last row, or the heads overlap in the slot. */
+        const long long krow = W + 5, kpage = bs * krow + 11, wrow = D + 7, orr = 512 + 7,
+                        ohs = bs * orr + 11, ospg = heads * ohs + 13;
+        std::vector<int32_t> table(blocks);
+        for (long long b = 0; b < blocks; ++b) table[b] = (int32_t)((b + 1) % pages);
+        if (ci.dead >= 0 && ci.dead < blocks) table[ci.dead] = -1;
+        std::vector<std::vector<uint8_t>> buf(6);
+        std::vector<void*> dev(6, nullptr);
+        const size_t need[6] = { (size_t)pages * kpage * 2, (size_t)blocks * 4, 4,
+                                 (size_t)heads * 256 * wrow * 2, (size_t)P * ospg * 2, 4 };
+        bool allocated = true;
+        for (int i = 0; i < 6; ++i) {
+            buf[i].assign(need[i] + 256, 0xa5);
+            if (hipMalloc(&dev[i], need[i] + 256) != hipSuccess) { allocated = false; break; }
+        }
+        if (!allocated) { fail("mla_expand_paged: allocation failed"); for (void* p : dev) if (p) hipFree(p); continue; }
+        auto fill = [&](int i, uint32_t seed, size_t n) {
+            uint16_t* p = (uint16_t*)(buf[i].data() + 128);
+            for (size_t k = 0; k < n; ++k) {
+                seed = seed * 1664525u + 1013904223u;
+                const int v = (int)((seed >> 8) % 2001u) - 1000;
+                p[k] = f32_to_bf16(v / 8000.0f);
+            }
+        };
+        fill(0, 11u, (size_t)pages * kpage);
+        for (long long b = 0; b < blocks; ++b) ((int32_t*)(buf[1].data() + 128))[b] = table[b];
+        ((int32_t*)(buf[2].data() + 128))[0] = (int32_t)seqused;
+        fill(3, 23u, (size_t)heads * 256 * wrow);
+        for (int i = 0; i < 6; ++i)
+            hipMemcpy(dev[i], buf[i].data(), buf[i].size(), hipMemcpyHostToDevice);
+        auto T = [](void* d, uint32_t dt, std::initializer_list<long long> sh,
+                    std::initializer_list<long long> st) {
+            RadTensor t{};
+            t.data = d; t.dtype = dt; t.rank = (uint32_t)sh.size();
+            long long a[4] = {}, s[4] = {};
+            int i = 0;
+            for (long long v : sh) a[i++] = v;
+            i = 0;
+            for (long long v : st) s[i++] = v;
+            for (uint32_t r = 0; r < t.rank; ++r) { t.shape[r] = a[r]; t.stride[r] = s[r]; }
+            return t;
+        };
+        RadTensor kv = T((char*)dev[0] + 128, RAD_BF16, { pages, 1, bs, W }, { kpage, bs * W, krow, 1 });
+        RadTensor bt = T((char*)dev[1] + 128, RAD_I32, { 1, blocks }, { blocks, 1 });
+        RadTensor su = T((char*)dev[2] + 128, RAD_I32, { 1 }, { 1 });
+        RadTensor w  = T((char*)dev[3] + 128, RAD_BF16, { heads * 256, D }, { wrow, 1 });
+        RadTensor o  = T((char*)dev[4] + 128, RAD_BF16, { P, heads, bs, 512 }, { ospg, ohs, orr, 1 });
+        /* The op reads the offset and the rows on the host, as the arch's `praw(&block_arg)`
+         * issues it; the operand's data is a host pointer, not a device buffer. */
+        int32_t off_h[2] = { (int32_t)offset, (int32_t)rows };
+        RadTensor off = T(off_h, RAD_I32, { 2 }, { 1 });
+        RadTensor eo = T((char*)dev[5] + 128, RAD_I32, { 1 }, { 1 });
+        std::vector<RadTensor> ts = { kv, bt, su, w, o, off, eo };
+        std::vector<RadParam> ps = { EP_PI("M", Mband), EP_PI("heads", heads), EP_PI("latent_dim", D),
+                                     EP_PI("rope_dim", RD), EP_PI("block_size", bs),
+                                     EP_PI("offset", offset), EP_PI("n_seq", slots),
+                                     EP_PI("slots", slots), EP_PS("dtype", "bf16") };
+        const uint16_t* kb = (const uint16_t*)(buf[0].data() + 128);
+        const uint16_t* wb = (const uint16_t*)(buf[3].data() + 128);
+        vtrace("mla_expand_paged: host fold (heads=%lld rows=%lld offset=%lld)", heads, rows,
+               offset);
+        std::vector<uint16_t> ref((size_t)P * heads * bs * 512, 0);
+        long long zero_rows = 0;
+        for (long long h = 0; h < heads; ++h)
+            for (long long i = 0; i < rows; ++i) {
+                const long long srow = offset + i;
+                const int32_t page = table[srow / bs];
+                const bool alive = srow < seqused && page >= 0 && page < pages;
+                if (!alive) ++zero_rows;
+                const uint16_t* xr =
+                    alive ? kb + (size_t)page * kpage + (size_t)(srow % bs) * krow : nullptr;
+                uint16_t* or_ =
+                    ref.data() + (((size_t)(i / bs) * heads + (size_t)h) * bs + (size_t)(i % bs)) * 512;
+                for (int c = 0; c < 128; ++c) {
+                    double s = 0;
+                    if (alive)
+                        for (long long d = 0; d < D; ++d)
+                            s += (double)bf16_to_f32(xr[d]) * bf16_to_f32(wb[(size_t)(h * 256 + c) * wrow + d]);
+                    or_[c] = alive ? f32_to_bf16((float)s) : 0;
+                }
+                for (int t = 0; t < RD; ++t) or_[128 + t] = alive ? xr[D + t] : 0;
+                for (int t = 0; t < RD; ++t) or_[192 + t] = 0;
+                for (int c = 0; c < 128; ++c) {
+                    double s = 0;
+                    if (alive)
+                        for (long long d = 0; d < D; ++d)
+                            s += (double)bf16_to_f32(xr[d]) *
+                                 bf16_to_f32(wb[(size_t)(h * 256 + 128 + c) * wrow + d]);
+                    or_[256 + c] = alive ? f32_to_bf16((float)s) : 0;
+                }
+                for (int t = 0; t < 128; ++t) or_[384 + t] = 0;
+            }
+        RadArgs ra{};
+        ra.t = ts.data(); ra.n_t = 7; ra.p = ps.data(); ra.n_p = (int)ps.size();
+        vtrace("mla_expand_paged: row launch");
+        const int grc = row->launch(&ra, nullptr);
+        vtrace("mla_expand_paged: device sync");
+        const hipError_t he = hipDeviceSynchronize();
+        std::vector<uint8_t> got(buf[4].size());
+        hipMemcpy(got.data(), dev[4], got.size(), hipMemcpyDeviceToHost);
+        const uint16_t* go = (const uint16_t*)(got.data() + 128);
+        std::vector<bool> written(got.size(), false);
+        bool gemm = grc == RAD_OK && he == hipSuccess, exact = gemm, guards = gemm;
+        float max_error = 0;
+        if (gemm)
+            for (long long h = 0; h < heads; ++h)
+                for (long long i = 0; i < rows; ++i) {
+                    const long long srow = offset + i;
+                    const int32_t page = table[srow / bs];
+                    const bool alive = srow < seqused && page >= 0 && page < pages;
+                    const uint16_t* ow =
+                        ref.data() + (((size_t)(i / bs) * heads + (size_t)h) * bs + (size_t)(i % bs)) * 512;
+                    const uint16_t* oh =
+                        go + (size_t)(i / bs) * ospg + (size_t)h * ohs + (size_t)(i % bs) * orr;
+                    for (int c = 0; c < 512; ++c) {
+                        const size_t b = 128 + ((size_t)(i / bs) * ospg + (size_t)h * ohs +
+                                                (size_t)(i % bs) * orr + (size_t)c) * 2;
+                        written[b] = written[b + 1] = true;
+                        if (!alive || (c >= 128 && c < 256) || c >= 384)
+                            exact = exact && oh[c] == ow[c];
+                        else {
+                            const float wv = bf16_to_f32(ow[c]), av = bf16_to_f32(oh[c]);
+                            const float error = std::fabs(av - wv);
+                            max_error = std::max(max_error, error);
+                            gemm = gemm && std::isfinite(av) && error <= 0.0001f + 0.008f * std::fabs(wv);
+                        }
+                    }
+                }
+        for (size_t j = 0; j < got.size(); ++j)
+            if (!written[j] && got[j] != 0xa5) guards = false;
+        /* The per-sequence extent: the block's live rows, clamped to [0, M]. */
+        std::vector<uint8_t> egot(128 + 4);
+        hipMemcpy(egot.data(), dev[5], egot.size(), hipMemcpyDeviceToHost);
+        const int32_t eo_got = ((const int32_t*)(egot.data() + 128))[0];
+        const int32_t eo_want =
+            seqused > offset ? (seqused - offset < rows ? (int32_t)(seqused - offset) : (int32_t)rows) : 0;
+        if (gemm)
+            ok(fmt("mla_expand_paged rows=%lld heads=%lld offset=%lld: GEMM half max error %.8g",
+                   (long long)rows, (long long)heads, (long long)offset, max_error)
+                   .c_str());
+        else
+            fail("mla_expand_paged rows=%lld heads=%lld offset=%lld: GEMM half out of the family "
+                 "bound (max error %.8g), launch %d sync %d",
+                 (long long)rows, (long long)heads, (long long)offset, max_error, grc, (int)he);
+        if (exact)
+            ok(fmt("mla_expand_paged rows=%lld heads=%lld: rope, pads and %lld dead rows bit for bit",
+                   (long long)rows, (long long)heads, (long long)zero_rows)
+                   .c_str());
+        else
+            fail("mla_expand_paged rows=%lld heads=%lld: rope, pads or dead rows differ",
+                 (long long)rows, (long long)heads);
+        if (guards)
+            ok(fmt("mla_expand_paged rows=%lld heads=%lld: pitched tensors and guards",
+                   (long long)rows, (long long)heads)
+                   .c_str());
+        else
+            fail("mla_expand_paged rows=%lld heads=%lld: a guard byte moved",
+                 (long long)rows, (long long)heads);
+        if (grc == RAD_OK && eo_got == eo_want)
+            ok(fmt("mla_expand_paged rows=%lld offset=%lld: extent %d (want %d)", (long long)rows,
+                   (long long)offset, (int)eo_got, (int)eo_want)
+                   .c_str());
+        else
+            fail("mla_expand_paged rows=%lld offset=%lld: extent %d (want %d), launch %d",
+                 (long long)rows, (long long)offset, (int)eo_got, (int)eo_want, grc);
+        for (void* p : dev) if (p) hipFree(p);
+    }
+#undef EP_PI
+#undef EP_PS
+#endif
+}
+
+/* The DSA family's six rows against libref's oracles, both sides in value space: the oracle runs
+ * on host memory over the same bytes the device rows read. dsa_score and dsa_token_score are
+ * vectorised here (no fp8 matrix unit on gfx11), so their comparison is r4d's own --
+ * |actual - want| <= 1e-5 + 1e-5 * |want|, the accumulation order differing from the oracle's by
+ * a few ulps of the exact products at the scores' scale, dead blocks comparing -INFINITY for
+ * -INFINITY. dsa_index_store and dsa_token_select are deterministic (a scatter and a radix
+ * select), so their outputs compare byte for byte, as in libr4d's cases; mla_attn_sparse's wave
+ * kernel is libr4d's own fallback arithmetic, checked in the family bound
+ * (1e-5 + 0.008 * |want|), its splits exercising the scratch partial merge. */
+static void check_dsa_numerics() {
+    std::printf("== DSA family, by value against the reference\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the DSA family is not run");
+#else
+#define DSA_PI(k, v) { (k), RAD_P_INT, (long long)(v), 0, nullptr, 0.0 }
+#define DSA_PF(k, v) { (k), RAD_P_F64, 0, 0, nullptr, (double)(v) }
+#define DSA_PS(k, v) { (k), RAD_P_STR, 0, 0, (v), 0.0 }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    vtrace("loading libref.so: %s", path.c_str());
+    void* ref = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!ref) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    /* Identify the library actually loaded. A stale libref.so on the run machine would explain
+     * a shape hook that misbehaves there but not in a fresh build of this tree: size and mtime
+     * pin the identity. */
+    {
+        struct stat sb{};
+        if (stat(path.c_str(), &sb) == 0)
+            vtrace("libref.so identity: %zu bytes, mtime %lld (epoch seconds)", (size_t)sb.st_size,
+                   (long long)sb.st_mtime);
+    }
+    auto rcount = (int (*)())dlsym(ref, "rad_kernel_count");
+    auto rat    = (const RadKernelInfo* (*)(int))dlsym(ref, "rad_kernel_at");
+    auto find_op = [&](const char* op) -> const RadKernelInfo* {
+        if (!rcount || !rat) return nullptr;
+        for (int i = 0; i < rcount(); ++i)
+            if (rat(i) && rat(i)->op && !std::strcmp(rat(i)->op, op)) return rat(i);
+        return nullptr;
+    };
+    auto find_row = [&](const char* name) -> const RadKernelInfo* {
+        for (int i = 0; i < rows(); ++i)
+            if (row_at(i) && row_at(i)->name && !std::strcmp(row_at(i)->name, name)) return row_at(i);
+        return nullptr;
+    };
+    uint32_t st = 0xD5A1235u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u;
+                       return (float)((int)((st >> 8) % 2001u) - 1000) / 1000.0f; };
+
+    /* One operand set shaped by the oracle's description, filled once (the device side is the
+     * same bytes by copy), launched on both sides. `fill` writes operand o's element e; the
+     * fill derives its role from e and the operand's shape, so any rank works. */
+    struct Pair {
+        std::vector<RadTensor> host, dev;
+        std::vector<std::vector<uint8_t>> bytes;
+        std::vector<void*> alloc;
+    };
+    auto build_pair = [&](const RadKernelInfo* oracle, const std::vector<RadParam>& ps, int n_t,
+                          const std::function<void(int, RadTensor&, int64_t)>& fill,
+                          Pair& out) -> bool {
+        out.host.assign(n_t, RadTensor{});
+        out.dev.assign(n_t, RadTensor{});
+        out.bytes.assign(n_t, {});
+        out.alloc.assign(n_t, nullptr);
+        for (int o = 0; o < n_t; ++o) {
+            RadOpdDesc d{};
+            if (oracle->opd_shape(ps.data(), (int)ps.size(), o, &d) != RAD_OK ||
+                (d.flags & RAD_OPD_F_ABSENT))
+                return false;
+            RadTensor t{};
+            t.dtype = d.dtype; t.rank = d.rank;
+            for (uint32_t r = 0; r < d.rank; ++r) t.shape[r] = d.shape[r];
+            for (int r = (int)t.rank - 1; r >= 0; --r)
+                t.stride[r] = r == (uint32_t)t.rank - 1 ? 1 : t.stride[r + 1] * t.shape[r + 1];
+            int64_t nel = 1;
+            for (uint32_t r = 0; r < t.rank; ++r) nel *= t.shape[r];
+            const size_t nb = (size_t)nel * dt_bytes(t.dtype);
+            /* Same absurd-operand guard as the mla_attn section: refuse a case whose
+             * descriptor computed gigabytes rather than filling and folding them. */
+            if (nb > ((size_t)256 << 20)) return false;
+            out.bytes[o].assign(nb + 256, 0xa5);
+            t.data = out.bytes[o].data() + 128;
+            for (int64_t e = 0; e < nel; ++e) fill(o, t, e);
+            out.host[o] = t;
+            if (hipMalloc(&out.alloc[o], out.bytes[o].size()) != hipSuccess ||
+                hipMemcpy(out.alloc[o], out.bytes[o].data(), out.bytes[o].size(),
+                          hipMemcpyHostToDevice) != hipSuccess)
+                return false;
+            t.data = (char*)out.alloc[o] + 128;
+            out.dev[o] = t;
+        }
+        return true;
+    };
+    auto free_pair = [](Pair& p) {
+        for (void* a : p.alloc) if (a) hipFree(a);
+    };
+    auto launch_pair = [&](const RadKernelInfo* side, Pair& p, const std::vector<RadParam>& ps,
+                           void* scratch, int64_t scratch_bytes, bool host_side) -> int {
+        RadArgs a{};
+        /* The oracle is a host function: it must read the HOST tensor bytes (the comparison
+         * below reads pr.host). The row runs on the device bytes. Passing the device pointer
+         * to the oracle would be a host dereference of a GPU allocation. */
+        a.t = (host_side ? p.host : p.dev).data();
+        a.n_t = (uint32_t)p.host.size();
+        a.p = ps.data();
+        a.n_p = (int)ps.size();
+        a.scratch = scratch;
+        a.scratch_bytes = scratch_bytes;
+        vtrace(host_side ? "DSA: oracle fold on host" : "DSA: row launch");
+        return side->launch(&a, nullptr);
+    };
+
+    /* ---- dsa_score_fp8: two sequences, a ragged cu, dead and out-of-range page entries */
+    {
+        const RadKernelInfo* oracle = find_op("dsa_score");
+        const RadKernelInfo* row = find_row("dsa_score_fp8");
+        if (!oracle || !row) { fail("dsa_score_fp8: oracle or row absent"); }
+        else {
+            const int64_t rows = 4, blocks = 8, seqs = 2, pages = seqs * blocks;
+            std::vector<RadParam> ps = { DSA_PI("M", rows), DSA_PI("n", 128), DSA_PI("heads", 32),
+                                         DSA_PI("blocks", blocks), DSA_PI("seqs", seqs),
+                                         DSA_PS("dtype", "fp8_e4m3") };
+            Pair pr;
+            auto fill = [&](int o, RadTensor& t, int64_t e) {
+                const float v = rnd();
+                if (t.dtype == RAD_F8E4M3) { ((uint8_t*)t.data)[e] = f32_to_e4m3(v * 16.0f); return; }
+                if (o == 8) return;   /* the output plane stays poisoned */
+                if (t.dtype == RAD_F32) {
+                    if (o == 1) ((float*)t.data)[e] = std::ldexp(1.0f, -6 - (int)((e / 32 + e % 32) % 3));
+                    else if (o == 4) ((float*)t.data)[e] = std::ldexp(1.0f, -5 - (int)(e % 3));
+                    else ((float*)t.data)[e] = v;   /* the signed gate */
+                    return;
+                }
+                int32_t val = 0;
+                const int64_t blk = e % blocks;
+                if (o == 5)      /* bt: valid pages, a dead entry, an out-of-range one */
+                    val = blk % 11 == 3 ? -1
+                          : blk % 13 == 5 ? (int32_t)(pages + 3)
+                          : (int32_t)((blk * 7 + (e / blocks) * 11) % pages);
+                else if (o == 6) /* cu: cumulative */
+                    val = e == 0 ? 0 : e == seqs ? (int32_t)rows : (int32_t)(rows / 2);
+                else             /* nc: the live blocks a sequence keeps */
+                    val = (int32_t)(e == 0 ? blocks : blocks / 2);
+                ((int32_t*)t.data)[e] = val;
+            };
+            if (build_pair(oracle, ps, 9, fill, pr)) {
+                const int orc = launch_pair(oracle, pr, ps, nullptr, 0, true);
+                const int grc = launch_pair(row, pr, ps, nullptr, 0, false);
+                const hipError_t he = hipDeviceSynchronize();
+                std::vector<uint8_t> got(pr.bytes[8].size());
+                hipMemcpy(got.data(), pr.alloc[8], got.size(), hipMemcpyDeviceToHost);
+                const float* want = (const float*)pr.host[8].data;
+                const float* act  = (const float*)(got.data() + 128);
+                bool matches = orc == RAD_OK && grc == RAD_OK && he == hipSuccess;
+                double max_error = 0;
+                for (int64_t r = 0; r < rows && matches; ++r)
+                    for (int64_t b = 0; b < blocks; ++b) {
+                        const int64_t off = r * pr.host[8].stride[0] + b;
+                        const double w = want[off], a = act[off];
+                        const double err = std::fabs(a - w);
+                        max_error = std::max(max_error, std::isfinite(err) ? err : 0.0);
+                        matches = matches &&
+                                  (a == w || (std::isfinite(a) && std::isfinite(w) &&
+                                              err <= 1e-5 + 1e-5 * std::fabs(w)));
+                    }
+                if (matches)
+                    ok(fmt("dsa_score_fp8: M=%lld blocks=%lld ragged cu, signed gates, max error %.8g",
+                           (long long)rows, (long long)blocks, max_error)
+                           .c_str());
+                else
+                    fail("dsa_score_fp8: oracle %d, launch %d, sync %d, max error %.8g", orc, grc,
+                         (int)he, max_error);
+                free_pair(pr);
+            } else fail("dsa_score_fp8: the oracle's description declined");
+        }
+    }
+
+    /* ---- dsa_index_store_fp8: the scatter, byte for byte */
+    {
+        const RadKernelInfo* oracle = find_op("dsa_index_store");
+        const RadKernelInfo* row = find_row("dsa_index_store_fp8");
+        if (!oracle || !row) { fail("dsa_index_store_fp8: oracle or row absent"); }
+        else {
+            const int64_t M = 8, bs = 16, pages = (M + bs - 1) / bs + 2;
+            std::vector<RadParam> ps = { DSA_PI("M", M), DSA_PI("n", 128), DSA_PI("block_size", bs) };
+            Pair pr;
+            auto fill = [&](int o, RadTensor& t, int64_t e) {
+                if (t.dtype == RAD_F8E4M3) { ((uint8_t*)t.data)[e] = f32_to_e4m3(rnd() * 16.0f); return; }
+                if (t.dtype == RAD_F32) { ((float*)t.data)[e] = std::ldexp(1.0f, -5 - (int)((e / M) % 3)); return; }
+                if (o == 2) ((int32_t*)t.data)[e] = (int32_t)((e * 37 + 11) % (pages * bs));
+                /* the cache stays poisoned; the scatter writes the slots it is given */
+            };
+            if (build_pair(oracle, ps, 4, fill, pr)) {
+                const int orc = launch_pair(oracle, pr, ps, nullptr, 0, true);
+                const int grc = launch_pair(row, pr, ps, nullptr, 0, false);
+                const hipError_t he = hipDeviceSynchronize();
+                std::vector<uint8_t> got(pr.bytes[3].size());
+                hipMemcpy(got.data(), pr.alloc[3], got.size(), hipMemcpyDeviceToHost);
+                bool same = orc == RAD_OK && grc == RAD_OK && he == hipSuccess;
+                long long diffs = 0;
+                if (same)
+                    for (size_t j = 128; j < got.size(); ++j)
+                        if (got[j] != ((const uint8_t*)pr.host[3].data)[j - 128]) ++diffs;
+                if (same && diffs == 0)
+                    ok(fmt("dsa_index_store_fp8: M=%lld block_size=%lld, the cache byte for byte",
+                           (long long)M, (long long)bs)
+                           .c_str());
+                else
+                    fail("dsa_index_store_fp8: oracle %d, launch %d, sync %d, %lld byte diffs",
+                         orc, grc, (int)he, diffs);
+                free_pair(pr);
+            } else fail("dsa_index_store_fp8: the oracle's description declined");
+        }
+    }
+
+    /* ---- dsa_index_store_fp8, the fused BF16 mode: LayerNorm, quantise, scatter, gate cast. The
+     * scales, the gate and every byte no slot owns are the reference's; a code may be one E4M3 step
+     * off, where the two sums round a BF16 value differently. */
+    {
+        const RadKernelInfo* oracle = find_op("dsa_index_store");
+        const RadKernelInfo* row = find_row("dsa_index_store_fp8");
+        const struct { int64_t M, bs, gate; bool bias; } cs[] = {
+            { 1, 16, 4, true }, { 37, 16, 40, true }, { 130, 64, 0, false },
+        };
+        if (!oracle || !row) { fail("dsa_index_store_fp8, fused: oracle or row absent"); }
+        else for (const auto& c : cs) {
+            const int64_t M = c.M, n = 128, bs = c.bs, pages = (M + bs - 1) / bs + 2, kw = n + 12,
+                          gr = c.gate + 3, rowb = n + 4;
+            std::vector<uint16_t> k((size_t)(M * kw)), g((size_t)(M * gr));
+            for (auto& v : k) v = f32_to_bf16(rnd() * 3.0f + 0.25f);
+            for (auto& v : g) v = f32_to_bf16(rnd());
+            std::vector<float> nw((size_t)n), nb((size_t)n);
+            for (auto& v : nw) v = 1.0f + 0.5f * rnd();
+            for (auto& v : nb) v = 0.1f * rnd();
+            std::vector<int32_t> sm((size_t)M);
+            for (int64_t m = 0; m < M; ++m) sm[(size_t)m] = (int32_t)(pages * bs - 1 - m);
+            if (M > 4) { sm[2] = -1; sm[3] = (int32_t)(pages * bs); }
+            std::vector<uint8_t> cache((size_t)(pages * bs * rowb), 0xa5);
+            std::vector<float> go((size_t)(M * gr), -7.0f);
+            auto tens = [](void* d, uint32_t dt, std::vector<int64_t> sh, std::vector<int64_t> sd) {
+                RadTensor t{};
+                t.data = d; t.dtype = dt; t.rank = (uint32_t)sh.size();
+                for (size_t i = 0; i < sh.size(); ++i) { t.shape[i] = sh[i]; t.stride[i] = sd[i]; }
+                return t;
+            };
+            auto ops = [&](void* pk, void* ps_, void* pc, void* pw, void* pb, void* pg, void* po) {
+                std::vector<RadTensor> t(8);
+                t[0] = tens(pk, RAD_BF16, { M, kw }, { kw, 1 });
+                t[2] = tens(ps_, RAD_I32, { M }, { 1 });
+                t[3] = tens(pc, RAD_U8, { pages, 1, bs, rowb }, { bs * rowb, bs * rowb, rowb, 1 });
+                t[4] = tens(pw, RAD_F32, { n }, { 1 });
+                if (c.bias) t[5] = tens(pb, RAD_F32, { n }, { 1 });
+                if (c.gate) {
+                    t[6] = tens(pg, RAD_BF16, { M, c.gate }, { gr, 1 });
+                    t[7] = tens(po, RAD_F32, { M, c.gate }, { gr, 1 });
+                }
+                return t;
+            };
+            const std::vector<RadParam> ps = { DSA_PI("M", M), DSA_PI("n", n),
+                                               DSA_PI("block_size", bs), DSA_PF("eps", 1e-6) };
+            StDevScope dv;
+            void* dc = dv.put_vec(cache);
+            void* dg = dv.put_vec(go);
+            std::vector<RadTensor> dt = ops(dv.put_vec(k), dv.put_vec(sm), dc, dv.put_vec(nw),
+                                            dv.put_vec(nb), dv.put_vec(g), dg);
+            std::vector<RadTensor> ht = ops(k.data(), sm.data(), cache.data(), nw.data(), nb.data(),
+                                            g.data(), go.data());
+            RadArgs oa{ ht.data(), 8, ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+            RadArgs ga{ dt.data(), 8, ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+            const int orc = oracle->launch(&oa, nullptr), grc = row->launch(&ga, nullptr);
+            const hipError_t he = hipDeviceSynchronize();
+            const std::vector<uint8_t> got = StDevScope::get_vec<uint8_t>(dc, cache.size());
+            const std::vector<float> ggo = StDevScope::get_vec<float>(dg, go.size());
+            long long off = 0, bad = 0;
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (got[i] == cache[i]) continue;
+                const int d = (int)(got[i] & 0x7f) - (int)(cache[i] & 0x7f);
+                const bool step = (int64_t)(i % (size_t)rowb) < n && (d == 1 || d == -1) &&
+                                  (got[i] >> 7) == (cache[i] >> 7);
+                ++(step ? off : bad);
+            }
+            if (std::memcmp(ggo.data(), go.data(), go.size() * 4)) ++bad;
+            /* a fused call that is missing its norm is refused, not run as the plain scatter */
+            std::vector<RadTensor> rt = dt;
+            rt[4] = RadTensor{};
+            RadArgs ra{ rt.data(), 8, ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+            const bool refused = row->launch(&ra, nullptr) != RAD_OK;
+            if (orc == RAD_OK && grc == RAD_OK && he == hipSuccess && !bad && refused &&
+                off * 200 <= M * n)
+                ok("dsa_index_store_fp8, fused: M=%lld block_size=%lld gate %lld bias %d, scales and "
+                   "gate the reference's, %lld of %lld codes one step off",
+                   (long long)M, (long long)bs, (long long)c.gate, (int)c.bias, off,
+                   (long long)(M * n));
+            else
+                fail("dsa_index_store_fp8, fused: M=%lld: oracle %d, launch %d, sync %d, %lld bytes "
+                     "wrong, %lld codes one step off, refused %d",
+                     (long long)M, orc, grc, (int)he, bad, off, (int)refused);
+        }
+    }
+
+    /* ---- dsa_token_score_fp8: 16 heads, a causal remote window, the vectorised dot */
+    {
+        const RadKernelInfo* oracle = find_op("dsa_token_score");
+        const RadKernelInfo* row = find_row("dsa_token_score_fp8");
+        if (!oracle || !row) { fail("dsa_token_score_fp8: oracle or row absent"); }
+        else {
+            const int64_t M = 4, H = 16, win = 8, bs = 16, seqs = 2;
+            const int64_t ctx = std::max<int64_t>(M, win + bs + 16), blocks = (ctx + bs - 1) / bs,
+                        cols = blocks * bs, pages = std::max<int64_t>(1, seqs * blocks);
+            std::vector<RadParam> ps = { DSA_PI("M", M), DSA_PI("n", 128), DSA_PI("heads", H),
+                                         DSA_PI("window", win), DSA_PI("block_size", bs),
+                                         DSA_PI("seqs", seqs), DSA_PS("dtype", "fp8_e4m3") };
+            Pair pr;
+            auto fill = [&](int o, RadTensor& t, int64_t e) {
+                const float v = rnd();
+                if (t.dtype == RAD_F8E4M3) { ((uint8_t*)t.data)[e] = f32_to_e4m3(v * 16.0f); return; }
+                if (o == 7) return;   /* the output plane stays poisoned */
+                if (t.dtype == RAD_U8) {
+                    /* the paged cache: E4M3 codes in [0, 128), the f32 key scale at [128, 132) */
+                    const int64_t c = t.shape[t.rank - 1], col = e % c;
+                    if (col < 128) ((uint8_t*)t.data)[e] = f32_to_e4m3(rnd() * 16.0f);
+                    else if (col < 132) {
+                        const float sc = std::ldexp(1.0f, -5 - (int)((e / c) % 3));
+                        ((uint8_t*)t.data)[e] = ((const uint8_t*)&sc)[col - 128];
+                    }
+                    return;
+                }
+                if (t.dtype == RAD_F32) {
+                    if (o == 1) ((float*)t.data)[e] = 1.0f;   /* the unit-scaled qs */
+                    else ((float*)t.data)[e] = v;             /* the signed gate */
+                    return;
+                }
+                int32_t val = 0;
+                if (o == 4)      /* bt */
+                    val = (e % blocks) % 11 == 3 ? -1 : (int32_t)(((e % blocks) * 7 + (e / blocks) * 11) % pages);
+                else if (o == 5) /* pos: the causal remote range starts inside the columns */
+                    val = (int32_t)(cols - 1 - (e / M) * 2);
+                else             /* cu */
+                    val = e == 0 ? 0 : e == seqs ? (int32_t)M : (int32_t)(M / 2);
+                ((int32_t*)t.data)[e] = val;
+            };
+            if (build_pair(oracle, ps, 8, fill, pr)) {
+                const int64_t ocols = pr.host[7].shape[1];
+                const int orc = launch_pair(oracle, pr, ps, nullptr, 0, true);
+                const int grc = launch_pair(row, pr, ps, nullptr, 0, false);
+                const hipError_t he = hipDeviceSynchronize();
+                std::vector<uint8_t> got(pr.bytes[7].size());
+                hipMemcpy(got.data(), pr.alloc[7], got.size(), hipMemcpyDeviceToHost);
+                const float* want = (const float*)pr.host[7].data;
+                const float* act  = (const float*)(got.data() + 128);
+                bool matches = orc == RAD_OK && grc == RAD_OK && he == hipSuccess;
+                double max_error = 0;
+                for (int64_t r = 0; r < M && matches; ++r)
+                    for (int64_t b = 0; b < ocols; ++b) {
+                        const int64_t off = r * pr.host[7].stride[0] + b;
+                        const double w = want[off], a = act[off];
+                        const double err = std::fabs(a - w);
+                        max_error = std::max(max_error, std::isfinite(err) ? err : 0.0);
+                        const bool dead = !std::isfinite(w);
+                        matches = matches && (dead ? a == w
+                                                   : std::isfinite(a) && err <= 1e-5 + 1e-5 * std::fabs(w));
+                    }
+                if (matches)
+                    ok(fmt("dsa_token_score_fp8: M=%lld heads=%lld window=%lld, max error %.8g",
+                           (long long)M, (long long)H, (long long)win, max_error)
+                           .c_str());
+                else
+                    fail("dsa_token_score_fp8: oracle %d, launch %d, sync %d, max error %.8g",
+                         orc, grc, (int)he, max_error);
+                free_pair(pr);
+            } else fail("dsa_token_score_fp8: the oracle's description declined");
+        }
+    }
+
+    /* ---- dsa_token_select_i32: the radix select, byte for byte */
+    {
+        const RadKernelInfo* oracle = find_op("dsa_token_select");
+        const RadKernelInfo* row = find_row("dsa_token_select_i32");
+        if (!oracle || !row) { fail("dsa_token_select_i32: oracle or row absent"); }
+        else {
+            const int64_t M = 4, topk = 8, win = 4, bs = 16, seqs = 2;
+            const int64_t ctx = std::max<int64_t>(M, topk + win + bs), blocks = (ctx + bs - 1) / bs,
+                        cols = blocks * bs, pages = std::max<int64_t>(1, seqs * blocks);
+            std::vector<RadParam> ps = { DSA_PI("M", M), DSA_PI("topk", topk), DSA_PI("window", win),
+                                         DSA_PI("block_size", bs), DSA_PI("seqs", seqs) };
+            Pair pr;
+            auto fill = [&](int o, RadTensor& t, int64_t e) {
+                if (t.dtype == RAD_F32) {
+                    /* scores with exact ties, to exercise the threshold pass */
+                    const int64_t c = t.shape[t.rank - 1], col = e % c;
+                    ((float*)t.data)[e] = col % 7 == 3 ? 0.5f : rnd();
+                    return;
+                }
+                int32_t val = 0;
+                if (o == 1)      /* bt */
+                    val = (e % blocks) % 11 == 3 ? -1 : (int32_t)(((e % blocks) * 7 + (e / blocks) * 11) % pages);
+                else if (o == 2) /* pos */
+                    val = (int32_t)(cols - 1 - (e / M) * 2);
+                else             /* cu */
+                    val = e == 0 ? 0 : e == seqs ? (int32_t)M : (int32_t)(M / 2);
+                ((int32_t*)t.data)[e] = val;
+            };
+            if (build_pair(oracle, ps, 6, fill, pr)) {
+                const int64_t slw = pr.host[4].shape[1];
+                const int orc = launch_pair(oracle, pr, ps, nullptr, 0, true);
+                const int grc = launch_pair(row, pr, ps, nullptr, 0, false);
+                const hipError_t he = hipDeviceSynchronize();
+                std::vector<uint8_t> gs(pr.bytes[4].size()), gl(pr.bytes[5].size());
+                hipMemcpy(gs.data(), pr.alloc[4], gs.size(), hipMemcpyDeviceToHost);
+                hipMemcpy(gl.data(), pr.alloc[5], gl.size(), hipMemcpyDeviceToHost);
+                bool same = orc == RAD_OK && grc == RAD_OK && he == hipSuccess;
+                long long diffs = 0;
+                if (same) {
+                    for (int64_t m = 0; m < M; ++m)
+                        for (int64_t k = 0; k < slw; ++k) {
+                            const int64_t off = m * pr.host[4].stride[0] + k;
+                            if (((const int32_t*)(gs.data() + 128))[off] !=
+                                ((const int32_t*)pr.host[4].data)[off]) ++diffs;
+                        }
+                    for (int64_t m = 0; m < M; ++m)
+                        if (((const int32_t*)(gl.data() + 128))[m * pr.host[5].stride[0]] !=
+                            ((const int32_t*)pr.host[5].data)[m * pr.host[5].stride[0]]) ++diffs;
+                }
+                if (same && diffs == 0)
+                    ok(fmt("dsa_token_select_i32: M=%lld topk=%lld window=%lld, slots and length "
+                           "byte for byte", (long long)M, (long long)topk, (long long)win)
+                           .c_str());
+                else
+                    fail("dsa_token_select_i32: oracle %d, launch %d, sync %d, %lld diffs",
+                         orc, grc, (int)he, diffs);
+                free_pair(pr);
+            } else fail("dsa_token_select_i32: the oracle's description declined");
+        }
+    }
+
+    /* ---- mla_attn_sparse_bf16 / _i8: the wave kernel at a decode geometry, rope on, sinks on */
+    for (int i8 = 0; i8 < 2; ++i8) {
+        const char* name = i8 ? "mla_attn_sparse_i8" : "mla_attn_sparse_bf16";
+        const RadKernelInfo* oracle = find_op("mla_attn_sparse");
+        const RadKernelInfo* row = find_row(name);
+        if (!oracle || !row) { fail("%s: oracle or row absent", name); continue; }
+        const int64_t M = 4, H = 8, bs = 16, max_sel = 32, pages = 4;
+        std::vector<RadParam> ps = { DSA_PI("M", M), DSA_PI("latent_dim", 512), DSA_PI("heads", H),
+                                     DSA_PI("rope_dim", 64), DSA_PI("block_size", bs),
+                                     DSA_PF("scale", 0.0625), DSA_PS("dtype", "bf16") };
+        if (i8) ps.push_back(RadParam DSA_PS("kv_dtype", "i8"));
+        Pair pr;
+        auto fill = [&](int o, RadTensor& t, int64_t e) {
+            if (t.dtype == RAD_I8) {
+                /* the i8 cache: codes in [0, 576), then the two f16 half scales (both 1.0,
+                 * 0x3C00) so the dequant is the code itself on both sides */
+                const int64_t c = t.shape[t.rank - 1], col = e % c;
+                if (col < 512 + 64) ((int8_t*)t.data)[e] = (int8_t)((int)(rnd() * 240.0f) - 120);
+                else if (col < 512 + 64 + 4)
+                    ((uint8_t*)t.data)[e] = (uint8_t)(col & 1 ? 0x3C : 0x00);
+                return;
+            }
+            if (t.dtype == RAD_BF16) {
+                if (o == 2) ((uint16_t*)t.data)[e] = f32_to_bf16(rnd());
+                else ((uint16_t*)t.data)[e] = f32_to_bf16(rnd() * 0.5f);
+                return;
+            }
+            if (t.dtype == RAD_F32) {
+                ((float*)t.data)[e] = 0.25f;   /* the sink, a positive constant */
+                return;
+            }
+            int32_t val = 0;
+            if (o == 3) {   /* slots: valid, with some dead entries */
+                const int64_t col = e % max_sel;
+                val = col % 5 == 4 ? -1 : (int32_t)((e / max_sel) * 13 + col * 7) % (pages * bs);
+            } else          /* len */
+                val = (int32_t)(max_sel / 2 + (e % 3) * 2);
+            ((int32_t*)t.data)[e] = val;
+        };
+        if (build_pair(oracle, ps, 7, fill, pr)) {
+            RadArgs sa{};
+            sa.p = ps.data(); sa.n_p = (int)ps.size();
+            const int64_t need = row->scratch ? row->scratch(&sa) : 0;
+            void* scratch = nullptr;
+            if (need > 0 && hipMalloc(&scratch, (size_t)need) == hipSuccess)
+                hipMemset(scratch, 0, (size_t)need);
+            const int orc = launch_pair(oracle, pr, ps, nullptr, 0, true);
+            const int grc = launch_pair(row, pr, ps, scratch, need, false);
+            const hipError_t he = hipDeviceSynchronize();
+            std::vector<uint8_t> got(pr.bytes[6].size());
+            hipMemcpy(got.data(), pr.alloc[6], got.size(), hipMemcpyDeviceToHost);
+            const uint16_t* want = (const uint16_t*)pr.host[6].data;
+            const uint16_t* act  = (const uint16_t*)(got.data() + 128);
+            bool matches = orc == RAD_OK && grc == RAD_OK && he == hipSuccess;
+            double max_error = 0;
+            for (int64_t r = 0; r < M && matches; ++r)
+                for (int64_t h = 0; h < H; ++h)
+                    for (int64_t d = 0; d < 512; ++d) {
+                        const int64_t off = r * pr.host[6].stride[0] + h * pr.host[6].stride[1] + d;
+                        const double w = bf16_to_f32(want[off]), a = bf16_to_f32(act[off]);
+                        const double err = std::fabs(a - w);
+                        max_error = std::max(max_error, err);
+                        matches = matches && std::isfinite(a) && err <= 1e-5 + 0.008 * std::fabs(w);
+                    }
+            if (matches)
+                ok(fmt("%s: M=%lld heads=%lld block_size=%lld%s, max error %.8g", name,
+                       (long long)M, (long long)H, (long long)bs, i8 ? " i8 cache" : "", max_error)
+                       .c_str());
+            else
+                fail("%s: oracle %d, launch %d, sync %d, max error %.8g", name, orc, grc, (int)he,
+                     max_error);
+            if (scratch) hipFree(scratch);
+            free_pair(pr);
+        } else fail("%s: the oracle's description declined", name);
+    }
+#undef DSA_PI
+#undef DSA_PF
+#undef DSA_PS
+    dlclose(ref);
+#endif
+}
+
+/* ================================================================== rows against libref, from a table
+ *
+ * run_row checks that a row runs and writes finite planes; this checks what it writes. Each entry
+ * names a row and a geometry at a served size. The operands come from the row's own description and
+ * the generic fill, once in host memory for libref and once on the card, and every output plane is
+ * compared whole: byte for byte at tolerance 0, else by relative L2 error. A fused row with no
+ * libref op is compared with the libref chain its schema states; the DSpark walk, which has neither,
+ * with its stated arithmetic on the host. */
+#ifdef RAD_HAVE_HIP
+struct RefRowCase { const char* row; const char* geo; double tol; };
+
+static const RadKernelInfo* ref_row_of(const char* op) {
+    if (!g_h_ref) return nullptr;
+    auto rc = (int (*)(void))dlsym(g_h_ref, "rad_kernel_count");
+    auto ra = (const RadKernelInfo* (*)(int))dlsym(g_h_ref, "rad_kernel_at");
+    for (int i = 0; rc && ra && i < rc(); ++i) {
+        const RadKernelInfo* k = ra(i);
+        if (k && k->op && k->launch && !std::strcmp(k->op, op)) return k;
+    }
+    return nullptr;
+}
+
+/* "M=64 scale=f32": sets or adds each key, at the type the schema gives it. */
+static bool ref_row_geo(Case& c, const RadOpSchema* s, const char* geo, std::vector<std::string>& hold) {
+    const std::string all(geo);
+    hold.reserve(64);
+    for (size_t at = 0; at < all.size();) {
+        size_t end = all.find(' ', at);
+        if (end == std::string::npos) end = all.size();
+        const std::string kv = all.substr(at, end - at);
+        at = end + 1;
+        const size_t eq = kv.find('=');
+        const RadParamSpec* sp = eq == std::string::npos ? nullptr : find_param(s, kv.substr(0, eq).c_str());
+        if (!sp) return false;
+        hold.push_back(kv.substr(eq + 1));
+        int i = 0;
+        while (i < c.n_p && std::strcmp(c.p[i].key, sp->key)) ++i;
+        if (i == 32) return false;
+        if (i == c.n_p) { c.p[i] = RadParam{}; ++c.n_p; }
+        c.p[i].key = sp->key;
+        c.p[i].kind = sp->type;
+        if (sp->type == RAD_P_STR) c.p[i].sval = hold.back().c_str();
+        else if (sp->type == RAD_P_INT) c.p[i].ival = std::atoll(hold.back().c_str());
+        else c.p[i].dval = std::atof(hold.back().c_str());
+    }
+    return true;
+}
+
+static long long ref_row_int(const Case& c, const char* key) {
+    for (int i = 0; i < c.n_p; ++i)
+        if (!std::strcmp(c.p[i].key, key) && c.p[i].kind == RAD_P_INT) return c.p[i].ival;
+    return 0;
+}
+
+/* The DSpark walk's stated arithmetic (r3d_ds41_walk.hip's head), one step of it. */
+static int ref_walk_step(const Case& c, RadTensor* t) {
+    const long long M = ref_row_int(c, "M"), step = ref_row_int(c, "step"), steps = ref_row_int(c, "steps");
+    const long long R = ref_row_int(c, "rank"), V = ref_row_int(c, "n_vocab"), N = ref_row_int(c, "N");
+    const long long voff = ref_row_int(c, "vocab_off"), world = ref_row_int(c, "world");
+    const uint16_t *pred = (const uint16_t*)t[3].data, *succ = (const uint16_t*)t[4].data;
+    const float *mr = (const float*)t[7].data, *mt = (const float*)t[8].data;
+    for (long long s = 0; s < M; ++s) {
+        long long p = ((const int32_t*)t[1].data)[s];
+        if (step > 0) {
+            uint64_t k = 0;
+            for (long long w = 0; w < world; ++w)
+                k = std::max(k, ((const uint64_t*)t[2].data)[s * 2 * world + 2 * w]);
+            p = k ? (long long)(uint32_t)~(uint32_t)k : 0;
+            ((int32_t*)t[6].data)[s * steps + step - 1] = (int32_t)p;
+        }
+        if (step == steps) continue;
+        uint64_t best = 0;
+        for (long long j = 0; j < N; ++j) {
+            float acc = 0.0f;
+            for (long long r = 0; r < R; ++r)
+                acc = std::fma(p >= 0 && p < V ? bf16_to_f32(pred[p * R + r]) : 0.0f,
+                               bf16_to_f32(succ[(voff + j) * R + r]), acc);
+            float v = ((const float*)t[0].data)[(s * steps + step) * N + j] + acc;
+            if (mr) {
+                const float d0 = std::max(0.0f, mr[0] - v), d1 = std::max(0.0f, v - mr[1]);
+                const float d2 = std::max(0.0f, mr[2] - v), d3 = std::max(0.0f, v - mr[3]);
+                v = v + mt[0] * d0 + mt[1] * d1 + mt[2] * d2 * d2 + mt[3] * d3 * d3;
+            }
+            if (v != v) continue;
+            if (v == 0.0f) v = 0.0f;
+            uint32_t b;
+            std::memcpy(&b, &v, 4);
+            b = b << 1 ? b : 0u;
+            b = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+            best = std::max(best, ((uint64_t)b << 32) | (uint32_t)~(uint32_t)(voff + j));
+        }
+        ((uint64_t*)t[5].data)[s * 2] = best;
+    }
+    return RAD_OK;
+}
+
+static int ref_row_launch(const char* op, std::vector<RadTensor> t, const RadParam* p, int np) {
+    const RadKernelInfo* r = ref_row_of(op);
+    if (!r) return RAD_E_UNSUPPORTED;
+    RadArgs a{ t.data(), (int)t.size(), p, np, nullptr, 0, nullptr, 0, 1 };
+    return r->launch(&a, nullptr);
+}
+
+/* The reference's answer, left in the host planes `t`. */
+static int ref_row_answer(const RadKernelInfo* k, const Case& c, RadTensor* t, int nt) {
+    const std::string op(k->op);
+    if (op == "dspark_walk_step") return ref_walk_step(c, t);
+    if (op == "mhc_collapse_rmsnorm") {
+        const int rc = ref_row_launch("mhc_collapse", { t[0], t[1], t[2] }, c.p, c.n_p);
+        return rc ? rc : ref_row_launch("rmsnorm", { t[2], t[3], t[4] }, c.p, c.n_p);
+    }
+    if (op == "mhc_post_collapse_rmsnorm") {
+        int rc = ref_row_launch("mhc_post", { t[0], t[1], t[2], t[3], t[4] }, c.p, c.n_p);
+        if (!rc) rc = ref_row_launch("mhc_collapse", { t[4], t[5], t[6] }, c.p, c.n_p);
+        return rc ? rc : ref_row_launch("rmsnorm", { t[6], t[7], t[8] }, c.p, c.n_p);
+    }
+    return ref_row_launch(k->op, std::vector<RadTensor>(t, t + nt), c.p, c.n_p);
+}
+
+static void check_ref_row(const RefRowCase& q) {
+    const RadKernelInfo* k = nullptr;
+    for (int i = 0; i < rows() && !k; ++i)
+        if (row_at(i) && !std::strcmp(row_at(i)->name, q.row)) k = row_at(i);
+    const RadOpSchema* s = k ? find_schema(k->op) : nullptr;
+    if (!s || !k->opd_shape) { fail("%s: no such row, or no operand description", q.row); return; }
+    Case c;
+    std::vector<std::string> hold;
+    make_params(c, k, s);
+    if (!ref_row_geo(c, s, q.geo, hold)) { fail("%s: bad geometry '%s'", q.row, q.geo); return; }
+
+    StDevScope dv;
+    std::vector<std::vector<uint8_t>> host((size_t)s->n_operands);
+    std::vector<RadTensor> ht((size_t)s->n_operands), dt((size_t)s->n_operands);
+    const bool pack = !std::strcmp(k->op, "ds41_pack3x3"), walk = !std::strcmp(k->op, "dspark_walk_step");
+    long long gh = 0, gw = 0;   /* the pack's one patch grid: M as h x w, w = 4 */
+    if (pack) { gw = 4; gh = ref_row_int(c, "M") / gw; }
+    for (int o = 0; o < s->n_operands; ++o) {
+        RadOpdDesc d{};
+        if (k->opd_shape(c.p, c.n_p, o, &d) != RAD_OK) { fail("%s [%s]: operand %d is not described", q.row, q.geo, o); return; }
+        if (d.flags & RAD_OPD_F_ABSENT) continue;
+        if (pack && o == 2) {
+            const long long m = ref_row_int(c, "merge");
+            d.shape[0] = ((gh + m - 1) / m) * ((gw + m - 1) / m);
+        }
+        RadTensor t{};
+        t.dtype = d.dtype;
+        t.rank = d.rank;
+        long long nel = 1;
+        for (int r = (int)d.rank - 1; r >= 0; --r) { t.shape[r] = d.shape[r]; t.stride[r] = nel; nel *= d.shape[r]; }
+        std::vector<uint8_t>& h = host[(size_t)o];
+        h.resize((size_t)((nel * rad_dtype_bits(d.dtype) + 7) / 8) + 16);
+        fill_plane(d, h.data(), (size_t)nel, 0x9E3779B9u + (uint32_t)o * 7919u);
+        int32_t* hi = (int32_t*)h.data();
+        /* A store's pages are distinct, so that no two rows write one slot. */
+        if (!std::strcmp(k->op, "entry_store") && o == 1)
+            for (long long e = 0; e < nel; ++e) hi[e] = (int32_t)(nel - 1 - e);
+        if (pack && o == 1)
+            for (long long e = 0; e < t.shape[1]; ++e) {
+                hi[e] = (int32_t)(e / gw); hi[t.shape[1] + e] = (int32_t)(e % gw);
+                hi[2 * t.shape[1] + e] = (int32_t)gh; hi[3 * t.shape[1] + e] = (int32_t)gw;
+            }
+        if (walk && o == 5) std::memset(h.data(), 0, h.size());
+        if (walk && o == 2) {   /* gathered keys: a score's ordered bits over an id's complement */
+            uint32_t x = 12345u;
+            for (long long e = 0; e < nel / 4; ++e) {
+                ((uint64_t*)h.data())[2 * e] = ((uint64_t)(xorshift(x) | 0x80000000u) << 32) |
+                                               (uint32_t)~(xorshift(x) % (uint32_t)ref_row_int(c, "n_vocab"));
+            }
+        }
+        ht[(size_t)o] = t;
+        ht[(size_t)o].data = h.data();
+        dt[(size_t)o] = t;
+        dt[(size_t)o].data = dv.put_vec(h);
+    }
+    const std::vector<std::vector<uint8_t>> before = host;
+
+    RadArgs a{ dt.data(), s->n_operands, c.p, c.n_p, nullptr, 0, nullptr, 0, 1 };
+    if (k->scratch) {
+        const int64_t n = k->scratch(&a);
+        if (n > 0) { a.scratch = dv.put(nullptr, (size_t)n); a.scratch_bytes = n; }
+    }
+    const int rc = k->launch(&a, nullptr);
+    if (rc != RAD_OK || hipDeviceSynchronize() != hipSuccess) { fail("%s [%s]: the launch returned %d", q.row, q.geo, rc); return; }
+    const int rr = ref_row_answer(k, c, ht.data(), s->n_operands);
+    if (rr != RAD_OK) { fail("%s [%s]: the reference returned %d", q.row, q.geo, rr); return; }
+
+    double worst = 0;
+    bool wrote = false;
+    for (int o = 0; o < s->n_operands; ++o) {
+        const RadTensor& t = ht[(size_t)o];
+        const int role = s->operands[o].role;
+        if (!t.data || (role != RAD_OPD_OUT && role != RAD_OPD_INOUT)) continue;
+        const std::vector<uint8_t>& w = host[(size_t)o];
+        const std::vector<uint8_t> g = StDevScope::get_vec<uint8_t>(dt[(size_t)o].data, w.size());
+        wrote = wrote || w != before[(size_t)o];
+        if (g == w) continue;
+        if (q.tol == 0 || (t.dtype != RAD_F32 && t.dtype != RAD_BF16)) {
+            size_t at = 0;
+            while (g[at] == w[at]) ++at;
+            fail("%s [%s]: '%s' differs from the reference at byte %zu of %zu", q.row, q.geo, s->operands[o].name, at, w.size());
+            return;
+        }
+        double num = 0, den = 0;
+        for (long long e = 0, n = rad_tensor_numel(&t); e < n; ++e) {
+            const double x = t.dtype == RAD_F32 ? ((const float*)g.data())[e] : bf16_to_f32(((const uint16_t*)g.data())[e]);
+            const double y = t.dtype == RAD_F32 ? ((const float*)w.data())[e] : bf16_to_f32(((const uint16_t*)w.data())[e]);
+            num += (x - y) * (x - y);
+            den += y * y;
+        }
+        const double rel = std::sqrt(num / (den > 0 ? den : 1));
+        if (!(rel <= q.tol)) { fail("%s [%s]: '%s' rel_l2 %.2e over %.0e", q.row, q.geo, s->operands[o].name, rel, q.tol); return; }
+        worst = std::max(worst, rel);
+    }
+    if (!wrote) { fail("%s [%s]: the reference wrote nothing, so nothing was compared", q.row, q.geo); return; }
+    if (worst == 0) ok("%s [%s]: the reference's bytes", q.row, q.geo);
+    else ok("%s [%s]: rel_l2 %.2e", q.row, q.geo, worst);
+}
+#endif
+
+static void check_rows_against_libref() {
+    std::printf("== rows against libref, by value, from a table\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    if (!g_h_ref) { skip("no libref.so beside the plugin"); return; }
+    static const RefRowCase cases[] = {
+        { "quant_act_fp8_g32", "M=64 n=4096", 0 },
+        { "quant_act_fp8_g32", "M=7 n=1184", 0 },
+        { "ds41_attn_sparse_sink_d512_bf16",
+          "M=4 heads=32 dim=512 window=128 ratio=0 topk=0", 0 },
+        { "ds41_attn_sparse_sink_d512_bf16",
+          "M=64 heads=32 dim=512 window=128 ratio=2 topk=512", 0 },
+        { "ds41_attn_sparse_sink_d512_bf16",
+          "M=16 heads=32 dim=512 window=128 ratio=2 topk=512 latent_format=e4m3_e4m3_16", 0 },
+        { "ds41_index_score_d128_bf16", "M=64 heads=16 ratio=4 width=512", 0 },
+        { "ds41_index_score_d128_bf16", "M=5 heads=32 ratio=1 width=777", 0 },
+        { "ds41_index_candidates", "M=64 width=512 block=8 topk_blocks=16 ratio=4", 0 },
+        { "ds41_index_candidates", "M=7 width=1000 block=16 topk_blocks=5 ratio=2", 0 },
+        { "ds41_index_topk", "M=64 width=512 topk=64 ratio=4", 0 },
+        { "ds41_index_topk", "M=5 width=1000 topk=300 ratio=2", 0 },
+        { "ds41_pack3x3_bf16", "M=36 n=1152 merge=3", 0 },
+        { "ds41_pack3x3_bf16", "M=20 n=1152 merge=2 dtype=f32", 0 },
+        { "ds41_rope_rows_bf16", "M=33 n_head=16 head_dim=128 rot=64 off=32", 0 },
+        { "ds41_rope_rows_bf16", "M=64 n_head=8 head_dim=128 rot=128 mode=neox inverse=1", 0 },
+        { "ds41_span_rows_bf16", "n=4096", 0 },
+        { "ds41_vit_rope2d_bf16", "M=64 head_dim=64 n_head=16 theta=10000", 1e-5 },
+        { "ds41_vit_rope2d_bf16", "M=37 head_dim=72 n_head=16 theta=10000 dtype=f32", 1e-5 },
+        { "embed_lookup_planes_bf16", "M=64 n_embd=4096 n_vocab=2048 group=128", 0 },
+        { "embed_lookup_planes_bf16", "M=7 n_embd=1280 n_vocab=999 group=32", 0 },
+        { "entry_store_bf16", "M=64 n=640 block_size=16", 0 },
+        { "softmax_pool_bf16", "M=64 n=576 ratio=4", 0 },
+        { "softmax_pool_bf16", "M=7 n=1000 ratio=64", 0 },
+        { "token_map_i32", "M=512 n_vocab=129280", 0 },
+        { "mhc_mix_bf16", "M=64 n=4096 hc=4 iterations=20", 1e-5 },
+        { "mhc_mix_bf16", "M=5 n=1000 hc=8 iterations=3", 1e-5 },
+        { "mhc_collapse_bf16", "M=64 n=4096 hc=4", 0 },
+        { "mhc_collapse_bf16", "M=7 n=1000 hc=8", 0 },
+        { "mhc_collapse_rmsnorm_bf16", "M=64 n=4096 hc=4", 1e-3 },
+        { "mhc_collapse_rmsnorm_bf16", "M=7 n=1000 hc=8", 1e-3 },
+        { "mhc_post_collapse_rmsnorm_bf16", "M=64 n=4096 hc=4", 1e-3 },
+        { "mhc_post_collapse_rmsnorm_bf16", "M=7 n=1000 hc=8", 1e-3 },
+        { "dspark_walk_step_f32", "M=3 step=0 steps=5 rank=256 n_vocab=4096 N=4096 world=1", 0 },
+        { "dspark_walk_step_f32", "M=11 step=2 steps=5 rank=256 n_vocab=4096 N=1000 vocab_off=2048 world=2", 0 },
+        { "dspark_walk_step_f32", "M=3 step=2 steps=5 rank=256 n_vocab=4096 N=1000 vocab_off=2048 world=2 form=1", 0 },
+        { "dspark_walk_step_f32", "M=3 step=5 steps=5 rank=64 n_vocab=4096 N=1000 vocab_off=2048 world=2", 0 },
+    };
+    for (const RefRowCase& q : cases) check_ref_row(q);
+#endif
+}
 
 static void check_ar_two_rank() {
     std::printf("== two-rank all-reduce, ranks as threads\n");
@@ -9658,6 +16775,8 @@ int main(int argc, char** argv) {
         if (g_h_gen) {
             P_gen_count = (int (*)(void))dlsym(g_h_gen, "rad_kernel_count");
             P_gen_at    = (const RadKernelInfo* (*)(int))dlsym(g_h_gen, "rad_kernel_at");
+            P_gen_scount = (int (*)(void))dlsym(g_h_gen, "rad_kernel_schema_count");
+            P_gen_sat    = (const RadOpSchema* (*)(int))dlsym(g_h_gen, "rad_kernel_schema_at");
         }
         g_h_ref = dlopen((dir + "libref.so").c_str(), RTLD_NOW | RTLD_LOCAL);
         if (g_h_ref) {
@@ -9695,36 +16814,53 @@ int main(int argc, char** argv) {
         check_table();
         check_reference_schemas();
         check_band_reach();
+        check_attn_gqa16_selection();
         check_logits_head_layout();
         check_shapes();
         check_moe_band_overrun();
         check_moe_numerics();
         check_moe_i8a8_numerics();
+        check_moe_i8a8_ag256_numerics();
         check_router_gemm_numerics();
         check_router_gemm_m64_numerics();
         check_router_gemm_m16_numerics();
         check_moe_w4nl_numerics();
         check_moe_iqr_numerics();
+        check_moe_inv_numerics();
         check_conv_numerics();
         check_rope_numerics();
-        check_rope_cache_numerics();
         check_rope_yarn_numerics();
         check_rope_table_numerics();
         check_index_ops_numerics();
         check_prefetch_numerics();
+        check_mla_attn_numerics();
+        check_mla_expand_paged();
+        check_rows_against_libref();
+        check_dsa_numerics();
+        check_moe_mod4_numerics();
+        check_gemm_logits_numerics();
         check_ar_two_rank();
+        check_gate_quant_fp8_numerics();
         check_mul_weight_numerics();
         check_chan_affine_numerics();
         check_gemm_nt_bias_numerics();
-        check_rope_mc_numerics();
         check_attn_vit_h72_numerics();
+        check_hca_vha_vsa_numerics();
+        check_attn_dense_lattice_numerics();
+        check_attn_wave2_families_numerics();
         check_attn_decode_h128_gqa4();
-        check_rope_axial_numerics();
         check_attn_depth();
         check_attn_decode_h256_i8();
         check_kv_i4r();
+        check_attn_gq_h256_bs4();
+        check_attn_gq_h256_rot();
         check_attn_qrow_tree_numerics();
+        check_attn_sink_rel_numerics();
+        check_attn_window_anchor_numerics();
+        check_attn_window_sink_numerics();
         check_i8a8_numerics();
+        check_wa8_numerics();
+        check_w8a8_split_bitexact();
         check_qk_norm_rope_gate_kv_store_i8_numerics();
         check_qk_norm_rope_gate_kv_store_bf16_numerics();
         check_kv_store_i8_numerics();
@@ -9733,6 +16869,11 @@ int main(int argc, char** argv) {
         check_dflash_markov_numerics();
         check_dflash_tree_numerics();
         check_w2a8_halo_numerics();
+        check_inta8_m16_numerics();
+        check_wa8_tiled_numerics();
+        check_bf16x12_numerics();
+        check_i8a8_row_numerics();
+        check_i8a8_multi_numerics();
         check_gelu_softcap_numerics();
         check_norm_join_numerics();
         check_gate_had_numerics();
@@ -9746,8 +16887,15 @@ int main(int argc, char** argv) {
         check_gdn_conv_recurrent_tree_numerics();
         check_gdn_conv_recurrent_had_tree_numerics();
         check_logits_i8_numerics();
+        check_stream_gate_add_numerics();
+        check_quant_roundtrip_numerics();
+        check_rope_rows_roundtrip_numerics();
+        check_router_scored_topk_numerics();
+        check_logits_gemm_wmma_numerics();
+        check_logits_verify_numerics();
         check_gemm_device_weight();
         check_gemm_bf16_ragged_numerics();
+        check_gemm_m16_pitched();
 
         std::vector<std::string> names;
         const int n = rows();
@@ -9822,9 +16970,27 @@ int main(int argc, char** argv) {
         return (failed || g_fail) ? 1 : 0;
     }
 
+    /* --case w8a8_split: w8a8 ordered split-K bit-exactness alone. */
+    if (!std::strcmp(g_case, "w8a8_split")) {
+        check_w8a8_split_bitexact();
+        dlclose(h);
+        return g_fail ? 1 : 0;
+    }
     /* --case attn_h256: the by-value h256 attention set alone. */
     if (!std::strcmp(g_case, "attn_h256")) {
         check_attn_decode_h256_i8();
+        dlclose(h);
+        return g_fail ? 1 : 0;
+    }
+    /* --case moe_iqr: the routed-IQR value checks alone. */
+    if (!std::strcmp(g_case, "moe_iqr")) {
+        check_moe_iqr_numerics();
+        dlclose(h);
+        return g_fail ? 1 : 0;
+    }
+    /* --case m16_pitched: the halo m16 GEMM with row-pitched operands. */
+    if (!std::strcmp(g_case, "m16_pitched")) {
+        check_gemm_m16_pitched();
         dlclose(h);
         return g_fail ? 1 : 0;
     }
@@ -9838,6 +17004,12 @@ int main(int argc, char** argv) {
     /* --case kv_i4r: the rotated caches' store and attention checks alone. */
     if (!std::strcmp(g_case, "kv_i4r")) {
         check_kv_i4r();
+        dlclose(h);
+        return g_fail ? 1 : 0;
+    }
+    /* --case ref_table: the by-value rows-against-libref table alone. */
+    if (!std::strcmp(g_case, "ref_table")) {
+        check_rows_against_libref();
         dlclose(h);
         return g_fail ? 1 : 0;
     }

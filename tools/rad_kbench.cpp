@@ -1084,7 +1084,9 @@ private:
                  const Drawn& d, Bytes* laid, RadTensor* desc);
     bool lay_out_table(const KfCase& c, size_t k, const RadOpSchema* schema, const Run& run,
                        Bytes* laid, RadTensor* desc);
-    int  record_case(const KfCase& base, KfCase* out, std::string* why);
+    int  record_case(const KfCase& base, KfCase* out, std::string* why,
+                     bool* refused = nullptr);
+    bool reference_refuses(const KfCase& c, std::string* why);
     int  rerecord();
     int  record_rows();
     int  finish();
@@ -1093,6 +1095,10 @@ private:
     LoadedPlugins plugins_;
     Registry* reg_ = nullptr;
     std::string ref_name_;
+    /* Whether the reference refuses the case being replayed (reference_refuses), asked at most
+     * once a case: 0 not yet asked, 1 it serves it, -1 it refuses it, for refusal_why_. */
+    int ref_refusal_ = 0;
+    std::string refusal_why_;
     std::vector<std::string> libs_;            /* under test, hierarchy order */
     std::vector<Kfixture> fx_;
     Stats st_;
@@ -1221,13 +1227,37 @@ std::string oracle_name(const Kfixture& fx) {
     return fx.oracle.substr(0, fx.oracle.find('@'));
 }
 
-/* The recorded parameters as a geometry. */
+/* The recorded parameters as a geometry.
+ *
+ * `max_seqlen` is a capacity (RAD_PROLE_CAPACITY): the caller's bound on every sequence of the
+ * cu_seqlens operand, which a kernel may size its grid by (attn_dense). The draw splits the case's
+ * M rows evenly over the recorded number of sequences, so at a swept M a sequence can be longer
+ * than the recorded bound, and a kernel that trusts it leaves the rows past it unwritten. libref
+ * ignores the bound, so raising it to the longest drawn sequence keeps the recorded reference; a
+ * row that serves only shorter sequences then no longer claims the case. */
 Geometry case_geometry(const KfCase& c) {
     Geometry g;
     for (const KfParam& p : c.params) {
         if (p.kind == RAD_P_INT)      g.set_i(p.key, p.i);
         else if (p.kind == RAD_P_F64) g.set_f(p.key, p.d);
         else if (p.kind == RAD_P_STR) g.set_s(p.key, p.s);
+    }
+    long long msl = 0;
+    if (g.get_i("max_seqlen", &msl) && msl > 0 && c.m > 0) {
+        for (const KfOperand& d : c.opd) {
+            if (d.absent || !d.is_index || !d.idx_cu) continue;
+            int64_t n = 1;
+            for (int64_t x : d.shape) n *= x;
+            const int64_t S = n > 1 ? n - 1 : 1;   /* kf_draw's split: cu[i] = i * M / S */
+            int64_t longest = 0;
+            for (int64_t i = 0; i < S; ++i)
+                longest = std::max(longest, ((i + 1) * c.m) / S - (i * c.m) / S);
+            long long cd = 1;
+            if (!g.get_i("cu_div", &cd) || cd < 1) cd = 1;
+            const long long rows = (longest + cd - 1) / cd;
+            if (rows > msl) g.set_i("max_seqlen", rows);
+            break;
+        }
     }
     return g;
 }
@@ -1406,6 +1436,7 @@ void Replay::replay_case(size_t fi, const KfCase& recorded) {
             input_hash = kb::hash_combine(input_hash, d.fp);
         }
     }
+    ref_refusal_ = 0;
     for (const Run& r : runs) run_one(fi, c, schema, in, input_hash, r);
 }
 
@@ -1711,6 +1742,20 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
             ph_.launch_by_lib[lib] += sec;
             checked_s = sec;
         }
+        std::string ref_why;
+        if (s < 0 &&
+            (s == RAD_E_SHAPE || s == RAD_E_DTYPE || s == RAD_E_ALIGN || s == RAD_E_STRIDE) &&
+            reference_refuses(c, &ref_why)) {
+            /* The reference refuses the recorded operands too, so they are not what the op
+             * takes now (an int8 cache recorded without its scales' bytes, say): the fixture is
+             * stale, and this row is unknown to the ratchet rather than failed. */
+            nm_.stale[c.op + "  (" + ref_name_ + " refuses the recorded operands too -- " +
+                      ref_why + " -- re-record this fixture)"]++;
+            ++st_.stale;
+            cov_[fi][lib].unknown.insert(row->info->name);
+            release();
+            return;
+        }
         if (s < 0) {
             /* A kernel refusing a geometry its own constraints accepted is a bug in the row
              * (spec §17). */
@@ -1815,8 +1860,12 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
         /* The digest above is computed with the sketch only where the recording has one. */
         kb::Digest cmp = mine;
         if (d.sketch.empty()) cmp.sketch.clear();
-        const kb::OpdVerdict v = kb::judge_operand(d, cmp, pos_seed, tk, exact, tie);
+        const kb::OpdVerdict v =
+            kb::judge_operand(d, cmp, pos_seed, tk, exact, tie, kb::defined_extent(c.op, g, nm));
         per_opd += fmt("%s%s=%.3e", per_opd.empty() ? "" : " ", nm, v.rel);
+        if (v.partial)
+            per_opd += fmt("(first %lld defined, %lld sample(s) there)",
+                           (long long)kb::defined_extent(c.op, g, nm), (long long)v.judged);
         if (v.index && (v.index_mismatch || v.ties))
             per_opd += fmt("(%lld id(s) wrong, %lld tie(s))", (long long)v.index_mismatch,
                            (long long)v.ties);
@@ -1929,7 +1978,8 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
 /* The reference's answer to `base`, written into `out` (a copy of `base` with every written
  * operand's reference replaced): the case drawn as a replay draws it, the reference's host row
  * launched, each output reduced with its sketch. RAD_OK, or an error with `why`. */
-int Replay::record_case(const KfCase& base, KfCase* out, std::string* why) {
+int Replay::record_case(const KfCase& base, KfCase* out, std::string* why, bool* refused) {
+    if (refused) *refused = false;
     *out = base;
     const RadOpSchema* schema = reg_->schema(base.op);
     if (!schema) { *why = "no plugin declares a schema for it"; return RAD_E_NOSCHEMA; }
@@ -1988,6 +2038,7 @@ int Replay::record_case(const KfCase& base, KfCase* out, std::string* why) {
     }
     if (s < 0) {
         *why = std::string(run.row->info->name) + " refused it: " + rad_strerror(s);
+        if (refused) *refused = true;
         return s;
     }
     PhaseTimer pt(&ph_, kb::PH_COMPARE);
@@ -2019,6 +2070,22 @@ std::string today() {
     const std::time_t now = std::time(nullptr);
     std::strftime(day, sizeof day, "%Y-%m-%d", std::gmtime(&now));
     return day;
+}
+
+/* Whether the reference's host row refuses `c`'s recorded operands, as recording it again would
+ * find: asked when a row under test refuses a geometry its constraints accept, once a case. A
+ * reference that cannot be asked (no host row, over budget) does not refuse. */
+bool Replay::reference_refuses(const KfCase& c, std::string* why) {
+    if (!ref_refusal_) {
+        KfCase scratch;
+        std::string w;
+        bool refused = false;
+        (void)record_case(c, &scratch, &w, &refused);
+        ref_refusal_ = refused ? -1 : 1;
+        refusal_why_ = w;
+    }
+    if (ref_refusal_ < 0) *why = refusal_why_;
+    return ref_refusal_ < 0;
 }
 
 int Replay::rerecord() {
@@ -2209,9 +2276,23 @@ int Replay::finish() {
      * shrink. Meaningless under an --op filter, which reaches fewer on purpose. */
     int lost = 0;
     if (!o_.coverage_dir.empty() && o_.op_filters.empty()) {
+        /* A device row this card has no code for (a library built for another architecture, on
+         * a host with cards of several) cannot be reached here: it is unknown, as a row a memory
+         * skip kept from running is, so it neither fails the ratchet nor leaves it on a write. */
+        std::map<std::string, std::set<std::string>> no_code;
+        for (const KernelRow& r : reg_->rows())
+            if (r.info && r.info->domain == RAD_DOMAIN_DEVICE && !reg_->row_runs_on_device(r))
+                no_code[r.plugin].insert(r.info->name);
         for (size_t fi = 0; fi < fx_.size(); ++fi) {
             for (const std::string& lib : libs_) {
-                const Coverage& cv = cov_[fi][lib];
+                Coverage cv = cov_[fi][lib];
+                const auto nc = no_code.find(lib);
+                if (nc != no_code.end()) {
+                    cv.unknown.insert(nc->second.begin(), nc->second.end());
+                    if (fi == 0)
+                        std::printf("coverage: %s has no device code for this card; its %zu device "
+                                    "row(s) are not judged here\n", lib.c_str(), nc->second.size());
+                }
                 const std::string path =
                     o_.coverage_dir + "/" + kb::rows_file_name(o_.fixtures[fi], lib);
                 bool exists = false;

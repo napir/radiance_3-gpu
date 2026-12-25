@@ -353,6 +353,52 @@ TEST(an_encoding_is_stored_once_however_many_weights_share_it) {
     f.close();
 }
 
+/* A weight whose planes are another's byte for byte (a tied head) names that weight's bytes: one
+ * copy in the file, two entries, each a whole weight of its own name to a reader. Only a dense
+ * weight of the same encoding and shape can be shared, and nothing is written through the sharer. */
+TEST(a_weight_can_name_another_weights_planes) {
+    const std::string path = radtest::tmp_path("same_as");
+    RadWriter w;
+    REQUIRE_OK(w.begin(path.c_str()));
+    w.set_arch("radtest");
+    const RadWriter::Weight out = mkw("output.weight", plain_bf16(), 128, 64, -1, -1, 0);
+    const Planes p = planes_of(out, SEED_OUT);
+    const int64_t oi = w.add_weight(out);
+    REQUIRE(oi >= 0);
+    RadWriter::Weight tok = mkw("token_embd.weight", plain_bf16(), 128, 64, -1, -1, 0);
+    tok.quantizer = "cast";
+    std::string err = stderr_of([&] {
+        CHECK(w.add_same_as(mkw("x.weight", plain_bf16(), 64, 128, -1, -1, 0), oi) < 0);
+        CHECK(w.add_same_as(mkw("y.weight", int4_g32(), 128, 64, -1, -1, 0), oi) < 0);
+        CHECK(w.add_same_as(mkw("z.weight", plain_bf16(), 128, 64, 0, 1, 0), oi) < 0);
+        CHECK(w.add_same_as(tok, 7) < 0);
+    });
+    CHECK(err.find("cannot share its planes") != std::string::npos);
+    const int64_t ti = w.add_same_as(tok, oi);
+    REQUIRE(ti >= 0);
+    CHECK(w.add_same_as(mkw("w.weight", plain_bf16(), 128, 64, -1, -1, 0), ti) < 0);
+    CHECK_OK(w.write_plane(oi, 0, 0, p.ptr[0], (int64_t)p.bytes[0].size()));
+    CHECK(w.write_plane(ti, 0, 0, p.ptr[0], 16) < 0);
+    REQUIRE_OK(w.finish());
+
+    RadFile f;
+    REQUIRE_OK(f.open(path.c_str()));
+    REQUIRE_EQ(f.entry_count(), (int64_t)2);
+    const RadFileEntry* a = f.find("output.weight");
+    const RadFileEntry* b = f.find("token_embd.weight");
+    REQUIRE(a && b);
+    CHECK_EQ(a->offset, b->offset);
+    CHECK_EQ(a->bytes, b->bytes);
+    CHECK_EQ(f.plane(*a, 0).offset, f.plane(*b, 0).offset);
+    CHECK_EQ(std::string(f.str(b->quantizer)), std::string("cast"));
+    CHECK(std::memcmp(f.data(*b), p.bytes[0].data(), p.bytes[0].size()) == 0);
+    struct stat st{};
+    REQUIRE_EQ(::stat(path.c_str(), &st), 0);
+    CHECK_EQ((uint64_t)st.st_size, a->offset + a->bytes);
+    f.close();
+    ::unlink(path.c_str());
+}
+
 /* ------------------------------------------------------------------ alignment */
 TEST(alignment_invariants) {
     Built b = write_model("align");

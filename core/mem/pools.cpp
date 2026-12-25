@@ -167,7 +167,7 @@ std::string Pool::report() const {
 /* ------------------------------------------------------------------ Pools */
 
 int Pools::configure(const Config& cfg, int64_t vram_capacity,
-                     MemAllocator* device, MemAllocator* host) {
+                     MemAllocator* device, MemAllocator* host, int rank) {
     configured_ = false;
     fit_report_.clear();
 
@@ -177,7 +177,7 @@ int Pools::configure(const Config& cfg, int64_t vram_capacity,
     const int64_t MiB = 1024 * 1024;
     const int64_t w  = cfg.vram_weights_mib  * MiB;
     const int64_t kv = cfg.vram_kv_mib       * MiB;
-    const int64_t hp = cfg.host_pool_total_mib() * MiB;
+    const int64_t hp = cfg.host_pool_total_mib_for_rank(rank) * MiB;
 
     /* The budgets were resolved by core/mem/vram_budget.cpp (from the card, the measured driver
      * residency and the computed arena); this refuses rather than re-deciding them (spec §6). A

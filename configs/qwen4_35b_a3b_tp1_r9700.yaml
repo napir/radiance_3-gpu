@@ -1,0 +1,20 @@
+server:
+  host: 127.0.0.1
+  kernels: libr4d,libavx,libgeneric,spechub
+cards: all
+memory:
+  gpu-headroom-mib: 512
+models:
+  qwen4-35b-a3b-iq4r:
+    model: /path/to/qwen4-35b-a3b-iq4r-v4-df2.rad
+    max-model-len: 32768
+    max-num-seqs: 1
+    mm-max-patches: 0
+    embedding-placement: vram
+    max-num-batched-tokens: 8192
+    prefill-span: 4
+    prefill-tail-snapshot: off
+    kv-cache-dtype: bf16
+    weight-prefetch: off
+    draft-depth: adaptive
+    draft-depth-stop: 0.55

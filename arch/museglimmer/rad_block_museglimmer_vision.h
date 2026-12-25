@@ -230,6 +230,7 @@ struct MuseTower {
     int64_t depth = 0, width = 0, heads = 0, head_dim = 0, ff = 0, patch = 0, temporal = 0;
     int64_t merge = 0, side = 0, npos = 0, proj_ff = 0, out_hidden = 0, n_embd = 0;
     int64_t patch_dim = 0, P = 0;
+    int64_t video_compression = 1, video_pool = 1;
     double  eps = 1e-5;          /* ln_pre / ln_post; the blocks hard-code 1e-5 */
     float   theta = 10000.0f;
     bool    on = false;
@@ -247,10 +248,11 @@ struct MuseTower {
     MuseVisionLinear a1, a2, proj;
     MuseVisionAct a_width, a_ff, a_merged, a_projector;
     rad_op op_patch = 0, op_pos = 0, op_lpre = 0, op_wo = 0, op_gidx = 0, op_ginv = 0;
-    rad_op op_lpost = 0, op_merge = 0, op_g1 = 0, op_g2 = 0, op_perc = 0;
+    rad_op op_lpost = 0, op_merge = 0, op_vpool = 0, op_vmerge = 0, op_g1 = 0, op_g2 = 0, op_perc = 0;
     rad_buf b_x = 0, b_h = 0, b_p = 0, b_qkv = 0, b_att = 0, b_ff = 0;
-    rad_buf b_idx = 0, b_inv = 0, b_pos = 0, b_cuw = 0;
+    rad_buf b_idx = 0, b_inv = 0, b_pos = 0, b_cuw = 0, b_vcrd = 0;
     rad_buf b_mh = 0, b_m1 = 0, b_m2 = 0, b_out = 0;
+    mutable std::vector<int32_t> host_vcrd;
     char    sec[48] = {};
 
     /* Whether the container carries this family's tower. */
@@ -308,11 +310,40 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
     }
     npos = side * side;
     /* The merge is `pixtral_merge`, whose kernels fold a 2x2 block: the only factor Muse Glimmer
-     * ships and the only one the op serves. */
+     * ships and the only one the op serves. Muse Glimmer 1.5 adds `video_compression_ratio: 4`
+     * (2x2 spatial average pooling before pixel shuffle on video passes only; 1 on 1.0).
+     * Note: `grid_embed_pad` already indexes the position table with (row / H, col / W) ("ij"),
+     * matching Muse Glimmer 1.5's `use_ij_pos_encoding: true` while leaving 1.0 unchanged. */
     if (merge != 2) {
         fprintf(stderr, "radiance: museglimmer: this vision tower states merge_size %lld; the "
                         "merge op folds a 2x2 block\n", (long long)merge);
         return RAD_E_UNSUPPORTED;
+    }
+    video_compression = rad_meta_geti(m, "vision_config.video_compression_ratio",
+                                      rad_meta_geti(m, "processor.video_processor.video_compression_ratio", 1));
+    {
+        if (video_compression < 1) {
+            fprintf(stderr, "radiance: museglimmer: this vision tower states "
+                            "video_compression_ratio %lld; it must be a positive perfect square\n",
+                    (long long)video_compression);
+            return RAD_E_INVAL;
+        }
+        int64_t vp = (int64_t)std::sqrt((double)video_compression);
+        while (vp > 0 && vp > video_compression / vp) --vp;
+        while (vp + 1 <= video_compression / (vp + 1)) ++vp;
+        if (vp < 1 || video_compression % vp != 0 || video_compression / vp != vp) {
+            fprintf(stderr, "radiance: museglimmer: this vision tower states "
+                            "video_compression_ratio %lld; it must be a positive perfect square\n",
+                    (long long)video_compression);
+            return RAD_E_INVAL;
+        }
+        if (video_compression != 1 && video_compression != 4) {
+            fprintf(stderr, "radiance: museglimmer: this vision tower states "
+                            "video_compression_ratio %lld; it serves 1 or 4\n",
+                    (long long)video_compression);
+            return RAD_E_UNSUPPORTED;
+        }
+        video_pool = vp;
     }
     /* The exact-erf GELU is what this tower and its adapter state; another activation is another
      * tower (the reference would compute a different function). */
@@ -381,15 +412,16 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
      * width and the projection is declared at it, so no separate check exists. */
 
     const int64_t mm = merge * merge;
+    const int64_t vmm = mm * video_compression;
     P = ctx->max_enc_patches;
     if (ctx->shape_probe) {
         /* A sizing declare: rows follow the probe's step (rounded to whole merged rows), keeping
          * the activations out of the levels a decode step runs at. The kernel bands stay at the
          * real pass: the engine runs the real declare's kernels at every level. */
         const int64_t r = std::min<int64_t>(P, ctx->max_tok);
-        P = std::max<int64_t>(mm, r / mm * mm);
+        P = std::max<int64_t>(vmm, r / vmm * vmm);
     }
-    if (P % mm) return RAD_E_SHAPE;
+    if (P % mm || (video_pool > 1 && P < vmm)) return RAD_E_SHAPE;
     const int64_t R = P / mm;
     const int64_t ACC = RAD_ACCESS_PER_REQUEST;
     /* The window side in patches (the reference states it in pixels and divides by patch_size).
@@ -485,12 +517,13 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
     b_inv = decl_b(b, nm.f("v.inv"), RAD_I32,  { P });
     b_pos = decl_b(b, nm.f("v.pos"), RAD_I32,  { 2, P });
     b_cuw = decl_b(b, nm.f("v.cuw"), RAD_I32,  { P + 1 });
+    b_vcrd = video_pool > 1 ? decl_b(b, nm.f("v.vcrd"), RAD_I32, { 4, R }) : 0;
     b_mh  = decl_b(b, nm.f("v.mh"),  RAD_BF16, { R, mm * width });
     b_m1  = decl_b(b, nm.f("v.m1"),  RAD_BF16, { R, proj_ff });
     b_m2  = decl_b(b, nm.f("v.m2"),  RAD_BF16, { R, proj_ff });
     b_out = decl_b(b, nm.f("v.out"), RAD_BF16, { R, n_embd });
     if (!b_x || !b_h || !b_p || !b_qkv || !b_att || !b_ff || !b_idx || !b_inv || !b_pos || !b_cuw ||
-        !b_mh || !b_m1 || !b_m2 || !b_out)
+        (video_pool > 1 && !b_vcrd) || !b_mh || !b_m1 || !b_m2 || !b_out)
         return RAD_E_INVAL;
 
     bool width_i8 = false, ff_i8 = false;
@@ -580,6 +613,25 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
                                        RAD_INT("merge", merge), RAD_STR("dtype", "bf16")),
                             RAD_NOWEIGHTS),
                   { b_x }, { b_mh });
+    op_vpool = 0;
+    op_vmerge = 0;
+    if (video_pool > 1) {
+        /* Muse Glimmer 1.5 compressed video: fold each 2x2 patch block with op_merge into
+         * channel-major [P/4, 4*width], average the 4 consecutive spatial entries per channel in
+         * f32 back to [P/4, width] with pool_cols, then fold the pooled grid with op_vmerge. */
+        op_vpool  = rw(b, RAD_OP(b, "pool_cols",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", mm * width),
+                                            RAD_INT("k", mm), RAD_STR("dtype", "bf16")),
+                                 RAD_NOWEIGHTS),
+                       { b_mh }, { b_h });
+        op_vmerge = rw(b, RAD_OP(b, "pixtral_merge",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", width),
+                                            RAD_INT("merge", merge), RAD_STR("dtype", "bf16")),
+                                 RAD_NOWEIGHTS),
+                       { b_h, b_vcrd }, { b_mh });
+        if (!op_vpool || !op_vmerge) return RAD_E_INVAL;
+        host_vcrd.assign((size_t)(4 * R), 0);
+    }
     /* The adapter: both linears bias-less, gelu between and after (the reference's
      * act(fc2(act(fc1(x))))). The GELU stays its own op, as it was on the BF16 path. */
     RAD_ARCH_TRY(a1.ops(b, R, b_mh, b_m1, a_merged));
@@ -616,11 +668,12 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
         int64_t nfull = 0;
         for (int64_t l = 0; l < depth; ++l) nfull += full[(size_t)l];
         rad_note(b, "vision tower: %lld blocks of %lld (%lld heads x %lld), ff %lld, patch %lld x "
-                    "%lld x %lld, merge %lld, windows of %lld patches (%lld full attention); "
+                    "%lld x %lld, merge %lld%s, windows of %lld patches (%lld full attention); "
                     "%lld patches a pass -> %lld rows of %lld",
                  (long long)depth, (long long)width, (long long)heads, (long long)head_dim,
                  (long long)ff, (long long)temporal, (long long)patch, (long long)patch,
-                 (long long)merge, (long long)side, (long long)nfull, (long long)P, (long long)R,
+                 (long long)merge, video_pool > 1 ? " (video compression 4x)" : "",
+                 (long long)side, (long long)nfull, (long long)P, (long long)R,
                  (long long)n_embd);
     }
     on = true;
@@ -662,8 +715,17 @@ inline void muse_tap(RadCtx* c, const char* tag, rad_buf b, int64_t rows, int64_
 
 inline void MuseTower::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t Pn = batch->enc_n_patch, S = batch->enc_n_seg;
-    const int64_t mm = merge * merge, Rn = Pn / mm;
-    if (!on || Pn <= 0 || Pn > P || Pn % mm || S <= 0 || !batch->enc_coord || !batch->enc_cu ||
+    const int64_t mm = merge * merge;
+    const bool is_vid = (batch->enc & RAD_MM_VIDEO) != 0;
+    const bool is_img = (batch->enc & RAD_MM_IMAGE) != 0;
+    if (video_pool > 1 && is_vid && is_img) {
+        rad_step_fail(c, "a compressed-video vision tower cannot mix images and video in one pass");
+        return;
+    }
+    const bool vpool = video_pool > 1 && is_vid;
+    const int64_t out_div = vpool ? (mm * video_compression) : mm;
+    const int64_t Rn = Pn / out_div;
+    if (!on || Pn <= 0 || Pn > P || Pn % out_div || S <= 0 || !batch->enc_coord || !batch->enc_cu ||
         !batch->enc_seg_h || !batch->enc_seg_w || !batch->enc_pixels) {
         rad_step_fail(c, "an encoder pass this program's vision tower cannot serve: no tower, or "
                          "more patches than it was declared for, or not whole merged rows");
@@ -677,6 +739,42 @@ inline void MuseTower::step(RadCtx* c, const RadBatch* batch) const {
     if (n_win > P) {
         rad_step_fail(c, "an encoder pass whose window count exceeds the tower's declared rows");
         return;
+    }
+    const int64_t P_pool = Pn / mm;
+    const int64_t R_decl = P / mm;
+    if (vpool) {
+        /* Validate compressed-video segment grids and prepare pooled coordinates upfront before
+         * issuing any GPU ops, so an invalid batch fails cleanly with zero ops issued. Each rank
+         * owns its own MuseTower slot and Engine::run_encodes syncs all rank streams at pass end,
+         * so reusing host_vcrd across passes is race-free. */
+        const int64_t div_side = merge * video_pool;
+        if ((int64_t)host_vcrd.size() != 4 * R_decl) host_vcrd.resize((size_t)(4 * R_decl));
+        std::fill(host_vcrd.begin(), host_vcrd.end(), 0);
+        int64_t at = 0;
+        for (int64_t s = 0; s < S; ++s) {
+            const int64_t sh = batch->enc_seg_h[s], sw = batch->enc_seg_w[s];
+            if (sh <= 0 || sw <= 0 || sh % div_side || sw % div_side) {
+                rad_step_fail(c, "a compressed video segment's grid is not divisible by "
+                                 "merge * pool_factor");
+                return;
+            }
+            const int64_t ph = sh / video_pool, pw = sw / video_pool;
+            if (ph > (P_pool - at) / pw) {
+                rad_step_fail(c, "the compressed video segments exceed the pass's pooled patches");
+                return;
+            }
+            for (int64_t r = 0; r < ph; ++r)
+                for (int64_t col = 0; col < pw; ++col, ++at) {
+                    host_vcrd[(size_t)(0 * R_decl + at)] = (int32_t)r;
+                    host_vcrd[(size_t)(1 * R_decl + at)] = (int32_t)col;
+                    host_vcrd[(size_t)(2 * R_decl + at)] = (int32_t)ph;
+                    host_vcrd[(size_t)(3 * R_decl + at)] = (int32_t)pw;
+                }
+        }
+        if (at != P_pool) {
+            rad_step_fail(c, "the compressed video segments do not cover the pass's pooled patches");
+            return;
+        }
     }
     /* Patches, coordinates (planes 0-3: row, column, segment height, segment width, in patches)
      * and the frame boundaries, staged by the core. The full layers read the frame boundaries
@@ -716,10 +814,30 @@ inline void MuseTower::step(RadCtx* c, const RadBatch* batch) const {
     }
     RAD_ISSUE_N(c, op_ginv, Pn, brows(b_p, Pn), brows(b_inv, Pn), brows(b_x, Pn));
     muse_tap(c, "v.ginv", b_x, Pn, width);
-    /* ln_post over the P patches, then the reference's pixel_shuffle into merged rows. */
+    /* ln_post over the P patches, then (for compressed video) 2x2 spatial average pooling,
+     * then the reference's pixel_shuffle into merged rows. */
     RAD_ISSUE_N(c, op_lpost, Pn, brows(b_x, Pn), RAD_W(lw_post), RAD_W(lb_post), brows(b_x, Pn));
     muse_tap(c, "v.lnpost", b_x, Pn, width);
-    RAD_ISSUE_N(c, op_merge, Pn, brows(b_x, Pn), crd, brows(b_mh, Rn));
+    if (!vpool) {
+        RAD_ISSUE_N(c, op_merge, Pn, brows(b_x, Pn), crd, brows(b_mh, Rn));
+    } else {
+        RAD_ISSUE_N(c, op_merge, Pn, brows(b_x, Pn), crd, brows(b_mh, P_pool));
+        RAD_ISSUE_N(c, op_vpool, P_pool, brows(b_mh, P_pool), brows(b_h, P_pool));
+        muse_tap(c, "v.vpool", b_h, P_pool, width);
+        /* Stage b_vcrd after op_merge/op_vpool: b_vcrd is only read by op_vmerge, so the arena
+         * planner may alias it with v.x (whose lifetime ended at op_merge). */
+        void* p_vcrd = rad_buf_ptr(c, b_vcrd);
+        if (!p_vcrd || rad_memcpy_async(p_vcrd, host_vcrd.data(),
+                                        (int64_t)(host_vcrd.size() * sizeof(int32_t)),
+                                        rad_stream(c)) < 0) {
+            rad_step_fail(c, "failed to stage pooled coordinates for compressed video");
+            return;
+        }
+        RadOperand vcrd = RAD_B(b_vcrd);
+        vcrd.rows = 4;
+        vcrd.cols = P_pool;
+        RAD_ISSUE_N(c, op_vmerge, P_pool, brows(b_h, P_pool), vcrd, brows(b_mh, Rn));
+    }
     muse_tap(c, "v.merge", b_mh, Rn, mm * width);
     a1.step(c, Rn);
     muse_tap(c, "v.fc1", b_m1, Rn, proj_ff);

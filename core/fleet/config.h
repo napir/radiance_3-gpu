@@ -71,10 +71,17 @@ struct ParkSpec {
      * Full, except that a one-step model (an embedding program) whose cards lack the room for all
      * of it serves at once with its weights read in place until free memory takes them (§7.5). */
     enum class Restore { Auto, Full, Live };
+    /* Its container-backed weights: left on the drive (Container, the default: the park unmaps
+     * them and the restore reads them again and lays them out), or copied to host memory while
+     * the host budget has room past the park's other copies (Ram: the park copies them over the
+     * link, the restore copies them back, and the copy is kept for the next park; copies that do
+     * not fit, or that host room is later wanted for, fall back to the container). */
+    enum class Weights { Container, Ram };
     Vram    vram     = Vram::None;
     int64_t vram_mib = 0;          /* with Vram::Mib: the head of the first-use order kept */
     Ram     ram      = Ram::Allowed;
     Restore restore  = Restore::Auto;
+    Weights weights  = Weights::Container;
 
     bool operator==(const ParkSpec&) const = default;
 };
@@ -99,6 +106,9 @@ struct ModelEntry {
     /* `metadata:`, a JSON object as text, or empty: the operator's own notes on the model, which
      * its /v1/models card carries unchanged. Nothing in the process reads them. */
     std::string              metadata;
+    /* `request-defaults:`, a JSON object as text, or empty: image and video request fields a
+     * request naming this model gets when it leaves them out (server/front.h fill_defaults). */
+    std::string              request_defaults;
 
     bool preloads(size_t n_models) const {
         return pin || preload == Preload::Yes ||
@@ -131,6 +141,8 @@ struct VirtualEntry {
     bool                     balance = false;
     int64_t                  spill = 0; /* pool-spill: 0 never spills */
     std::string              metadata; /* as ModelEntry::metadata */
+    /* As ModelEntry::request_defaults, over the member's own. */
+    std::string              request_defaults;
 };
 
 struct FleetConfig {
@@ -154,9 +166,13 @@ struct FleetConfig {
      * host-headroom-mib and the floor plus what loads in flight will pin. */
     int64_t     host_floor_mib = kDefaultHostFloorMib;
     std::string disk_tier;
-    /* memory.pinned-numa-node: the NUMA node GPU-accessible pinned host memory prefers in place
-     * of the node nearest each card (dev_pinned_numa_node); -1, the default, names none. */
+    /* memory.pinned-numa-node: the NUMA node GPU-accessible pinned host memory prefers (or binds
+     * to when pinned-numa-policy is bind) in place of the node nearest each card
+     * (dev_pinned_numa_node); -1, the default, names none. */
     int         pinned_numa_node = -1;
+    /* memory.pinned-numa-policy: false = prefer (MPOL_PREFERRED, default), true = bind
+     * (MPOL_BIND, forces local page-cache reclaim instead of remote-socket spill). */
+    bool        pinned_numa_bind = false;
     /* memory.keep-sweep-buffers: whether to retain the ~1.5 GiB pinned weight-loader sweep
      * staging pool (`g_sweep_kept`) between model loads for faster hot-swapping. Unset
      * (`std::nullopt`, default): enabled when the fleet declares more than one model, disabled
@@ -205,8 +221,10 @@ struct FleetConfig {
  * line and the key. Nothing is half-applied: on failure *out is left as it was. */
 int load(const std::string& path, FleetConfig* out);
 
-/* The same from text already in memory; `origin` names it in messages. */
-int parse(const std::string& text, const std::string& origin, FleetConfig* out);
+/* The same from text already in memory; `origin` names it in messages. With `dry_run`, host
+ * side effects (@FILE reads, lora-dir stat, api-key-env getenv) are skipped. */
+int parse(const std::string& text, const std::string& origin, FleetConfig* out,
+          bool dry_run = false);
 
 /* The YAML equivalent of a command line, for the message that refuses the removed flags: the
  * flags as one model named after the container, server and memory keys at their levels. A word

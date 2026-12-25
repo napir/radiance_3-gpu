@@ -55,10 +55,16 @@
  */
 #include "r2d_args.h"
 #include "r2d_common.h"
+#include "r2d_i8.h"
 #include "r2d_plugin.h"
 #include "r2d_tile64.h"
 
 namespace {
+
+/* The int8 code paths this unit shares with the routed experts' GEMM (r2d_moe_i8.hip) are the
+ * header's: the lane tree that closes a group, the 16-code unit, and the scale streams' pitch. */
+using r2d_i8::i8_xor_sum;
+using r2d_i8::ld16_i8;
 
 /* IQ8R's scale group along K: one fold a 256 of K, and the bound that makes a group's int32 sum an
  * f32 libref can hold exactly. The narrow form is the same arithmetic a 128 of K at a time, which is
@@ -72,40 +78,6 @@ constexpr int kIQ8RGroupNarrow = 128;
 __device__ __forceinline__ float iq8r_fold(float acc, int32_t sub, float sa, float sb) {
     const float t = (float)sub * sa;
     return acc + t * sb;
-}
-
-/* Sum of `v` over the N lanes of a group, exact for the integers an int8 group sum can take. */
-template <int N>
-__device__ __forceinline__ int32_t i8_xor_sum(int32_t v) {
-    static_assert(N >= 1 && N <= 32 && (N & (N - 1)) == 0, "lane group");
-    if constexpr (N >= 2) v += (int32_t)r2d_xor_lane_u32<1>((uint32_t)v);
-    if constexpr (N >= 4) v += (int32_t)r2d_xor_lane_u32<2>((uint32_t)v);
-    if constexpr (N >= 8) v += (int32_t)r2d_xor_lane_u32<4>((uint32_t)v);
-    if constexpr (N >= 16) v += (int32_t)r2d_xor_lane_u32<8>((uint32_t)v);
-    if constexpr (N >= 32) v += (int32_t)r2d_xor_lane_u32<16>((uint32_t)v);
-    return v;
-}
-
-/* 16 codes as 4 dwords. The codes are bytes, sign and all, so a plain 16-byte load is the whole
- * conversion; the byte-wise path builds the same dwords for an operand whose rows are not 16-byte
- * aligned. */
-template <bool ALIGN16>
-__device__ __forceinline__ void ld16_i8(const int8_t* __restrict__ p, uint32_t* d) {
-    if constexpr (ALIGN16) {
-        const r2d_u32x4 v = *(const __attribute__((address_space(1))) r2d_u32x4*)p;
-        d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = v.w;
-    } else {
-        const uint8_t* __restrict__ q = (const uint8_t*)p;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint8_t* r = q + 4 * i;
-            const uint32_t b0 = *(const __attribute__((address_space(1))) uint8_t*)(r + 0);
-            const uint32_t b1 = *(const __attribute__((address_space(1))) uint8_t*)(r + 1);
-            const uint32_t b2 = *(const __attribute__((address_space(1))) uint8_t*)(r + 2);
-            const uint32_t b3 = *(const __attribute__((address_space(1))) uint8_t*)(r + 3);
-            d[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-        }
-    }
 }
 
 /* ================================================================== decode arm (M <= 16)
@@ -361,24 +333,6 @@ __global__ __launch_bounds__(r2d::kTileThreads) R2D_WAVES(2) void gemm_i8_tile_k
             if (n < N) Y[(size_t)m * y_ld + n] = ep(m, n, acc[i][j]);
         }
     }
-}
-
-/* The row pitch of a scale stream: one scale a (row, group), so `group` a row and the rows as
- * declared. The stored bf16 plane of an IQ8R weight is dense at that width and the loader may hand
- * it over with its codes' declared extents, which is why a dense plane is accepted at either
- * spelling; -1 is a stream this row does not read. */
-static inline long long r2d_scale_pitch(const RadTensor* s, long long group) {
-    if (!s || group <= 0) return -1;
-    const int last = (int)s->rank - 1;
-    if (s->rank == 1) return r2d_dim(s, 0) >= group && s->stride[0] == 1 ? 0 : -1;
-    if (s->rank < 2) return -1;
-    if (r2d_dim(s, last) == group) {
-        if (s->stride[last] != 1) return -1;
-        const long long pitch = s->stride[last - 1];
-        return pitch >= group ? pitch : -1;
-    }
-    /* Declared over the codes' width: the stored plane is dense at the group's width. */
-    return rad_tensor_is_contiguous(s) ? group : -1;
 }
 
 }  /* namespace */

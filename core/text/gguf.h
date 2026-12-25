@@ -15,6 +15,8 @@
 #pragma once
 #include "rad_internal.h"
 
+#include <atomic>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -112,6 +114,12 @@ public:
      * corrupt container, which open() already refuses). */
     const void* tensor_data(const GgufTensor& t) const;
 
+    /* The keys no lookup (find() and the typed reads) has asked for since open, grouped by prefix
+     * in file order ("general: license, tags; quantize.imatrix: file"), and their count in `n`.
+     * `also` holds keys read another way: a plugin's lookups of the copy meta_from_gguf passes
+     * on. rad-convert prints it, so a key nothing interprets is seen at conversion. */
+    std::string unread_summary(const std::set<std::string>& also, size_t* n) const;
+
 private:
     int parse(bool require_tensor_alignment = true);   /* base_ and file_bytes_ set; closes on a refusal */
 
@@ -124,6 +132,7 @@ private:
     uint64_t  data_off_ = 0;
 
     std::vector<GgufKV>     kv_;
+    mutable std::vector<std::atomic<bool>> read_;   /* per kv_, set by find() */
     std::vector<GgufTensor> tensors_;
     std::unordered_map<std::string, size_t> kv_index_;
     std::unordered_map<std::string, size_t> tensor_index_;

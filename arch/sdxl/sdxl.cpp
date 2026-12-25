@@ -1018,6 +1018,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.chunk_bos = kBos;
         d.chunk_eos = kEos;
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+        /* Around 28 steps at 6, as SDXL checkpoints are commonly run. */
+        RAD_ARCH_TRY(rad_gen_recommend(b, 20, 40, 4.0, 8.0));
     }
     rad_note(b, "Stable Diffusion XL -- CLIP ViT-L and bigG, UNet %zu ops (%s prediction%s), "
                 "VAE %zu ops, bf16",

@@ -49,10 +49,10 @@ int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, 
 int decode_image_rgba(const uint8_t* data, size_t n, int64_t max_pixels, FrameRGBA* out,
                       std::string* why);
 
-/* Encodes `px`, [h, w, ch] 8-bit with ch 3 (RGB) or 4 (RGBA), as an image file; `format` is png,
- * jpeg or webp. `quality` 0..100 applies to jpeg and lossy webp (0 or above 100 picks the
- * format's default); png is lossless and webp is lossless at 100. jpeg refuses alpha. Returns
- * RAD_E_UNSUPPORTED, with the reason, for a format this build cannot encode.
+/* Encodes `px`, [h, w, ch] 8-bit with ch 1 (grey), 3 (RGB) or 4 (RGBA), as an image file;
+ * `format` is png, jpeg or webp. `quality` 0..100 applies to jpeg and lossy webp (0 or above 100
+ * picks the format's default); png is lossless and webp is lossless at 100. jpeg refuses alpha.
+ * Returns RAD_E_UNSUPPORTED, with the reason, for a format this build cannot encode.
  *
  * Lossless webp is written by libwebp; FFmpeg's native VP8L decoder refuses some valid
  * libwebp streams ("Invalid data", reproducible with ffmpeg 8.0.1 on a low-colour picture),

@@ -250,6 +250,12 @@ std::string merge_metrics(const std::vector<std::string>& texts) {
 
 /* ------------------------------------------------------------------ the Front */
 
+/* A failed model as a request sees it: once its retry hold is over the next request loads it
+ * again, so it is listed as cold, not failed. */
+Front::State Front::shown(const Entry* e) {
+    return e->state == State::Failed && rad_mono_ns() >= e->retry_ns ? State::Cold : e->state;
+}
+
 const char* Front::state_name(State s) {
     switch (s) {
     case State::Cold:    return "cold";
@@ -308,7 +314,8 @@ void Front::route(const std::string& method, const std::string& path, Handler h)
 void Front::add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
                 bool required, const std::vector<std::string>& members, bool cvec_names,
                 int64_t max_model_len, bool balance, const std::string& declared_caps,
-                const LoraConfig& lora, const std::string& metadata) {
+                const LoraConfig& lora, const std::string& metadata,
+                const std::string& request_defaults) {
     std::lock_guard<std::mutex> lk(mu_);
     /* A name served before (a virtual id that a reload turned into a model, or the reverse)
      * keeps its entry, and `members` restates what it is now: routing and registration land in
@@ -327,6 +334,7 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
             p->declared_caps = declared_caps;
             p->lora = lora;
             p->metadata = metadata;
+            p->request_defaults = request_defaults;
             changed_.notify_all();
             return;
         }
@@ -342,6 +350,7 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
     e->declared_caps = declared_caps;
     e->lora = lora;
     e->metadata = metadata;
+    e->request_defaults = request_defaults;
     entries_.push_back(std::move(e));
 }
 
@@ -363,7 +372,7 @@ void Front::set_room(const std::string& name, bool room) {
 void Front::update(const std::string& name, const std::vector<std::string>& aliases,
                    int64_t wait_ms, bool required, bool cvec_names, int64_t max_model_len,
                    const std::string& declared_caps, bool reconfigured, const LoraConfig& lora,
-                   const std::string& metadata) {
+                   const std::string& metadata, const std::string& request_defaults) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
@@ -375,6 +384,7 @@ void Front::update(const std::string& name, const std::vector<std::string>& alia
             p->declared_caps = declared_caps;
             p->lora = lora;
             p->metadata = metadata;
+            p->request_defaults = request_defaults;
             if (reconfigured) p->caps.clear();
         }
 }
@@ -455,6 +465,17 @@ void Front::fail(const std::string& name, const std::string& why, const char* co
             p->server = nullptr;
         }
     changed_.notify_all();
+}
+
+std::string Front::Entry::card_caps() const {
+    if (!caps.empty()) return caps;
+    if (declared_caps.empty() || cached_caps.empty()) return !declared_caps.empty() ? declared_caps
+                                                                                : cached_caps;
+    json c = json::parse(cached_caps, nullptr, false);
+    const json d = json::parse(declared_caps, nullptr, false);
+    if (!c.is_object() || !d.is_object()) return declared_caps;
+    c.update(d);
+    return c.dump();
 }
 
 void Front::seed_caps(const std::string& name, const std::string& caps) {
@@ -714,6 +735,100 @@ std::string Front::misfit(const std::string& caps, const Ask& a) {
 }
 
 bool Front::fits(const std::string& caps, const Ask& a) { return misfit(caps, a).empty(); }
+
+void Front::fill_defaults(HttpRequest* q, const std::string& path, const std::string& defaults) {
+    if (defaults.empty() || q->method != "POST") return;
+    const bool edit = path == "/v1/images/edits", video = path == "/v1/videos";
+    if (!edit && !video && path != "/v1/images/generations") return;
+    const json d = json::parse(defaults, nullptr, false);
+    if (!d.is_object()) return;
+    /* The request's fields: the JSON body, or a form's text parts. */
+    json b = json::object();
+    if (!q->form.empty()) {
+        for (const FormPart& p : q->form)
+            if (p.filename.empty()) b[p.name] = p.data;
+    } else {
+        bool over = false, deep = false;
+        b = parse_json_bounded(q->body, 0, &over, &deep);
+        if (!b.is_object()) return;
+    }
+    auto given = [&](const char* k) {
+        const auto it = b.find(k);
+        return it != b.end() && !it->is_null();
+    };
+    /* A video's `target` sizes it by aspect_ratio and short_edge; a form carries it as text. */
+    json target = given("target") ? b["target"] : json::object();
+    if (target.is_string()) {
+        bool tover = false, tdeep = false;
+        target = parse_json_bounded(target.get<std::string>(), 0, &tover, &tdeep);
+    }
+    const bool target_sized = target.is_object() &&
+                              ((target.contains("aspect_ratio") && !target["aspect_ratio"].is_null()) ||
+                               (target.contains("short_edge") && !target["short_edge"].is_null()));
+    const bool tagged = given("prompt") && b["prompt"].is_string() &&
+                        b["prompt"].get<std::string>().find("<lora:") != std::string::npos;
+    json add = json::object();
+    for (const auto& [k, v] : d.items()) {
+        if (given(k.c_str()) || k.starts_with("recommended_")) continue;
+        if (k == "rebalance" && video) continue;
+        if ((k == "latent_upscale" || k == "upscale_refine_steps") && !video) continue;
+        if (k == "size" && (edit || given("width") || given("height") || target_sized)) continue;
+        if (k == "guidance_scale" && !video && given("true_cfg_scale")) continue;
+        if (k == "loras" && (given("lora") || tagged)) continue;
+        add[k] = v;
+    }
+    /* Refine steps count only after an upscale, the request's or the default's. */
+    if (add.contains("upscale_refine_steps")) {
+        const json& f = add.contains("latent_upscale") ? add["latent_upscale"] : b.value("latent_upscale", json());
+        const double up = f.is_number()   ? f.get<double>()
+                        : f.is_string()   ? std::strtod(f.get<std::string>().c_str(), nullptr)
+                                          : 0.0;
+        if (!(up > 1.0)) add.erase("upscale_refine_steps");
+    }
+    if (add.empty()) return;
+    if (!q->form.empty()) {
+        for (const auto& [k, v] : add.items())
+            q->form.push_back(FormPart{ k, "", "", v.is_string() ? v.get<std::string>() : v.dump() });
+        return;
+    }
+    for (const auto& [k, v] : add.items()) b[k] = v;
+    q->body = b.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+/* A card with the request defaults it is served with (Front::fill_defaults): the object itself as
+ * `request_defaults`, and the capabilities that state what a request that omits a field gets. */
+static void show_defaults(json* card, const std::string& defaults) {
+    if (defaults.empty()) return;
+    const json d = json::parse(defaults, nullptr, false);
+    if (!d.is_object()) return;
+    json fields = d;
+    fields.erase("recommended_steps");
+    fields.erase("recommended_guidance");
+    if (!fields.empty()) (*card)["request_defaults"] = std::move(fields);
+    const auto c = card->find("capabilities");
+    if (c == card->end() || !c->is_object()) return;
+    json& caps = *c;
+    static const char* const kShown[][2] = {
+        { "num_inference_steps", "image_default_steps" }, { "num_inference_steps", "video_default_steps" },
+        { "size", "image_default_size" },                 { "size", "video_default_size" },
+        { "upscale_refine_steps", "video_upscale_refine_steps" },
+    };
+    for (const auto& [field, k] : kShown)
+        if (d.contains(field) && caps.contains(k)) caps[k] = d[field];
+    if (d.contains("guidance_scale") && caps.value("image_generation", false)) {
+        const double g = d["guidance_scale"].get<double>();
+        const auto off = caps.find("image_guidance_off");
+        const bool guided = off == caps.end() || !off->is_number() || g > off->get<double>();
+        if (off != caps.end() && off->is_number()) caps["image_negative_prompt"] = guided;
+        if (guided) caps["image_default_guidance"] = g;
+        else caps.erase("image_default_guidance");
+    }
+    for (const char* kind : { "image", "video" })
+        if (caps.value(std::string(kind) + "_generation", false))
+            for (const char* r : { "steps", "guidance" })
+                if (d.contains(std::string("recommended_") + r))
+                    caps[std::string(kind) + "_recommended_" + r] = d[std::string("recommended_") + r];
+}
 
 std::string Front::pool_caps(const std::string& routed, const std::vector<std::string>& members) {
     json c = json::parse(routed.empty() ? std::string("{}") : routed, nullptr, false);
@@ -1108,6 +1223,16 @@ static std::string path_canonical(const std::string& p) {
     return out;
 }
 
+void Front::fill_member_defaults(HttpRequest* q, const std::string& model, const Entry* member) {
+    if (model.find(':') != std::string::npos) return;
+    std::string defaults;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        defaults = member->request_defaults;
+    }
+    fill_defaults(q, path_canonical(q->path), defaults);
+}
+
 bool Front::dashboard_read(const HttpRequest& q) {
     if (q.method != "GET") return false;
     const std::string p = path_canonical(q.path);
@@ -1138,6 +1263,38 @@ std::optional<HttpResponse> Front::cold_loras(const std::string& model) {
     for (const auto& [name, path] : lora.adapters) adapters[name] = path;
     return HttpResponse::json_body(
         200, json{{"object", "list"}, {"data", lora::listing(adapters)}}.dump());
+}
+
+/* The routes Server::count_tokens answers. */
+static bool counts_tokens(const std::string& path) {
+    return path == "/v1/chat/completions/input_tokens" ||
+           path == "/chat/completions/input_tokens" || path == "/v1/messages/count_tokens" ||
+           path == "/v1/responses/input_tokens" || path == "/responses/input_tokens";
+}
+
+std::optional<HttpResponse> Front::cold_count(const HttpRequest& q, const std::string& model) {
+    if (!counter_) return std::nullopt;
+    std::string name;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        /* A virtual id's members may count differently; the lease decides which one answers. */
+        const Entry* r = resolve(model);
+        if (!r || !r->members.empty() || r->state == State::Open || r->state == State::Failed)
+            return std::nullopt;
+        const json caps =
+            json::parse(r->card_caps().empty() ? "{}" : r->card_caps(), nullptr, false);
+        if (!caps.is_object() || !caps.contains("chat") || !caps.at("chat").is_boolean() ||
+            !caps.at("chat").get<bool>())
+            return std::nullopt;
+        name = r->name;
+    }
+    const std::shared_ptr<Server> s = counter_(name);
+    if (!s) return std::nullopt;
+    HttpRequest c = q;
+    serve_as(&c, model, name, false);
+    HttpResponse r = s->router().dispatch(std::move(c));
+    if (r.status != 200) return std::nullopt;
+    return r;
 }
 
 /* A re-tune or deletion of a control vector. Uploads die with the model, so a model that is not
@@ -1308,6 +1465,8 @@ HttpResponse Front::forward(HttpRequest q) {
     }
     if (q.method == "GET" && canonical == "/v1/loras")
         if (std::optional<HttpResponse> listed = cold_loras(model)) return std::move(*listed);
+    if (q.method == "POST" && counts_tokens(canonical))
+        if (std::optional<HttpResponse> counted = cold_count(q, model)) return std::move(*counted);
     /* A dashboard read is not a use of the model: it does not bring one back, and it does not
      * keep one that nobody asks anything of from going idle. */
     const bool cvec_change = control_vector_change(q);
@@ -1384,6 +1543,16 @@ HttpResponse Front::forward(HttpRequest q) {
                               "; this request does not bring it back");
         }
     }
+    /* The name's request defaults, before a pool reads what the request asks; the member's own
+     * follow once it is chosen (fill_member_defaults). An adapter's name is another model's. */
+    if (model.find(':') == std::string::npos) {
+        std::string defaults;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (const Entry* a = resolve(model)) defaults = a->request_defaults;
+        }
+        fill_defaults(&q, canonical, defaults);
+    }
     /* A request through a virtual id is read for what it asks of the members (§8.5). */
     std::optional<Ask> ask;
     {
@@ -1431,6 +1600,7 @@ HttpResponse Front::forward(HttpRequest q) {
     const Got g = lease(model, q.path, -1, nullptr, &e, &l, &refusal, caller_is_operator(q),
                         &via_virtual, q.closed, ask ? &*ask : nullptr);
     if (g != Got::Leased) return refusal;
+    if (via_virtual) fill_member_defaults(&q, model, e);
     serve_as(&q, model, e->name, via_virtual);
     HttpResponse r = e->server->router().dispatch(std::move(q));
     if (keepalive_ms_ > 0) keep_alive(r, keepalive_ms_);
@@ -1483,6 +1653,7 @@ HttpResponse Front::forward_waiting(HttpRequest q, const std::string& model,
             return true;
         }
         const std::string path = w->q.path;
+        if (via_virtual) fill_member_defaults(&w->q, w->model, e);
         serve_as(&w->q, w->model, e->name, via_virtual);
         w->inner = e->server->router().dispatch(std::move(w->q));
         if (!w->inner.streaming()) {
@@ -1536,6 +1707,16 @@ static void put_metadata(json* card, const std::string& metadata) {
     if (!metadata.empty()) (*card)["metadata"] = json::parse(metadata, nullptr, false);
 }
 
+/* The request defaults a virtual id serves with: its own over its routed member's. */
+static std::string pool_defaults(const std::string& own, const std::string& member) {
+    if (own.empty() || member.empty()) return own.empty() ? member : own;
+    json d = json::parse(member, nullptr, false);
+    const json o = json::parse(own, nullptr, false);
+    if (!d.is_object() || !o.is_object()) return own;
+    for (const auto& [k, v] : o.items()) d[k] = v;
+    return d.dump();
+}
+
 HttpResponse Front::models(const HttpRequest& q) {
     /* Discovery holds the server alive without marking it used: polling cards must not
      * restart the idle TTL or keep a warm-up model resident. */
@@ -1549,7 +1730,7 @@ HttpResponse Front::models(const HttpRequest& q) {
         bool isv = false;
         /* An adapter's card (base:adapter) is another model's: the base's metadata stays off it. */
         const size_t colon = id.find(':');
-        std::string metadata;
+        std::string metadata, defaults;
         std::vector<std::string> pool;
         std::string widened;
         {
@@ -1559,13 +1740,17 @@ HttpResponse Front::models(const HttpRequest& q) {
                 return refuse(q.path, 404, "not_found_error", "no model '" + id + "' is served here");
             isv = !r->members.empty();
             pool = r->members;
-            if (colon == std::string::npos) metadata = r->metadata;
             Entry* rt = routed_locked(r);
+            if (colon == std::string::npos) {
+                metadata = r->metadata;
+                defaults = isv ? pool_defaults(r->request_defaults, rt ? rt->request_defaults : "")
+                               : r->request_defaults;
+            }
             if (!rt || rt->state != State::Open) {
                 /* A virtual card is addressed by the name asked, alias included (the open
                  * member's rewritten answer below does the same); a plain card keeps its id. */
                 json card = {{"id", isv ? id : r->name}, {"object", "model"}, {"owned_by", "radiance"},
-                             {"state", rt ? state_name(rt->state) : state_name(State::Cold)}};
+                             {"state", state_name(rt ? shown(rt) : State::Cold)}};
                 if (rt && rt->max_model_len > 0) card["max_model_len"] = rt->max_model_len;
                 const std::string caps = isv ? pool_caps_locked(r, rt)
                                              : (rt ? rt->card_caps() : std::string());
@@ -1579,6 +1764,7 @@ HttpResponse Front::models(const HttpRequest& q) {
                     if (rt) card["routes_to"] = rt->name;
                 }
                 put_metadata(&card, metadata);
+                show_defaults(&card, defaults);
                 return HttpResponse::json_body(200, card.dump());
             }
             e = rt;
@@ -1591,7 +1777,7 @@ HttpResponse Front::models(const HttpRequest& q) {
         const std::string proxied = colon != std::string::npos ? id.substr(colon + 1) : e->name;
         one.path = "/v1/models/" + proxied;
         HttpResponse resp = e->server->router().dispatch(std::move(one));
-        if ((isv || !metadata.empty()) && resp.status == 200) {
+        if ((isv || !metadata.empty() || !defaults.empty()) && resp.status == 200) {
             /* The card stays addressed by the name that was asked, and keeps §8.5's markers
              * whether or not a member happened to be open when it was fetched. */
             json card = json::parse(resp.body, nullptr, false);
@@ -1607,31 +1793,35 @@ HttpResponse Front::models(const HttpRequest& q) {
                     }
                 }
                 put_metadata(&card, metadata);
+                show_defaults(&card, defaults);
                 resp.body = card.dump();
             }
         }
         return resp;
     }
     struct Row { Entry* e; std::shared_ptr<void> hold; std::string name; std::vector<std::string> aliases;
-                 State st; bool virt = false; std::string routes, caps, metadata; int64_t ctx = 0; };
+                 State st; bool virt = false; std::string routes, caps, metadata, defaults;
+                 int64_t ctx = 0; };
     std::vector<Row> rows;
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (auto& p : entries_) {
             if (p->removed) continue;
-            Row r{p.get(), nullptr, p->name, p->aliases, p->state};
+            Row r{p.get(), nullptr, p->name, p->aliases, shown(p.get())};
             r.ctx = p->max_model_len;
             r.metadata = p->metadata;
+            r.defaults = p->request_defaults;
             if (!p->members.empty()) {
                 /* A virtual name's card describes the member it currently routes to, with its
                  * capability limits widened across all known pool members. */
                 r.virt = true;
                 r.ctx = 0;
                 if (Entry* t = routed_locked(p.get())) {
-                    r.st = t->state;
+                    r.st = shown(t);
                     r.routes = t->name;
                     r.caps = pool_caps_locked(p.get(), t);
                     r.ctx = t->max_model_len;
+                    r.defaults = pool_defaults(p->request_defaults, t->request_defaults);
                 } else
                     r.st = State::Cold;
             } else if (p->state == State::Open)
@@ -1681,6 +1871,7 @@ HttpResponse Front::models(const HttpRequest& q) {
                 }
                 for (const auto& [k, v] : extra.items()) card[k] = v;
                 put_metadata(&card, row.metadata);
+                show_defaults(&card, row.defaults);
             }
             data.push_back(card);
             if (own)
@@ -1713,7 +1904,7 @@ HttpResponse Front::health(const HttpRequest& q) {
             asked = it->second;   /* the spelling asked for, alias included: §8.5 ties `via` to it */
             e = routed_locked(r);
             if (!e || e->state != State::Open) {
-                json j = {{"status", state_name(e ? e->state : State::Cold)},
+                json j = {{"status", state_name(e ? shown(e) : State::Cold)},
                           {"model", e ? e->name : r->name}};
                 if (via_virtual) j["via"] = asked;
                 if (e && e->state == State::Failed && caller_is_operator(q)) j["error"] = e->why;
@@ -1746,10 +1937,10 @@ HttpResponse Front::health(const HttpRequest& q) {
             if (!p->members.empty()) {
                 /* A virtual name reports the member it routes to; it is never required. */
                 Entry* t = routed_locked(p.get());
-                states[p->name] = state_name(t ? t->state : State::Cold);
+                states[p->name] = state_name(t ? shown(t) : State::Cold);
                 continue;
             }
-            states[p->name] = state_name(p->state);
+            states[p->name] = state_name(shown(p.get()));
             if (!p->required) continue;
             if (p->state == State::Open) held.emplace_back(p.get(), lease_quiet(p.get()));
             else missing += (missing.empty() ? "" : ", ") + p->name;

@@ -36,8 +36,12 @@ int IdleTiers::configure(const Config& c) {
 
     char buf[512];
     if (!host_on()) {
-        report_ = "kv tiers: off (no --prefix-cache-mib); a finished conversation's KV stays in "
-                  "VRAM until the cache evicts it";
+        if (cfg_.unified_off)
+            report_ = "kv tiers: off (unified memory; KV stays resident in shared RAM; "
+                      "set --prefix-cache-save to persist prefixes to disk)";
+        else
+            report_ = "kv tiers: off (no --prefix-cache-mib); a finished conversation's KV stays in "
+                      "VRAM until the cache evicts it";
     } else {
         std::snprintf(buf, sizeof buf,
                       "kv tiers: a finished conversation's KV is copied to host memory at once "
@@ -771,6 +775,17 @@ void IdleTiers::cut_session(uint64_t id, int64_t keep_blocks, int64_t keep_token
     if ((int64_t)s.chain.size() <= keep_blocks) return;
     s.chain.resize((size_t)keep_blocks);
     s.n_tokens = keep_tokens;
+}
+
+int64_t IdleTiers::session_count() const {
+    std::lock_guard lk(mu_);
+    return (int64_t)sessions_.size();
+}
+
+int64_t IdleTiers::sessions_at_root(const BlockHash& root) const {
+    std::lock_guard lk(mu_);
+    const auto it = roots_.find(root);
+    return it == roots_.end() ? 0 : (int64_t)it->second.size();
 }
 
 std::vector<IdleTiers::SessionInfo> IdleTiers::sessions(Occupancy* occ) const {

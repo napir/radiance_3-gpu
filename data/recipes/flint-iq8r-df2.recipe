@@ -1,0 +1,54 @@
+# flint-iq8r-df2.recipe -- Recursive Flint with an IQ8R trunk and rotated int8 experts, as
+# flint-iq8r.recipe makes it, with incoai's DFlash2 drafter (incoai/Flint-DFlash2) merged in.
+# Served by arch/flint; one recipe for Flint 1.0 and 1.1.
+#
+#   rad-convert <flint checkpoint> --draft-model <Flint-DFlash2> \
+#       --add data/flint-zero-bias.safetensors \
+#       --recipe data/recipes/flint-iq8r-df2.recipe \
+#       --chat-template deploy/chat-templates/flint-chat-template.jinja \
+#       -o flint-iq8r-df2.rad
+#
+# The trunk rules are flint-iq8r.recipe's, unchanged (see its notes).
+#
+# The drafter is five Qwen3-shaped layers of 2048 (32 heads / 8 kv x 128, ffn 6144), non-causal
+# over a 2048-token window, trained at block_size 8: one forward proposes 7 tokens, which the
+# trunk verifies, so the output is the trunk's own. It reads the trunk's residual stream after
+# layers 5, 15, 26, 36 and 46 and ships no embedding or head (it reads the trunk's). Speculation
+# is on at its trained depth (7) when the container carries it. On two R9700s at tp 2 serve with
+# `num-speculative-tokens: 3` (239 tok/s against 139 without the drafter on Flint 1.1; depth 7's
+# 8-row verify costs more than it accepts there), or `0` to serve without it.
+#
+# About 1 GiB over flint-iq8r.rad: the drafter at int8 and its head's int8 copy.
+
+blk.*.attn_q.weight                  rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_k.weight                  rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight                  rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+
+blk.0.ffn_gate_up.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.0.ffn_down.weight                rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.1.ffn_gate_up.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.1.ffn_down.weight                rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+
+blk.*.ffn_gate_up_exps.*.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_exps.*.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight       rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight          rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+# The drafter's seven linears: rotated int8 with a bf16 scale per row and 128 of K, read at i8a8h
+# against an int8 activation rotated the same way (rad_linear.h's DenseQ). The convolution
+# projections, the selector and the norms stay bf16, as the block reads them.
+dflash.fc.weight                     rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_q.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_k.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_v.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_output.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_gate_up.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_down.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# The draft head: the trunk's lm_head under the block's own name, int8 with an f16 scale per
+# (row, 128 of K), read at w8a8 (rad_block_dflash2.h). Drafts are verified, so this changes what
+# is proposed, never what is accepted.
+dflash.draft_head.weight             rtn  codes=i8 group=128 scale=f16 clamp=sym

@@ -25,3 +25,4 @@ te.blk.*.ffn_gate_up.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf1
 te.blk.*.ffn_down.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
 
 vae.*                                cast dtype=bf16
+venc.*                               cast dtype=bf16

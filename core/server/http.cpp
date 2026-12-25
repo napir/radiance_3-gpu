@@ -1,4 +1,5 @@
 #include "http.h"
+#include "transport_scope.h"
 #include "rad_internal.h"
 #include "text/tokenizer.h"
 
@@ -483,6 +484,7 @@ private:
             jobs_.pop_front();
             --free_;
             lk.unlock();
+            ds41vision::Connection socket_scope;
             fn();
             lk.lock();
             ++free_;
@@ -517,12 +519,17 @@ int HttpTransport::port() const {
     return impl_ && impl_->svr.is_running() ? impl_->port.load() : 0;
 }
 
-/* Compares a credential with the key in time independent of where they differ, so a client
- * cannot find the key a byte at a time by timing refusals. The length is not secret. */
+/* Compares a credential with the key in constant time (both byte values and length), using a
+ * volatile accumulator so the compiler cannot turn the loop into an early-exit branch. */
 static bool same_secret(const std::string& got, const std::string& key) {
-    if (got.size() != key.size()) return false;
-    unsigned char d = 0;
-    for (size_t i = 0; i < key.size(); ++i) d |= (unsigned char)(got[i] ^ key[i]);
+    if (key.empty()) return false;
+    volatile unsigned char d = (got.size() != key.size()) ? 1u : 0u;
+    const size_t n = key.size();
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char a = (i < got.size()) ? (unsigned char)got[i] : 0u;
+        const unsigned char b = (unsigned char)key[i];
+        d = (unsigned char)(d | (unsigned char)(a ^ b));
+    }
     return d == 0;
 }
 
@@ -712,6 +719,15 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
      * included) for a delayed ACK, which is latency on every token for no throughput gain at
      * these write sizes. */
     svr.set_tcp_nodelay(true);
+    /* httplib's default socket option is SO_REUSEPORT where the platform has it. With it, a
+     * second server of the same user binds the port this one listens on without an error, and
+     * the kernel splits the connections between the two; and the TIME_WAIT connections this
+     * server leaves on its port refuse a program that binds with SO_REUSEADDR alone until they
+     * expire. SO_REUSEADDR alone still lets a restart bind over the last run's TIME_WAIT
+     * connections, and refuses the bind of a port with a live listener. */
+    svr.set_socket_options([](socket_t sock) {
+        httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
+    });
 
     const int nt = idle_workers(o.n_threads);
     const size_t most = (size_t)std::max<int64_t>(o.max_threads, nt);
@@ -996,13 +1012,15 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
             s.set_content(error_body(q.path, status, type, why), "application/json");
             return false;
         };
-        if (!cors && q.has_header("Origin")) {
+        if ((!cors || api_key.empty()) && q.has_header("Origin")) {
             std::string origin = q.get_header_value("Origin");
             const size_t at = origin.find("://");
             if (at != std::string::npos) origin = origin.substr(at + 3);
             if (ascii_lower(origin) != ascii_lower(q.get_header_value("Host")))
                 return refuse(403, "permission_error",
-                              "a page on another origin may not open this socket (--no-cors)");
+                              !cors
+                                  ? "a page on another origin may not open this socket (--no-cors)"
+                                  : "a page on another origin may not open this socket without --api-key");
         }
         bool proto_key_ok = false;
         if (!api_key.empty() && !key_ok(q)) {

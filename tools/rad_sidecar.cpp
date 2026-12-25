@@ -24,6 +24,10 @@
  * declares beyond the container's, such as an out-of-tree architecture's adapter.
  * The sidecar then records sidecar.added_entries, and the engine serves its entries the container
  * lacks as additions; a sidecar of additions alone is not bound to the container's size.
+ *
+ * --copy SRC=DST: entry SRC of <model.rad>, quantised by the rule that matches DST, written as the
+ * added weight DST; SRC stays the container's. A second encoding of a weight beside the first, for
+ * a reader that wants it, such as a drafter's int8 copy of the lm_head the verify reads as bf16.
  */
 #include "iface.h"
 #include "format/encoding.h"
@@ -68,6 +72,8 @@ void usage() {
         "      --add FILE     every tensor of a .safetensors (plain bf16 / f16 / f32, a name the\n"
         "                     container does not hold) written as stored, an added weight.\n"
         "                     Repeatable\n"
+        "      --copy SRC=DST entry SRC quantised by the rule matching DST, written as the added\n"
+        "                     weight DST (SRC stays as it is). Repeatable\n"
         "  -v, --verbose\n"
         "  -h, --help\n"
         "\n"
@@ -102,6 +108,7 @@ struct Job {
 int main(int argc, char** argv) {
     std::string in, out, home = rad_home();
     std::vector<std::string> recipe_files, quant_flags, add_files;
+    std::map<std::string, std::string> copies;   /* SRC -> DST */
     bool plan_only = false, verbose = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -114,6 +121,15 @@ int main(int argc, char** argv) {
         else if (a == "--quant") quant_flags.push_back(next("--quant"));
         else if (a == "--home") home = next("--home");
         else if (a == "--add") add_files.push_back(next("--add"));
+        else if (a == "--copy") {
+            const std::string c = next("--copy");
+            const size_t eq = c.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 == c.size() || copies.count(c.substr(0, eq))) {
+                std::fprintf(stderr, "rad-sidecar: --copy '%s': SRC=DST, each SRC once\n", c.c_str());
+                return 2;
+            }
+            copies[c.substr(0, eq)] = c.substr(eq + 1);
+        }
         else if (a == "--plan-only") plan_only = true;
         else if (a == "-v" || a == "--verbose") { verbose = true; log_set_level(Log::Debug); }
         else if (!a.empty() && a[0] == '-') {
@@ -124,7 +140,7 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "rad-sidecar: more than one input given\n"); return 2; }
     }
     if (in.empty() || (out.empty() && !plan_only) ||
-        (recipe_files.empty() && quant_flags.empty() && add_files.empty())) {
+        (recipe_files.empty() && quant_flags.empty() && add_files.empty() && copies.empty())) {
         usage();
         return 2;
     }
@@ -162,9 +178,23 @@ int main(int argc, char** argv) {
     RAD_TRY(f.open(in.c_str()));
     std::vector<Job> jobs;
     int64_t src_bytes = 0, declined = 0;
+    int64_t n_copies = 0;
+    for (const auto& [src, dst] : copies) {
+        if (!f.find(src)) { RAD_ERR("--copy %s=%s: %s holds no '%s'", src.c_str(), dst.c_str(), in.c_str(), src.c_str()); return 2; }
+        if (f.find(dst)) { RAD_ERR("--copy %s=%s: %s already holds '%s'", src.c_str(), dst.c_str(), in.c_str(), dst.c_str()); return 2; }
+        if (!recipe.match(dst)) { RAD_ERR("--copy %s=%s: no rule matches '%s'", src.c_str(), dst.c_str(), dst.c_str()); return 2; }
+    }
+    /* Each entry under its own name, then under its --copy name: one plan, the copy's job reading
+     * the same entry and written as an addition. */
+    std::vector<std::pair<int64_t, std::string>> plan;
     for (int64_t i = 0; i < f.entry_count(); ++i) {
+        const std::string name = f.str(f.entry(i).name);
+        plan.emplace_back(i, name);
+        const auto c = copies.find(name);
+        if (c != copies.end()) plan.emplace_back(i, c->second);
+    }
+    for (const auto& [i, name] : plan) {
         const RadFileEntry& e = f.entry(i);
-        const std::string name = f.str(e.name);
         const RecipeRule* r = recipe.match(name);
         if (!r) continue;
         const RadEncoding& se = f.encoding(e);
@@ -220,6 +250,7 @@ int main(int argc, char** argv) {
         keep.push_back(std::move(j));
     }
     jobs.swap(keep);
+    for (const Job& j : jobs) n_copies += f.str(j.e->name) != j.name;   /* the --copy additions */
     /* ---- --add: tensors written as stored, under names the container does not hold */
     std::deque<SafeTensorsFile> add_st;
     std::vector<const StTensor*> adds;
@@ -280,7 +311,8 @@ int main(int argc, char** argv) {
             std::printf("%-52s added, %s, %lld bytes\n", t->name.c_str(), t->dtype_str.c_str(), (long long)t->bytes);
         std::printf("plan: %zu entries, %lld -> %lld bytes (%.3f); %lld declined; %zu added\n", jobs.size(),
                     (long long)src_bytes, (long long)nb,
-                    src_bytes ? (double)nb / (double)src_bytes : 0.0, (long long)declined, adds.size());
+                    src_bytes ? (double)nb / (double)src_bytes : 0.0, (long long)declined,
+                    adds.size() + (size_t)n_copies);
         return 0;
     }
 
@@ -312,7 +344,7 @@ int main(int argc, char** argv) {
     w.meta_i("sidecar.container_bytes", f.size());
     w.meta_i("sidecar.container_entries", f.entry_count());
     w.meta_s("sidecar.container", basename_of(in));
-    if (!adds.empty()) w.meta_i("sidecar.added_entries", (int64_t)adds.size());
+    if (!adds.empty() || n_copies) w.meta_i("sidecar.added_entries", (int64_t)adds.size() + n_copies);
     for (Job& j : jobs) {
         RadWriter::Weight ww;
         ww.name = j.name;
@@ -401,6 +433,7 @@ int main(int argc, char** argv) {
     std::printf("rad-sidecar: %s: %zu entries of %s, %lld -> %lld bytes of planes (%.3f), worst "
                 "rel error %.3e; %lld declined (left in the container); %zu added\n", out.c_str(),
                 jobs.size(), basename_of(in).c_str(), (long long)src_bytes, (long long)written,
-                src_bytes ? (double)written / (double)src_bytes : 0.0, worst, (long long)declined, adds.size());
+                src_bytes ? (double)written / (double)src_bytes : 0.0, worst, (long long)declined,
+                adds.size() + (size_t)n_copies);
     return 0;
 }

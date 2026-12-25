@@ -174,6 +174,18 @@ TEST(a_clip_job_reports_progress_as_passes_finish) {
     CHECK_EQ(job.value("progress", 0), 45);
     CHECK_EQ(job.value("steps_done", 0), 3);
     CHECK_EQ(job.value("steps_total", 0), 6);
+    CHECK_EQ(job.value("phase", ""), std::string("sampling"));
+    /* After the last step the clip is being decoded. */
+    step = {};
+    step.kind = gen::VideoEvent::STEP;
+    step.steps_done = 6;
+    clips.ticket->push(std::move(step));
+    for (int i = 0; i < 200; ++i) {
+        job = json::parse(fixture.get(path.c_str()).body);
+        if (job.value("steps_done", 0) == 6) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK_EQ(job.value("phase", ""), std::string("decoding"));
     clips.ticket->finish(RAD_E_CANCELLED, "the test is over");
 
     /* Invalid UTF-8 multipart prompt and non-finite/huge seeds are refused cleanly without

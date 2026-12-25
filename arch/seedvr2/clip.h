@@ -100,7 +100,7 @@ struct FreshClip {
     int decode(RadCtx* c, const RadBatch* batch) {
         const auto* clip = batch->vgen_b;
         if (batch->gen != RAD_GEN_PASS_VDECODE || !updated || !matches(clip) ||
-            clip->chunk || clip->n_chunks != 1 || clip->n_frames_out != frames)
+            clip->n_frames_out != frames)
             return rad_step_fail(c, "SeedVR2 SR decode requires one complete updated clip at its original length");
         RAD_ARCH_TRY(seedvr2_vae_decoder_input::decode_volume(c, latent_frames(), h / 8, w / 8));
         // generation_phases trims sample[:ori_length] after decoding the padded volume, then fixes colour.

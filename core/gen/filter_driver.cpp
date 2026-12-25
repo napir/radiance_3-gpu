@@ -25,6 +25,7 @@ FilterInfo filter_info(const RadImageFilterDecl& d, const std::string& name) {
     i.overlap = d.overlap;
     i.levels = d.levels;
     i.default_level = d.default_level;
+    i.output = d.output;
     i.max_pixels = d.max_pixels > 0 ? d.max_pixels : (int64_t)16384 * 16384;
     return i;
 }
@@ -201,7 +202,7 @@ int FilterDriver::init(const Program& prog, const std::vector<RankIO>& ranks) {
     int64_t os = 0;
     for (int32_t sc : { 1, 2, 4, 8 })
         if (info_.serves(sc)) os = std::max<int64_t>(os, info_.out_tile(sc));
-    out_n_ = os * os * 3;
+    out_n_ = os * os * (info_.mask() ? 1 : 3);
     in_host_ = static_cast<float*>(rad_dev_alloc(in_bytes_, RAD_MEM_HOST_PINNED));
     out_host_ = static_cast<float*>(rad_dev_alloc(out_n_ * 4, RAD_MEM_HOST_PINNED));
     if (!in_host_ || !out_host_) {
@@ -286,9 +287,18 @@ int FilterDriver::submit(std::unique_ptr<FilterRequest> r, std::string* why) {
     auto j = std::make_unique<Job>();
     j->scale = sc;
     j->level = r->level >= 0 ? r->level : info_.default_level;
-    j->grid = info_.blend == RAD_FILTER_BLEND_HANN
-                  ? filter_grid_hann(p.w, p.h, info_.in_tile(sc), info_.overlap)
-                  : filter_grid(p.w, p.h, info_.in_tile(sc), info_.halo);
+    if (info_.input == RAD_FILTER_INPUT_RESIZE) {
+        /* One tile, the whole picture. */
+        j->grid.w = p.w;
+        j->grid.h = p.h;
+        j->grid.in_t = j->grid.core = info_.tile;
+        j->grid.xs = { 0 };
+        j->grid.ys = { 0 };
+    } else {
+        j->grid = info_.blend == RAD_FILTER_BLEND_HANN
+                      ? filter_grid_hann(p.w, p.h, info_.in_tile(sc), info_.overlap)
+                      : filter_grid(p.w, p.h, info_.in_tile(sc), info_.halo);
+    }
     if (j->grid.hann) {
         const int64_t pw_s = (int64_t)j->grid.pw * sc;
         const int64_t ph_s = (int64_t)j->grid.ph * sc;
@@ -344,13 +354,16 @@ const RadBatch* FilterDriver::batch_for(int rank) const {
 
 /* Tile `j.next_tile` of the picture: its in_t x in_t pixels from the tile's origin, the picture's
  * edge repeated past its bounds, as 0..1 RGB; for a PRESCALED filter resized up to `tile` (bicubic,
- * clamped to 0..1 after, as the pipeline clamps its prepared tiles). */
+ * clamped to 0..1 after, as the pipeline clamps its prepared tiles); for a RESIZE filter the whole
+ * picture resized to `tile` (Lanczos). */
 const RadBatch* FilterDriver::build(Job& j, int step) {
     const FilterGrid& g = j.grid;
     const int32_t T = decl_.tile, in_t = g.in_t;
     const int64_t t = j.next_tile;
     const int32_t x0 = g.xs[(size_t)(t % g.nx())], y0 = g.ys[(size_t)(t / g.nx())];
-    const mm::FrameRGBA& p = j.req->picture;
+    mm::FrameRGBA small;
+    if (info_.input == RAD_FILTER_INPUT_RESIZE) mm::resize_lanczos_rgba(j.req->picture, T, T, &small);
+    const mm::FrameRGBA& p = info_.input == RAD_FILTER_INPUT_RESIZE ? small : j.req->picture;
     const bool pre = info_.input == RAD_FILTER_INPUT_PRESCALED && in_t != T;
     float* stage = in_host_;
     if (pre) {
@@ -397,7 +410,7 @@ const RadBatch* FilterDriver::build(Job& j, int step) {
     pass_.job = j.id;
     pass_.tile = t;
     const int64_t os = info_.out_tile(j.scale);
-    rb_.assign(1, Readback{ decl_.image_out, os * os * 3 * 4, out_host_ });
+    rb_.assign(1, Readback{ decl_.image_out, os * os * (info_.mask() ? 1 : 3) * 4, out_host_ });
     return &out_[0];
 }
 
@@ -420,7 +433,9 @@ const RadBatch* FilterDriver::next(int step) {
         j.started = true;
         j.req->ticket->t_start_ns = (int64_t)rad_mono_ns();
         const int64_t sc = j.scale;
-        if (j.grid.hann) {
+        if (info_.input == RAD_FILTER_INPUT_RESIZE) {
+            /* done() keeps the pass's result whole. */
+        } else if (j.grid.hann) {
             const size_t n_px = (size_t)((int64_t)j.grid.pw * sc) * (size_t)((int64_t)j.grid.ph * sc);
             j.acc.assign(n_px * 3, 0.0f);
             j.wsum.assign(n_px, 0.0f);
@@ -432,16 +447,55 @@ const RadBatch* FilterDriver::next(int step) {
     return build(j, step);
 }
 
+/* A RESIZE filter's result: the pass's tile as 8-bit RGB, or a mask (its range stretched to 0..1
+ * first when the model asks) in R, G and B, opaque; resized back to the picture's size. */
+static mm::FrameRGBA whole_picture(const FilterInfo& info, const std::vector<float>& v, int32_t w,
+                                   int32_t h) {
+    const int32_t T = info.tile;
+    const size_t n = (size_t)T * T;
+    float lo = 0.0f, hi = 1.0f;
+    if (info.output == RAD_FILTER_OUTPUT_MASK_STRETCH) {
+        const auto [mn, mx] = std::minmax_element(v.begin(), v.begin() + (ptrdiff_t)n);
+        lo = *mn;
+        hi = *mx > *mn ? *mx : *mn + 1.0f;
+    }
+    mm::FrameRGBA tile;
+    tile.w = tile.h = T;
+    tile.rgba.resize(n * 4);
+    auto u8 = [&](float x) {
+        return (uint8_t)std::lround(std::clamp((x - lo) / (hi - lo), 0.0f, 1.0f) * 255.0f);
+    };
+    for (size_t i = 0; i < n; ++i) {
+        for (int c = 0; c < 3; ++c) tile.rgba[4 * i + c] = u8(info.mask() ? v[i] : v[3 * i + c]);
+        tile.rgba[4 * i + 3] = 255;
+    }
+    mm::FrameRGBA out;
+    mm::resize_lanczos_rgba(tile, w, h, &out);
+    return out;
+}
+
 /* The finished output, resized to the request's factor when that is not the model's, with the
- * picture's alpha (resized alike) or opaque. */
+ * picture's alpha (resized alike) or opaque. A mask is the picture's size and opaque. */
 void FilterDriver::finish_locked(Job& j) {
     const int32_t s = j.scale;
     const mm::FrameRGBA& in = j.req->picture;
+    FilterTicket& t = *j.req->ticket;
+    if (info_.mask()) {
+        t.set_picture(whole_picture(info_, j.whole, in.w, in.h));
+        std::vector<float>().swap(j.whole);
+        t.t_done_ns = (int64_t)rad_mono_ns();
+        j.finished = true;
+        t.finish(RAD_OK);
+        return;
+    }
     mm::FrameRGBA up;
     up.w = in.w * s;
     up.h = in.h * s;
     up.rgba.resize((size_t)up.w * up.h * 4);
-    if (j.grid.hann) {
+    if (info_.input == RAD_FILTER_INPUT_RESIZE) {
+        up = whole_picture(info_, j.whole, in.w, in.h);
+        std::vector<float>().swap(j.whole);
+    } else if (j.grid.hann) {
         /* The weighted mean, cropped to the picture (the padding dropped). */
         const int64_t PW = (int64_t)j.grid.pw * s;
         for (int32_t y = 0; y < up.h; ++y)
@@ -475,7 +529,6 @@ void FilterDriver::finish_locked(Job& j) {
     }
     int32_t ow = 0, oh = 0;
     filter_out_size(*j.req, s, &ow, &oh);
-    FilterTicket& t = *j.req->ticket;
     if (ow != up.w || oh != up.h) {
         mm::FrameRGBA r;
         mm::resize_lanczos_rgba(up, ow, oh, &r);
@@ -491,7 +544,8 @@ void FilterDriver::finish_locked(Job& j) {
 /* The tile's result into the output. CROP: its centre, (core * scale)^2 pixels from (halo * scale,
  * halo * scale), clipped at the picture's right and bottom edges, each value clamp(x, 0, 1) * 255
  * rounded to nearest. HANN: all of it, clamped to 0..1 and weighted by the tile's window (flat over
- * the half facing a picture edge), into the sums finish_locked() divides. */
+ * the half facing a picture edge), into the sums finish_locked() divides. RESIZE: all of it, kept
+ * for finish_locked(). */
 int FilterDriver::done() {
     std::lock_guard<std::mutex> lk(mu_);
     Job* jp = nullptr;
@@ -501,7 +555,9 @@ int FilterDriver::done() {
         const FilterGrid& g = j.grid;
         const int32_t s = j.scale, T = info_.out_tile(s);
         const int32_t tx = (int32_t)(pass_.tile % g.nx()), ty = (int32_t)(pass_.tile / g.nx());
-        if (g.hann) {
+        if (info_.input == RAD_FILTER_INPUT_RESIZE) {
+            j.whole.assign(out_host_, out_host_ + (size_t)T * T * (info_.mask() ? 1 : 3));
+        } else if (g.hann) {
             auto window = [&](int32_t n, bool lo, bool hi) {
                 std::vector<float> w((size_t)n);
                 const double pi = 3.14159265358979323846;

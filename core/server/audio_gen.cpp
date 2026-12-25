@@ -25,7 +25,7 @@
  * clips, on a model that clones a voice and a request without references of its own, is that clip
  * and the transcript its `<name>|<transcript>` line of `prompt_text` gives, the request's one
  * reference; the model's own voice of that name is not asked for. GET /v1/audio/voices lists the
- * library's voices that have both.
+ * library's voices that have both, and the model's own apart.
  *
  * Pieces: a model that reads a passage best a few clauses at a time (RadAudioGenDecl::split_words)
  * has its input cut at its clauses, packed into pieces of at most that many words, each piece its
@@ -78,6 +78,9 @@ namespace rad {
 namespace server {
 
 namespace {
+
+/* The `response_format` values a response may take. */
+const std::vector<std::string> kSpeechFormats = { "wav", "pcm" };
 
 void put_le(std::string* s, uint32_t v, int bytes) {
     for (int i = 0; i < bytes; ++i) s->push_back((char)((v >> (8 * i)) & 0xff));
@@ -514,9 +517,34 @@ std::string Server::library_voice(const json& body) const {
     return std::filesystem::is_regular_file(wav, ec) ? wav.string() : std::string();
 }
 
+/* An audio model's capabilities on /v1/models and /server_info: what it makes, the longest audio a
+ * request (each piece of a cut input) may ask for, whether instructions are taken or required, the
+ * voices a `voice` may name (the model's own, which it lists or takes by any name, or the
+ * library's that GET /v1/audio/voices lists),
+ * the references it clones a voice from and the formats a response comes in. Without `duration`
+ * the model ends the piece itself, at most the longest. */
+void Server::audio_caps(json& caps) const {
+    const AudioGenInfo& info = deps_.audio->info();
+    if (!info.kind.empty()) caps["audio_kind"] = info.kind;
+    caps["audio_max_seconds"] =
+        (double)info.max_frames * (double)info.frame_rate_den / (double)info.frame_rate_num;
+    caps["audio_instructions"] = !info.tmpl.empty();
+    caps["audio_instructions_required"] = info.tmpl_plain.empty();
+    bool voice = false;
+    for (const std::string* t : { &info.tmpl, &info.tmpl_plain, &info.tmpl_ref,
+                                  &info.tmpl_ref_instruct })
+        voice = voice || t->find("{voice}") != std::string::npos;
+    caps["audio_voice"] = voice;
+    caps["audio_voices"] = info.voices;
+    caps["audio_voice_free"] = info.voice_free;
+    caps["audio_voice_library"] = !opt_.voice_dir.empty() && !info.tmpl_ref.empty();
+    caps["audio_max_references"] = info.tmpl_ref.empty() ? 0 : info.ref_max;
+    caps["audio_response_formats"] = kSpeechFormats;
+}
+
 /* The library's voices, as audio.cpp lists its own: `{"voices": [names]}`, each a `<name>.wav`
- * with a transcript, sorted. A model's own voices are its names, not listed; a model that clones
- * no voice takes none from the library. */
+ * with a transcript, sorted; a model that clones no voice takes none from the library. Beside
+ * them, `"builtin"`: the model's own voices as it declares them (rad_audio_voices). */
 HttpResponse Server::handle_voices(const HttpRequest& req) {
     if (!deps_.audio)
         return error_response(err_not_implemented(
@@ -539,7 +567,8 @@ HttpResponse Server::handle_voices(const HttpRequest& req) {
         }
         std::sort(names.begin(), names.end());
     }
-    return HttpResponse::json_body(200, json{ { "voices", names } }.dump());
+    return HttpResponse::json_body(
+        200, json{ { "voices", names }, { "builtin", deps_.audio->info().voices } }.dump());
 }
 
 HttpResponse Server::handle_speech(const HttpRequest& req) {
@@ -588,9 +617,9 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
     const bool sse = stream || sfmt == "sse", raw = sfmt == "audio";
     if (str("response_format", &fmt) < 0) fmt = "?";
     if (fmt.empty()) fmt = sse ? "pcm" : "wav";
-    if (fmt != "wav" && fmt != "pcm") {
+    if (std::find(kSpeechFormats.begin(), kSpeechFormats.end(), fmt) == kSpeechFormats.end()) {
         ApiError e = err_unsupported("response_format", "this server writes wav or pcm");
-        e.supported = { "wav", "pcm" };
+        e.supported = kSpeechFormats;
         return error_response(e, req.peer);
     }
     if (sse && fmt != "pcm")

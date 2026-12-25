@@ -983,12 +983,22 @@ private:
 
 namespace {
 
-/* Decode one codepoint of canonical UTF-8. */
-inline uint32_t decode_canon(const uint8_t* p, uint32_t* len) {
+/* Decode one codepoint of canonical UTF-8, bounded by `avail` bytes remaining. */
+inline uint32_t decode_canon(const uint8_t* p, size_t avail, uint32_t* len) {
+    if (avail == 0) { *len = 0; return 0xFFFDu; }
     const uint32_t b = p[0];
     if (b < 0x80) { *len = 1; return b; }
-    if (b < 0xE0) { *len = 2; return ((b & 0x1F) << 6) | (p[1] & 0x3F); }
-    if (b < 0xF0) { *len = 3; return ((b & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F); }
+    if (b < 0xE0) {
+        if (avail < 2) { *len = 1; return 0xFFFDu; }
+        *len = 2;
+        return ((b & 0x1F) << 6) | (p[1] & 0x3F);
+    }
+    if (b < 0xF0) {
+        if (avail < 3) { *len = 1; return 0xFFFDu; }
+        *len = 3;
+        return ((b & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+    }
+    if (avail < 4) { *len = 1; return 0xFFFDu; }
     *len = 4;
     return ((b & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
 }
@@ -1024,7 +1034,15 @@ struct TokRegex::Dfa {
     std::vector<uint8_t>  stage2;         /* block * 256 + (cp & 255) -> class */
 
     uint32_t cls_of(uint32_t cp) const {
-        return cp < 128 ? ascii[cp] : stage2[((uint32_t)stage1[cp >> 8] << 8) | (cp & 0xFF)];
+        if (cp < 128) return ascii[cp];
+        const uint32_t hi = cp >> 8;
+        if (hi >= stage1.size()) {
+            constexpr uint32_t kRep = 0xFFFDu;
+            return (kRep >> 8) < stage1.size()
+                ? stage2[((uint32_t)stage1[kRep >> 8] << 8) | (kRep & 0xFF)]
+                : ascii[0];
+        }
+        return stage2[((uint32_t)stage1[hi] << 8) | (cp & 0xFF)];
     }
 
     /* The class of the codepoint that ends just before byte `pos`. */
@@ -1032,7 +1050,7 @@ struct TokRegex::Dfa {
         size_t b = pos - 1;
         while (b > 0 && (s[b] & 0xC0) == 0x80 && pos - b < 4) --b;
         uint32_t len;
-        return cls_of(decode_canon(s + b, &len));
+        return cls_of(decode_canon(s + b, pos - b, &len));
     }
 };
 
@@ -1313,7 +1331,7 @@ int64_t TokRegex::match_at(std::string_view text, size_t pos) const {
             uint32_t len, t;
             const uint32_t b = s[q];
             if (b < 0x80) { t = ta[state + b]; len = 1; }
-            else          { t = tc[(state >> 7) * d.ncls + d.cls_of(decode_canon(s + q, &len))]; }
+            else          { t = tc[(state >> 7) * d.ncls + d.cls_of(decode_canon(s + q, n - q, &len))]; }
             if (t & Dfa::kMatch) best = (int64_t)q;
             state = t & ~Dfa::kMatch;
             if (state == 0) return best;
@@ -1328,7 +1346,7 @@ int64_t TokRegex::match_at(std::string_view text, size_t pos) const {
         uint32_t len, cls;
         const uint32_t b = s[q];
         if (b < 0x80) { cls = d.ascii[b]; len = 1; }
-        else          { cls = d.cls_of(decode_canon(s + q, &len)); }
+        else          { cls = d.cls_of(decode_canon(s + q, n - q, &len)); }
         const uint32_t t = trans[state + cls];
         if (t & Dfa::kMatch) best = (int64_t)q;
         state = t & ~Dfa::kMatch;
@@ -1393,9 +1411,9 @@ void TokRegex::find_iter(std::string_view text, std::vector<TokSpan>& out) const
                             len = 1;
                         } else if (Ascii) {
                             t = d.trans_cls[(state >> 7) * d.ncls +
-                                            d.cls_of(decode_canon(s + q, &len))];
+                                            d.cls_of(decode_canon(s + q, n - q, &len))];
                         } else {
-                            t = ta[state + d.cls_of(decode_canon(s + q, &len))];
+                            t = ta[state + d.cls_of(decode_canon(s + q, n - q, &len))];
                         }
                         if (t & Dfa::kMatch) { best = (int64_t)q; walk_log.clear(); }
                         state = t & ~Dfa::kMatch;
@@ -1423,9 +1441,10 @@ void TokRegex::find_iter(std::string_view text, std::vector<TokSpan>& out) const
                         continue;
                     }
                 }
-                if (pos == n) break;
+                if (pos >= n) break;
                 uint32_t len;
-                decode_canon(s + pos, &len);
+                decode_canon(s + pos, n - pos, &len);
+                if (len == 0) break;
                 pos += len;
                 q = pos;
                 state = start;
@@ -1479,9 +1498,9 @@ void TokRegex::find_iter(std::string_view text, std::vector<TokSpan>& out) const
                     t = ascii ? ta[state + b] : ta[state + d.ascii[b]];
                     len = 1;
                 } else if (ascii) {
-                    t = tc[(state >> 7) * d.ncls + d.cls_of(decode_canon(s + q, &len))];
+                    t = tc[(state >> 7) * d.ncls + d.cls_of(decode_canon(s + q, n - q, &len))];
                 } else {
-                    t = ta[state + d.cls_of(decode_canon(s + q, &len))];
+                    t = ta[state + d.cls_of(decode_canon(s + q, n - q, &len))];
                 }
                 if (t & Dfa::kMatch) { best = (int64_t)q; walk_log.clear(); }
                 state = t & ~Dfa::kMatch;
@@ -1503,9 +1522,10 @@ void TokRegex::find_iter(std::string_view text, std::vector<TokSpan>& out) const
             prev_end = (size_t)e;
             if ((size_t)e > pos) { pos = (size_t)e; continue; }
         }
-        if (pos == n) break;
+        if (pos >= n) break;
         uint32_t len;
-        decode_canon(s + pos, &len);
+        decode_canon(s + pos, n - pos, &len);
+        if (len == 0) break;
         pos += len;
     }
 }

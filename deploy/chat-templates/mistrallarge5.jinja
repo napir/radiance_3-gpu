@@ -1,0 +1,187 @@
+{#-
+  NemoChonk-Nano-95B-A7B-Preview (Mistral Tekken v15) chat template for Radiance.
+
+  The release ships no Jinja template: vLLM renders with mistral_common (InstructTokenizerV15 and
+  InstructRequestNormalizerV15). This reproduces that rendering, read from mistral_common's source
+  (tokens/tokenizers/instruct.py, protocol/instruct/normalize.py, tokens/tokenizers/
+  model_settings_builder.py) and its generated test template
+  tests/data/chat_templates/v15_reasoning_effort_image_think.jinja. docs/ARCHITECTURES.md
+  (NemoChonk notes) lists each rule with its source.
+
+    <s>
+    [SYSTEM_PROMPT]system[/SYSTEM_PROMPT]                  every system message, where it stands
+    [AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS]                before the FIRST user turn (v13+)
+    [MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]   same place, always (v15)
+    [INST]user[/INST]
+    [THINK]reasoning[/THINK]answer[TOOL_CALLS]name[ARGS]{...}</s>   reasoning kept in history
+    [TOOL_RESULTS]result[/TOOL_RESULTS]                     no call id (v13+), in call order
+
+  There is no generation prompt: the model starts after [/INST] or [/TOOL_RESULTS] and writes its
+  own [THINK] block.
+
+  reasoning_effort: low | high | max (tekken.json model_settings_builder); unset is "high", the
+  builder's default, and is still written. mistral_common rejects any other word, and so does
+  this template (Radiance probes the accepted levels by rendering). Radiance-only: enable_thinking
+  false with no effort named renders "low", the least the model accepts, since the model has no
+  off switch; a client's "none" / "minimal" arrives that way.
+  json_schema (template kwarg, a JSON object): written into the settings as mistral_common does
+  for a response_format; keys are sorted, so it precedes reasoning_effort.
+-#}
+{%- set ns_eff = namespace(v=none) -%}
+{%- if reasoning_effort is defined and reasoning_effort is not none and reasoning_effort != '' -%}
+{%- set ns_eff.v = reasoning_effort -%}
+{%- elif enable_thinking is defined and enable_thinking == false -%}
+{%- set ns_eff.v = 'low' -%}
+{%- else -%}
+{%- set ns_eff.v = 'high' -%}
+{%- endif -%}
+{%- if ns_eff.v not in ['low', 'high', 'max'] -%}
+{{- raise_exception('Unexpected reasoning effort ' ~ ns_eff.v ~ '. Supported types are low, high and max.') -}}
+{%- endif -%}
+{%- set settings = '[MODEL_SETTINGS]{' -%}
+{%- if json_schema is defined and json_schema is not none and json_schema is mapping -%}
+{%- set settings = settings ~ '"json_schema": ' ~ (json_schema | tojson) ~ ', ' -%}
+{%- endif -%}
+{%- set settings = settings ~ '"reasoning_effort": "' ~ ns_eff.v ~ '"}[/MODEL_SETTINGS]' -%}
+
+{%- set available_tools = '' -%}
+{%- if tools is defined and tools is not none and tools | length > 0 -%}
+{%- set ns_t = namespace(tools=[]) -%}
+{%- for tool in tools -%}
+{%- set fn = tool['function'] if 'function' in tool else tool -%}
+{%- set ns_t.tools = ns_t.tools + [{'type': 'function', 'function': {'name': fn['name'], 'description': (fn['description'] if 'description' in fn and fn['description'] is not none else ''), 'parameters': (fn['parameters'] if 'parameters' in fn and fn['parameters'] is not none else {})}}] -%}
+{%- endfor -%}
+{%- set available_tools = '[AVAILABLE_TOOLS]' ~ (ns_t.tools | tojson) ~ '[/AVAILABLE_TOOLS]' -%}
+{%- endif -%}
+
+{#- A message's text, its parts joined as mistral_common's v15 normalizer joins chunks (with no
+    separator). User and tool content may carry images: a single trailing image after text moves
+    first (InstructTokenizerV3._maybe_put_image_first) and is written as [IMG]; the expansion to
+    [IMG]..[IMG_BREAK]..[IMG_END] rows belongs to the vision path. -#}
+{%- macro render_content(content, images) -%}
+{%- if content is string -%}
+{{- content -}}
+{%- elif content is not none -%}
+{%- set ns_i = namespace(blocks=content, img=none, texts=[], ok=true) -%}
+{%- if images -%}
+{%- for b in content -%}
+{%- if b['type'] == 'text' -%}
+{%- if ns_i.img is not none -%}{%- set ns_i.ok = false -%}{%- else -%}{%- set ns_i.texts = ns_i.texts + [b] -%}{%- endif -%}
+{%- elif b['type'] in ['image', 'image_url'] and ns_i.img is none -%}
+{%- set ns_i.img = b -%}
+{%- else -%}
+{%- set ns_i.ok = false -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if ns_i.ok and ns_i.img is not none and ns_i.texts | length > 0 -%}
+{%- set ns_i.blocks = [ns_i.img] + ns_i.texts -%}
+{%- endif -%}
+{%- endif -%}
+{%- for b in ns_i.blocks -%}
+{%- if b['type'] == 'text' -%}
+{{- b['text'] -}}
+{%- elif images and b['type'] in ['image', 'image_url'] -%}
+{{- '[IMG]' -}}
+{%- elif b['type'] == 'thinking' -%}
+{{- '[THINK]' ~ b['thinking'] ~ '[/THINK]' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+
+{{- bos_token -}}
+{#- Consecutive user turns, and consecutive assistant turns, are one turn (joined by a blank line);
+    each system message stays where it is; a run of tool results follows the order of the calls
+    that asked for them (InstructRequestNormalizerV13._inplace_sort_tool_messages). -#}
+{%- set ns = namespace(emitted=false, role=none, users=[], asst=[], tools=[], calls=[]) -%}
+{%- for message in messages + [{'role': '__end__'}] -%}
+{%- set role = 'system' if message['role'] == 'developer' else message['role'] -%}
+{%- if role != ns.role or role == 'system' -%}
+{#- Flush the open group. -#}
+{%- if ns.role == 'user' -%}
+{%- if not ns.emitted -%}
+{{- available_tools ~ settings -}}
+{%- set ns.emitted = true -%}
+{%- endif -%}
+{%- set ns_u = namespace(parts=[]) -%}
+{%- for u in ns.users -%}
+{%- set text = render_content(u['content'], true) -%}
+{%- if text != '' -%}{%- set ns_u.parts = ns_u.parts + [text] -%}{%- endif -%}
+{%- endfor -%}
+{{- '[INST]' ~ (ns_u.parts | join('\n\n')) ~ '[/INST]' -}}
+{%- elif ns.role == 'assistant' -%}
+{%- set ns.calls = [] -%}
+{#- Reasoning is a leading [THINK] chunk of its turn; text from two turns is joined by a blank
+    line unless a chunk stands between them (normalize.py _aggregate_content_chunks_impl). -#}
+{%- set ns_a = namespace(out='', text=false) -%}
+{%- for a in ns.asst -%}
+{%- set r = a['reasoning_content'] if ('reasoning_content' in a and a['reasoning_content'] is string) else '' -%}
+{%- if r != '' -%}
+{%- set ns_a.out = ns_a.out ~ '[THINK]' ~ r ~ '[/THINK]' -%}
+{%- set ns_a.text = false -%}
+{%- endif -%}
+{%- set body = render_content(a['content'] if 'content' in a else none, false) -%}
+{%- if body != '' -%}
+{%- set ns_a.out = ns_a.out ~ ('\n\n' if ns_a.text else '') ~ body -%}
+{%- set ns_a.text = true -%}
+{%- endif -%}
+{%- if 'tool_calls' in a and a['tool_calls'] is not none -%}
+{%- set ns.calls = ns.calls + (a['tool_calls'] | list) -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if ns_a.out == '' and ns.calls | length == 0 -%}
+{{- raise_exception('Assistant message must have content or tool calls.') -}}
+{%- endif -%}
+{{- ns_a.out -}}
+{%- for tc in ns.calls -%}
+{%- set fn = tc['function'] if 'function' in tc else tc -%}
+{%- set args = fn['arguments'] if 'arguments' in fn else {} -%}
+{%- if args is string -%}
+{%- set args = args if args != '' else '{}' -%}
+{%- else -%}
+{%- set args = args | tojson -%}
+{%- endif -%}
+{{- '[TOOL_CALLS]' ~ fn['name'] ~ '[ARGS]' ~ args -}}
+{%- endfor -%}
+{{- eos_token -}}
+{%- elif ns.role == 'tool' -%}
+{%- set ns_o = namespace(done=[]) -%}
+{%- for tc in ns.calls -%}
+{%- for t in ns.tools -%}
+{%- if 'id' in tc and 'tool_call_id' in t and t['tool_call_id'] == tc['id'] and loop.index0 not in ns_o.done -%}
+{%- set ns_o.done = ns_o.done + [loop.index0] -%}
+{{- '[TOOL_RESULTS]' ~ render_content(t['content'], true) ~ '[/TOOL_RESULTS]' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- endfor -%}
+{%- for t in ns.tools -%}
+{%- if loop.index0 not in ns_o.done -%}
+{{- '[TOOL_RESULTS]' ~ render_content(t['content'], true) ~ '[/TOOL_RESULTS]' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- set ns.calls = [] -%}
+{%- endif -%}
+{#- Open the next group. -#}
+{%- set ns.role = role -%}
+{%- set ns.users = [] -%}
+{%- set ns.asst = [] -%}
+{%- set ns.tools = [] -%}
+{%- if role == 'system' -%}
+{{- '[SYSTEM_PROMPT]' ~ render_content(message['content'], false) ~ '[/SYSTEM_PROMPT]' -}}
+{%- elif role == 'user' -%}
+{%- set ns.users = [message] -%}
+{%- elif role == 'assistant' -%}
+{%- set ns.asst = [message] -%}
+{%- elif role == 'tool' -%}
+{%- set ns.tools = [message] -%}
+{%- elif role != '__end__' -%}
+{{- raise_exception('Only user, assistant, system and tool roles are supported, got ' ~ role ~ '.') -}}
+{%- endif -%}
+{%- elif role == 'user' -%}
+{%- set ns.users = ns.users + [message] -%}
+{%- elif role == 'assistant' -%}
+{%- set ns.asst = ns.asst + [message] -%}
+{%- elif role == 'tool' -%}
+{%- set ns.tools = ns.tools + [message] -%}
+{%- endif -%}
+{%- endfor -%}

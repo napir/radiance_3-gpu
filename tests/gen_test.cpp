@@ -351,6 +351,20 @@ TEST(a_discrete_step_carries_its_sampler_and_each_entrys_geometry) {
     r2->pos.tokens.assign(77, 5);
     r2->ticket = std::make_shared<gen::Ticket>();
     CHECK_EQ(drv2.submit(std::move(r2), &why), (int)RAD_E_INVAL);
+    /* So is `beta`, a flow-matching schedule a discrete table has no case for: taking it would
+     * fall through to schedule_discrete's `normal` and render a normal-schedule image the caller
+     * did not ask for. */
+    d.samplers = (1u << RAD_GEN_SAMPLER_COUNT) - 1;
+    gen::Driver drv3;
+    REQUIRE_EQ(drv3.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+    auto r3 = std::make_unique<gen::Request>();
+    r3->width = 64;
+    r3->height = 32;
+    r3->sampler = RAD_GEN_SAMPLER_EULER;
+    r3->scheduler = RAD_GEN_SCHED_BETA;
+    r3->pos.tokens.assign(77, 5);
+    r3->ticket = std::make_shared<gen::Ticket>();
+    CHECK_EQ(drv3.submit(std::move(r3), &why), (int)RAD_E_INVAL);
 }
 
 /* ================================================================== the sequence */
@@ -694,6 +708,36 @@ TEST(a_long_prompt_is_cut_and_its_padding_sits_at_its_own_positions) {
     }
 }
 
+/* `text_rows` refuses a prompt longer than it after the dropped prefix, though `cond_rows` has room
+ * for it beside pictures the request does not carry. */
+TEST(a_prompt_past_text_rows_is_refused_not_cut) {
+    Program prog;
+    prog.generator = decl_base();
+    RadGeneratorDecl& d = prog.generator;
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    d.cond_rows = 64;
+    d.text_rows = 4;
+    d.rope_hw_scale = 1.0;
+    prog.ctx.max_tok = 2048;
+    prog.ctx.max_seqs = 8;
+    prog.kv_groups.emplace_back();
+    gen::Driver drv;
+    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+    for (int n : { 5, 6 }) {
+        auto r = std::make_unique<gen::Request>();
+        r->width = 64;
+        r->height = 32;
+        r->n = 1;
+        for (int i = 0; i < n; ++i) r->pos.tokens.push_back(i + 1);
+        r->pos.n_drop = 1;
+        r->ticket = std::make_shared<gen::Ticket>();
+        std::string why;
+        const int st = drv.submit(std::move(r), &why);
+        CHECK_EQ(st == RAD_OK, n == 5);
+        if (n == 6) CHECK(why.find("at most 4") != std::string::npos);
+    }
+}
+
 /* The joint layout (RAD_GEN_LAYOUT_JOINT_STEP): no KV group; the conditioning's prompt padded to
  * the declared multiple (padding at position 1, valid_cu bounding the prompt), the reference
  * picture's tokens after it with its own l and scaled positions, and stored for every lane of the
@@ -908,6 +952,63 @@ TEST(conditioning_options_ride_in_the_cond_passes_the_generator_declared) {
     CHECK(has(said, "conditioning options 0x80"));
 }
 
+
+/* A request with strength below 1 runs its steps over the end of a schedule of steps / strength
+ * (ComfyUI's denoise) and its first step starts from its picture (RAD_GEN_F_INIT); a fixed
+ * schedule runs its last strength part; a model without RAD_GEN_COND_INIT refuses it. */
+TEST(strength_starts_the_image_from_its_picture_partway_down_the_schedule) {
+    Program prog;
+    prog.generator = decl_base();
+    RadGeneratorDecl& d = prog.generator;
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    d.cond_rows = 16;
+    d.pad_multiple = 16;
+    d.pad_token = 99;
+    d.cond_opts = RAD_GEN_COND_INPAINT;
+    prog.ctx.max_tok = 2048;
+    prog.ctx.max_seqs = 8;
+    prog.kv_groups.emplace_back();
+    auto mk = [](double strength) {
+        auto r = std::make_unique<gen::Request>();
+        r->width = 64;
+        r->height = 64;
+        r->steps = 4;
+        r->strength = strength;
+        r->pos.tokens = { 1, 2, 3 };
+        r->inpaint = true;
+        r->inp_src.w = 64;
+        r->inp_src.h = 64;
+        r->inp_src.bf16.assign((size_t)64 * 64 * 4, 0);
+        r->inp_mask.assign(16, 1.0f);
+        r->cond_opts = RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT;
+        r->ticket = std::make_shared<gen::Ticket>();
+        return r;
+    };
+    std::string why;
+    {
+        gen::Driver drv;
+        REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+        CHECK_EQ(drv.submit(mk(0.5), &why), (int)RAD_E_INVAL);
+    }
+    d.cond_opts = RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT;
+    gen::Driver drv;
+    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+    CHECK_EQ(drv.submit(mk(0.0), &why), (int)RAD_E_INVAL);
+    REQUIRE_EQ(drv.submit(mk(0.5), &why), (int)RAD_OK);
+    REQUIRE(drv.next(0) != nullptr);
+    CHECK_OK(drv.done());
+    const float want[] = { 0.5f, 0.375f, 0.25f, 0.125f, 0.0f };
+    for (int step = 0; step < 4; ++step) {
+        const RadBatch* b = drv.next(1 + step);
+        REQUIRE(b != nullptr);
+        REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_DENOISE);
+        CHECK_EQ(b->gen_b->sigma[0], want[step]);
+        CHECK_EQ(b->gen_b->sigma_next[0], want[step + 1]);
+        CHECK_EQ(b->gen_b->flags[0] & (RAD_GEN_F_FIRST | RAD_GEN_F_INIT),
+                 step ? 0 : (int32_t)(RAD_GEN_F_FIRST | RAD_GEN_F_INIT));
+        CHECK_OK(drv.done());
+    }
+}
 
 TEST(guidance_requires_enough_simultaneous_entries_at_submission) {
     for (const int entries : {1, 2}) {

@@ -595,7 +595,10 @@ TEST(a_client_closing_its_socket_cancels_its_request) {
 
     const int bf = s.open(post("/v1/completions", R"({"prompt":"hi"})"));
     REQUIRE(bf >= 0);
-    CHECK(eventually([&] { return s.srv->in_flight() == 1; }));
+    CHECK(eventually([&] {
+        std::lock_guard<std::mutex> lk(s.sched.mu);
+        return s.sched.submitted.size() == 2;
+    }));
     ::close(bf);
     s.fds.erase(std::find(s.fds.begin(), s.fds.end(), bf));
     CHECK(eventually([&] { return s.srv->in_flight() == 0; }));
@@ -1017,6 +1020,77 @@ TEST(api_key_gate_sets_authenticated_on_exempt_routes_only_with_valid_key) {
 
     tr.stop();
     th.join();
+}
+
+/* A port another server listens on is refused at the bind, and the TIME_WAIT connections a
+ * stopped server leaves on its port do not hold the port. httplib's default socket option,
+ * SO_REUSEPORT, has both the other way round: a second server binds the port and the kernel
+ * splits the connections between the two, and a program that binds with SO_REUSEADDR alone (as
+ * llama.cpp's server and Python's http.server do) is refused until the TIME_WAIT expires. */
+TEST(a_port_in_use_is_refused_and_a_stopped_servers_time_wait_is_not) {
+    Router router;
+    router.add("GET", "/health", [](const HttpRequest&) {
+        return HttpResponse::json_body(200, R"({"ok":true})");
+    });
+    TransportOptions opt;
+    opt.host = "127.0.0.1";
+    opt.port = 0;
+    opt.n_threads = 2;
+    auto first = std::make_unique<HttpTransport>();
+    std::thread th([&] { first->serve(router, opt); });
+    for (int i = 0; i < 200 && first->port() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(first->port() > 0);
+    opt.port = first->port();
+
+    /* A refused bind returns from serve() at once; a second server that listens is stopped. */
+    {
+        HttpTransport second;
+        std::atomic<bool> done{false};
+        int rc = 0;
+        std::thread t([&] { rc = second.serve(router, opt); done.store(true); });
+        for (int i = 0; i < 200 && !done.load() && second.port() == 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const bool listened = !done.load();
+        if (listened) second.stop();
+        t.join();
+        CHECK(!listened);
+        CHECK(rc < 0);
+    }
+
+    /* The server closes a `Connection: close` exchange first, so its end of it waits in
+     * TIME_WAIT on the port once it has stopped. */
+    const int fd = dial(opt.port, 2);
+    REQUIRE(fd >= 0);
+    CHECK(send_all(fd, "GET /health HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"));
+    CHECK_EQ(read_reply(fd).status, 200);
+    char c;
+    CHECK_EQ(::recv(fd, &c, 1, 0), (ssize_t)0);
+    ::close(fd);
+    first->stop();
+    th.join();
+    first.reset();
+
+    /* Both a program that binds with SO_REUSEADDR alone and this server's restart get it. */
+    {
+        const int s = ::socket(AF_INET, SOCK_STREAM, 0);
+        REQUIRE(s >= 0);
+        const int one = 1;
+        ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons((uint16_t)opt.port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK_EQ(::bind(s, (const sockaddr*)&a, sizeof a), 0);
+        ::close(s);
+    }
+    HttpTransport again;
+    std::thread t([&] { again.serve(router, opt); });
+    for (int i = 0; i < 200 && again.port() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK_EQ(again.port(), opt.port);
+    again.stop();
+    t.join();
 }
 
 RAD_TEST_MAIN()

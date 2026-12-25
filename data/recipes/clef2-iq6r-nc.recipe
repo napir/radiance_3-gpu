@@ -1,0 +1,79 @@
+# clef2-iq6r-nc.recipe -- Cloudflare clef-2 (a Qwen4-35B-A3B fine-tune, qwen4_moe, hidden 2048,
+# 40+1 layers, 256 routed experts of 512 at top-8) as a tp-1 DECISION container for /v1/systemone.
+# Reads NO calibration data anywhere: the IQ6R trellis grid with the fitted rules degraded to
+# round-to-nearest -- the ernie55-iqr-v4 idiom, "RTN-only experts (with calibrated $CALIB trunk)
+# drop `damp=0.01 tcq_order=1 calib=$CALIB`" -- on the qwen4-35b-a3b-iq6r-df2 grid, minus calib.
+# u6 (not u5): the clef head requires tp1 (g.world == 1, arch/clef/rad_block_clef.h) and
+# u6 trellis experts put the container at ~27.5 GiB of VRAM weights on one 32 GiB card --
+# tight, but decision workloads are short prompts and small batches, so the headroom is
+# not needed. The i8 RTN build (clef2-i8r-nc.recipe) was 35.5 GiB and did not fit.
+#
+#   rad-convert /path/to/clef-2 \
+#       --arch clef4 --set decision.type=clef \
+#       --add /path/to/clef-2/joint_head.safetensors \
+#       --max-spec 0 --max-ctx 32768 --no-error --no-resume \
+#       --gpus 0,1 --gpu-workers 2 \
+#       --recipe data/recipes/clef2-iq6r-nc.recipe \
+#       --tokenizer /path/to/clef-2/tokenizer.json \
+#       -o clef2-iq6r-nc.rad
+# Without --gpus, trellis quantisation runs on the host.
+#
+# Differences from qwen4-35b-a3b-iq6r-df2.recipe, each one deliberate:
+#   - output.weight stays BF16: ClefHead averages lm_head rows as bf16 and refuses a quantised
+#     lm_head outright (arch/clef/rad_block_clef.h). Same rule clef-1's w8a8 build followed.
+#   - No dflash.* lines: a decision container has no drafter (--max-spec 0).
+#   - blk.*.ple_ngram.weight is E4M3 under one fixed scale instead of BF16 -- the 19.07 GiB table
+#     of the container this fleet actually fits; the bf16 table is 38 GiB. scale_value is the
+#     base Qwen4 release's measured absmax (2.296875, 448*scale = 3.91 = 1.70x headroom).
+#     VERIFY clef-2's own absmax over its n-gram shards before converting: clef-2 is a
+#     fine-tune; if its absmax exceeds 3.91, set scale_value = measured_absmax/448.0 rounded up
+#     to a bf16-representable value and recheck headroom.
+#   - The joint schema head (joint_head.safetensors, --add) is unnamed here on purpose: an
+#     unnamed weight keeps its checkpoint dtype, and the head is bf16 -- which is what its
+#     declare reads. Same as clef-1.
+#   - The vision tower stays unnamed/bf16; the clef4 trunk declares no vision ops. The planes
+#     ride in the container unread until a size pass says whether rad-convert can drop them.
+#   - Serve with num-speculative-tokens 0: --max-spec 0 leaves the metadata-declared MTP head
+#     weightless and declaring it fails the load ("dtype this kernel does not serve").
+#     ngram-placement: disk, max-model-len 32768, checkpoint-slots 1, kv-cache-dtype i8,
+#     tp 1 on one card.
+#
+# First match wins. CALIB is not referenced.
+
+# The lm_head: bf16, the head's option-token lookup and row average read it as-is.
+output.weight                      cast dtype=bf16
+
+# The MTP block (blk.40), plain int8 RTN; only present if the container keeps it.
+blk.40.*.weight                    rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# The routed experts: u6 trellis, rotated, one f32 scale a row -- RTN (no damp, no act-order,
+# no calib): the fitted half of the IQR-V4 method left off, the grid kept.
+blk.*.ffn_gate_up_exps.*.weight    gptq codes=u6 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.24
+blk.*.ffn_down_exps.*.weight       gptq codes=u6 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.24
+
+# The trunk linears, shared-expert up: rotated int8 by RTN on the same grid.
+blk.*.attn_qg.weight               rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_k.weight                rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight                rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight           rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_inz.weight               rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_out.weight               rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight     rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight        rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# The PLE inject projections.
+blk.*.ple_key.weight               rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ple_value.weight             rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# The hyper-connection mixers stay bf16 (df2's choice; accuracy first at this size).
+*_hc_down.weight                   cast dtype=bf16
+*_hc_up.weight                     cast dtype=bf16
+
+# The MTP head's entry and draft head, if the container keeps them (--max-spec 0 drops them).
+mtp.fc_hidden.weight               rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+mtp.fc_embedding.weight            rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+mtp.draft_head.weight              rtn codes=u2 zero=u8 group=128 scale=f16
+
+# The n-gram table, E4M3 under ONE fixed bf16 scale (the table streams from disk through
+# libavx's gather, ngram-placement: disk). VERIFY before converting -- see the header.
+blk.*.ple_ngram.weight             rtn codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=8.72802734375e-3

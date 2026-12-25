@@ -8,7 +8,7 @@
 // r3dh_attn_paged_h128_gqa4.hip and every longer q_len lands here. Gemma 4's text layers: sliding
 // layers are 16 query heads over 8 KV heads at head_dim 256 with a 1024-token window, full layers
 // 16 over 2 at head_dim 512. Where this overlaps libhalo's other legs, the row table decides
-// (r3dh_rows.cpp).
+// (r3d_rows.cpp).
 //
 // Two kernels behind one entry point, as in libr4d:
 //   - Scalar, for decode and verify: a workgroup owns one (sequence, KV head, slice of BQ query
@@ -67,6 +67,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 
 #include "r3dh_args.h"
 #include "r3dh_attn_args.h"
@@ -94,9 +95,17 @@ constexpr int kMaxSplit = 64;
 template <int HD> struct Geo;
 /* R query rows per workgroup (R / 8 per wave), BK keys per tile. BK * 2 * HD bf16 = 32 KiB of LDS
  * either way: two paged blocks at 256, one at 512, four at 128. */
+template <> struct Geo<64>  { static constexpr int R = 32, BK = 32; };
 template <> struct Geo<128> { static constexpr int R = 32, BK = 32; };
 template <> struct Geo<256> { static constexpr int R = 32, BK = 32; };
 template <> struct Geo<512> { static constexpr int R = 16, BK = 16; };
+/* The rows a workgroup takes at a GQA: Geo's when it splits over the heads, else the largest whole
+ * number of (waves x heads) below it -- 24 at h128 for gqa 3 (Inkling 2's DSpark drafter, 24 query
+ * heads over 8). libr4d's, as ported for the anchor-window rows at gqa 3. */
+template <int HD, int GQA> struct RowsG {
+    static constexpr int R = Geo<HD>::R % GQA == 0 ? Geo<HD>::R
+                                                   : (Geo<HD>::R / (GQA * kWaves)) * GQA * kWaves;
+};
 
 /* A 16-byte staging register carried across a loop (r3dh_common.h's r3dh_u32x4): HIP's uint4 is a
  * class template wrapping a union, and an array of them kept live across the key-tile loop is
@@ -138,6 +147,10 @@ template <int I, int N> struct StaticFor {
     }
 };
 
+__device__ __forceinline__ void bf16x2(unsigned w, float (&f)[2]) {
+    f[0] = bf16w_lo(w);
+    f[1] = bf16w_hi(w);
+}
 __device__ __forceinline__ void bf16x4(uint2 w, float (&f)[4]) {
     f[0] = bf16w_lo(w.x);
     f[1] = bf16w_hi(w.x);
@@ -175,7 +188,21 @@ __device__ __forceinline__ float f16_at(const unsigned char* p) {
     return (float)__builtin_bit_cast(_Float16, *(const unsigned short*)p);
 }
 
-/* Four elements of one slot row, at element offset `e`, out of the LDS tile. */
+/* Two or four elements of one slot row, at element offset `e`, out of the LDS tile. */
+template <int KV8>
+__device__ __forceinline__ void lds2(const unsigned char* row, int e, float (&f)[2]) {
+    if constexpr (KV8 == 2) {
+        const unsigned w = *(const unsigned short*)(row + e);
+        f[0] = (float)(signed char)(w & 0xffu);
+        f[1] = (float)(signed char)((w >> 8) & 0xffu);
+    } else if constexpr (KV8 == 1) {
+        const unsigned w = *(const unsigned short*)(row + e);
+        const v2f a = r3dh_fp8::e4m3_pk<false>(w);
+        f[0] = a.x; f[1] = a.y;
+    } else {
+        bf16x2(*(const unsigned*)(row + 2 * e), f);
+    }
+}
 template <int KV8>
 __device__ __forceinline__ void lds4(const unsigned char* row, int e, float (&f)[4]) {
     if constexpr (KV8) kv8x4<KV8>(*(const unsigned*)(row + e), f);
@@ -271,8 +298,9 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
  * since its blocks return early. */
 template <int HD, int GQA, int KV8, bool TREE = false>
 __device__ __forceinline__ void attn_body(AttnArgs A) {
-    constexpr int R = Geo<HD>::R, BK = Geo<HD>::BK, RW = R / kWaves, BQ = R / GQA;
-    constexpr int NC = HD / 128;                     /* 4-element chunks a lane holds of a row */
+    constexpr int R = RowsG<HD, GQA>::R, BK = Geo<HD>::BK, RW = R / kWaves, BQ = R / GQA;
+    constexpr int EL = HD < 128 ? 2 : 4;             /* elements per chunk per lane (2 at HD 64, 4 at >=128) */
+    constexpr int NC = HD / (32 * EL);               /* chunks a lane holds of a row */
     constexpr int ESZ = KV8 ? 1 : 2;
     constexpr int TAIL = KV8 == 2 ? 4 : 0;           /* the int8 cache's two f16 scales */
     constexpr int KEY_BYTES = 2 * HD * ESZ + TAIL;   /* one slot: K then V (then the scales) */
@@ -352,7 +380,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
     const float vds = A.vdes ? A.vdes[(long long)s * A.kv_heads + kh] : 1.0f;
 
     /* ---- this wave's query rows: row r is position r / GQA, head kh * GQA + r % GQA */
-    float qf[RW][NC][4], o[RW][NC][4], m[RW], l[RW];
+    float qf[RW][NC][EL], o[RW][NC][EL], m[RW], l[RW];
     int pos[RW];
     bool val[RW];
     /* TREE: each row's ancestors inside the block (a bit per row of the block, itself included),
@@ -393,10 +421,15 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
         const float qs = A.qscale * kds;             /* k_descale folds into the query */
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            float f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (val[i]) bf16x4(*(const uint2*)(qp + c * 128 + lane * 4), f);
+            float f[EL];
 #pragma unroll
-            for (int e = 0; e < 4; ++e) { qf[i][c][e] = f[e] * qs; o[i][c][e] = 0.0f; }
+            for (int e = 0; e < EL; ++e) f[e] = 0.0f;
+            if (val[i]) {
+                if constexpr (EL == 2) bf16x2(*(const unsigned*)(qp + lane * 2), f);
+                else                   bf16x4(*(const uint2*)(qp + c * 128 + lane * 4), f);
+            }
+#pragma unroll
+            for (int e = 0; e < EL; ++e) { qf[i][c][e] = f[e] * qs; o[i][c][e] = 0.0f; }
         }
     }
 
@@ -460,10 +493,11 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
                 float acc = 0.0f;
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
-                    float k[4];
-                    lds4<KV8>(row, c * 128 + lane * 4, k);
+                    float k[EL];
+                    if constexpr (EL == 2) lds2<KV8>(row, lane * 2, k);
+                    else                   lds4<KV8>(row, c * 128 + lane * 4, k);
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) acc = __builtin_fmaf(qf[i][c][e], k[e], acc);
+                    for (int e = 0; e < EL; ++e) acc = __builtin_fmaf(qf[i][c][e], k[e], acc);
                 }
                 if constexpr (KV8 == 2) acc *= f16_at(row + 2 * HD);
                 sc[j] = acc;
@@ -493,7 +527,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
 #pragma unroll
             for (int c = 0; c < NC; ++c)
 #pragma unroll
-                for (int e = 0; e < 4; ++e) o[i][c][e] *= corr;
+                for (int e = 0; e < EL; ++e) o[i][c][e] *= corr;
 #pragma unroll
             for (int j = 0; j < BK; ++j) {
                 const float pj = readlane(p, j);     /* uniform; a masked key's V is never read */
@@ -502,10 +536,11 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
                     const float pv = KV8 == 2 ? pj * f16_at(row + 2 * HD + 2) : pj;
 #pragma unroll
                     for (int c = 0; c < NC; ++c) {
-                        float v[4];
-                        lds4<KV8>(row, HD + c * 128 + lane * 4, v);
+                        float v[EL];
+                        if constexpr (EL == 2) lds2<KV8>(row, HD + lane * 2, v);
+                        else                   lds4<KV8>(row, HD + c * 128 + lane * 4, v);
 #pragma unroll
-                        for (int e = 0; e < 4; ++e) o[i][c][e] = __builtin_fmaf(pv, v[e], o[i][c][e]);
+                        for (int e = 0; e < EL; ++e) o[i][c][e] = __builtin_fmaf(pv, v[e], o[i][c][e]);
                     }
                 }
             }
@@ -528,7 +563,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
 #pragma unroll
                     for (int c = 0; c < NC; ++c)
 #pragma unroll
-                        for (int e = 0; e < 4; ++e) o[i][c][e] *= corr;
+                        for (int e = 0; e < EL; ++e) o[i][c][e] *= corr;
                     l[i] = l[i] * corr + 1.0f;
                     m[i] = s2;
                 } else {
@@ -538,10 +573,14 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
             const float inv = l[i] > 0.0f ? vds / l[i] : 0.0f;
             uint16_t* op = A.out + (long long)(tok0 + p) * A.o_rs + (long long)(kh * GQA + g) * A.o_hs;
 #pragma unroll
-            for (int c = 0; c < NC; ++c)
-                *(uint2*)(op + c * 128 + lane * 4) =
-                    make_uint2(pack2(o[i][c][0] * inv, o[i][c][1] * inv),
-                               pack2(o[i][c][2] * inv, o[i][c][3] * inv));
+            for (int c = 0; c < NC; ++c) {
+                if constexpr (EL == 2)
+                    *(unsigned*)(op + lane * 2) = pack2(o[i][c][0] * inv, o[i][c][1] * inv);
+                else
+                    *(uint2*)(op + c * 128 + lane * 4) =
+                        make_uint2(pack2(o[i][c][0] * inv, o[i][c][1] * inv),
+                                   pack2(o[i][c][2] * inv, o[i][c][3] * inv));
+            }
         } else {
             const long long slot = (((long long)tile * A.kv_heads + kh) * A.n_split + z) * R + r;
             float* pp = A.part + slot * (HD + 4);
@@ -550,9 +589,13 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
              * accumulator, so it is not written (uniform: m is the wave's) */
             if (m[i] == -__builtin_inff()) continue;
 #pragma unroll
-            for (int c = 0; c < NC; ++c)
-                *(float4*)(pp + c * 128 + lane * 4) =
-                    make_float4(o[i][c][0] * vds, o[i][c][1] * vds, o[i][c][2] * vds, o[i][c][3] * vds);
+            for (int c = 0; c < NC; ++c) {
+                if constexpr (EL == 2)
+                    *(float2*)(pp + lane * 2) = make_float2(o[i][c][0] * vds, o[i][c][1] * vds);
+                else
+                    *(float4*)(pp + c * 128 + lane * 4) =
+                        make_float4(o[i][c][0] * vds, o[i][c][1] * vds, o[i][c][2] * vds, o[i][c][3] * vds);
+            }
         }
     }
 }
@@ -594,11 +637,12 @@ constexpr int kDQ = 128;            /* dims of a wave's slice of the head */
 constexpr int kWmmaMinQ = 64;       /* a launch whose longest query is shorter stays scalar */
 
 template <int HD> struct WGeo {
-    static constexpr int NS = HD / kDQ;           /* slices: waves sharing one 16-row group */
-    static constexpr int RG = kWWaves / NS;       /* row groups a workgroup */
-    static constexpr int R = RG * 16;             /* rows a workgroup */
-    static constexpr int KS = HD * 2 + 16;        /* bytes a key row of the K tile */
-    static constexpr int VS = 48;                 /* bytes a dim row of the V^T tile: 16 keys + pad */
+    static constexpr int DQ = HD < 128 ? HD : 128; /* dims of a wave's slice of the head */
+    static constexpr int NS = HD / DQ;             /* slices: waves sharing one 16-row group */
+    static constexpr int RG = kWWaves / NS;        /* row groups a workgroup */
+    static constexpr int R = RG * 16;              /* rows a workgroup */
+    static constexpr int KS = HD * 2 + 16;         /* bytes a key row of the K tile */
+    static constexpr int VS = 48;                  /* bytes a dim row of the V^T tile: 16 keys + pad */
 };
 
 /* Q,K are bf16 fragments and P,V are f16 ones; both go through r3dh_dt16.h's traits. */
@@ -636,7 +680,7 @@ __device__ __forceinline__ void kv8x16_bf16(const w4_t w, unsigned (&h)[16]) {
 template <int HD, int GQA, int KV8>
 __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     using G = WGeo<HD>;
-    constexpr int NS = G::NS, R = G::R, BQ = R / GQA, KS = G::KS, VS = G::VS;
+    constexpr int DQ = G::DQ, NS = G::NS, R = G::R, BQ = R / GQA, KS = G::KS, VS = G::VS;
     constexpr int ESZ = KV8 ? 1 : 2;
     /* bytes of one key's slot: K then V, and at KV8 2 the token's two f16 scales, which make a
      * slot's 16-byte loads start on a 4-byte boundary */
@@ -647,7 +691,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     constexpr int NVI = 8 * NCH;                  /* V items a tile: (key pair, chunk) */
     constexpr int KPT = (NKI + kWThreads - 1) / kWThreads;
     constexpr int VPT = (NVI + kWThreads - 1) / kWThreads;
-    constexpr int NKS = kDQ / 16;                 /* 16-wide dim runs a wave walks */
+    constexpr int NKS = DQ / 16;                  /* 16-wide dim runs a wave walks */
     static_assert(R % GQA == 0 && NS * G::RG == kWWaves, "rows must split over heads and waves");
     static_assert(KS % 16 == 0 && VS % 16 == 0, "16-byte LDS rows");
 
@@ -709,7 +753,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     WQ::frag qf[NKS];
     {
         const uint16_t* qp = A.q + (long long)(tok0 + (rval ? p : 0)) * A.q_rs +
-                             (long long)(kh * GQA + g) * A.q_hs + sl * kDQ;
+                             (long long)(kh * GQA + g) * A.q_hs + sl * DQ;
 #pragma unroll
         for (int kc = 0; kc < NKS; ++kc) {
             const uint4 u0 = rval ? *(const uint4*)(qp + kc * 16) : make_uint4(0u, 0u, 0u, 0u);
@@ -856,7 +900,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
         {
             /* One accumulator: a second hides the chain latency but costs 12 VGPRs, and the extra
              * waves hide latency better than the shorter chain does. */
-            const unsigned char* ka = kb + n * KS + sl * kDQ * 2;
+            const unsigned char* ka = kb + n * KS + sl * DQ * 2;
 #pragma unroll
             for (int kc = 0; kc < NKS; ++kc) {
                 const uint4 u0 = *(const uint4*)(ka + kc * 32);
@@ -968,7 +1012,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
         const WP::frag pf = WP::mk(pw16);
 
         /* ---- O^T += V^T * P^T in f16: A = V^T rows (dim n of the chunk), the sixteen keys */
-        const unsigned char* va = vb + (sl * kDQ + n) * VS;
+        const unsigned char* va = vb + (sl * DQ + n) * VS;
         if constexpr (KV8) {
             /* x * 1 = x, so a wave whose rows all kept their max skips the rescale. With an fp8
              * cache that is ~4% at head_dim 512; with bf16 the split loop measured ~10% slower,
@@ -1002,7 +1046,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     if (rval) {
         const float inv = lt2 > 0.0f ? vds / lt2 : 0.0f;
         uint16_t* op = A.out + (long long)(tok0 + p) * A.o_rs + (long long)(kh * GQA + g) * A.o_hs +
-                       sl * kDQ;
+                       sl * DQ;
 #pragma unroll
         for (int mc = 0; mc < NKS; ++mc)
 #pragma unroll
@@ -1017,7 +1061,9 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
  * over the splits that saw a key, four at a time, each lane accumulating its 4 * NC dims. */
 template <int HD, int GQA>
 __device__ __forceinline__ void merge_body(AttnArgs A) {
-    constexpr int R = Geo<HD>::R, NC = HD / 128;
+    constexpr int R = RowsG<HD, GQA>::R;
+    constexpr int EL = HD < 128 ? 2 : 4;
+    constexpr int NC = HD / (32 * EL);
     static_assert(kMaxSplit <= 64, "two splits a lane");
     const int tile = (int)blockIdx.x, kh = (int)blockIdx.y;
     const int lane = lane_id(), wave = (int)(threadIdx.x >> 5);
@@ -1040,7 +1086,10 @@ __device__ __forceinline__ void merge_body(AttnArgs A) {
         const float mt = wave_max(__builtin_fmaxf(m0, m1));
         if (mt == ninf) {                            /* no key visible to the row: a zero row */
 #pragma unroll
-            for (int c = 0; c < NC; ++c) *(uint2*)(op + c * 128 + lane * 4) = make_uint2(0u, 0u);
+            for (int c = 0; c < NC; ++c) {
+                if constexpr (EL == 2) *(unsigned*)(op + lane * 2) = 0u;
+                else                   *(uint2*)(op + c * 128 + lane * 4) = make_uint2(0u, 0u);
+            }
             continue;
         }
         /* A sink joins the max and the sum with no value (log2 domain); without one this is the
@@ -1050,11 +1099,11 @@ __device__ __forceinline__ void merge_body(AttnArgs A) {
         const float w0 = ex2(m0 - ms), w1 = ex2(m1 - ms);    /* an empty split: ex2(-inf) = 0 */
         const float lt = wave_sum(__builtin_fmaf(l0, w0, l1 * w1)) + (A.sinks ? ex2(s2 - ms) : 0.0f);
         const float inv = lt > 0.0f ? 1.0f / lt : 0.0f;
-        float acc[NC][4];
+        float acc[NC][EL];
 #pragma unroll
         for (int c = 0; c < NC; ++c)
 #pragma unroll
-            for (int e = 0; e < 4; ++e) acc[c][e] = 0.0f;
+            for (int e = 0; e < EL; ++e) acc[c][e] = 0.0f;
         /* Splits with weight, as a wave-uniform 64-bit set, taken four at a time so 4 * NC loads
          * are in flight before the first FMA. A short group repeats its first split at weight 0
          * (a written split, so 0 * finite). An empty split's accumulator is never read. */
@@ -1072,29 +1121,35 @@ __device__ __forceinline__ void merge_body(AttnArgs A) {
                 if (!have) wj[j] = 0.0f;
             }
         };
-        auto load = [&](const int (&zi)[4], float4 (&v)[4][NC]) {
+        using Vec = typename std::conditional<EL == 2, float2, float4>::type;
+        auto load = [&](const int (&zi)[4], Vec (&v)[4][NC]) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float* pp = A.part + (base + (long long)zi[j] * R) * (HD + 4);
 #pragma unroll
-                for (int c = 0; c < NC; ++c) v[j][c] = *(const float4*)(pp + c * 128 + lane * 4);
+                for (int c = 0; c < NC; ++c) {
+                    if constexpr (EL == 2) v[j][c] = *(const float2*)(pp + lane * 2);
+                    else                   v[j][c] = *(const float4*)(pp + c * 128 + lane * 4);
+                }
             }
         };
-        auto fold = [&](const float (&wj)[4], const float4 (&v)[4][NC]) {
+        auto fold = [&](const float (&wj)[4], const Vec (&v)[4][NC]) {
 #pragma unroll
             for (int j = 0; j < 4; ++j)
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
                     acc[c][0] = __builtin_fmaf(wj[j], v[j][c].x, acc[c][0]);
                     acc[c][1] = __builtin_fmaf(wj[j], v[j][c].y, acc[c][1]);
-                    acc[c][2] = __builtin_fmaf(wj[j], v[j][c].z, acc[c][2]);
-                    acc[c][3] = __builtin_fmaf(wj[j], v[j][c].w, acc[c][3]);
+                    if constexpr (EL == 4) {
+                        acc[c][2] = __builtin_fmaf(wj[j], v[j][c].z, acc[c][2]);
+                        acc[c][3] = __builtin_fmaf(wj[j], v[j][c].w, acc[c][3]);
+                    }
                 }
         };
         if (live) {
             int za[4], zb[4];
             float wa[4], wb[4];
-            float4 va[4][NC], vb[4][NC];
+            Vec va[4][NC], vb[4][NC];
             take(za, wa);
             load(za, va);
             while (true) {
@@ -1109,10 +1164,14 @@ __device__ __forceinline__ void merge_body(AttnArgs A) {
             }
         }
 #pragma unroll
-        for (int c = 0; c < NC; ++c)
-            *(uint2*)(op + c * 128 + lane * 4) =
-                make_uint2(pack2(acc[c][0] * inv, acc[c][1] * inv),
-                           pack2(acc[c][2] * inv, acc[c][3] * inv));
+        for (int c = 0; c < NC; ++c) {
+            if constexpr (EL == 2)
+                *(unsigned*)(op + lane * 2) = pack2(acc[c][0] * inv, acc[c][1] * inv);
+            else
+                *(uint2*)(op + c * 128 + lane * 4) =
+                    make_uint2(pack2(acc[c][0] * inv, acc[c][1] * inv),
+                               pack2(acc[c][2] * inv, acc[c][3] * inv));
+        }
     }
 }
 
@@ -1157,7 +1216,7 @@ __global__ __launch_bounds__(kThreads) void r3dh_win_r4dchain_merge(AttnArgs A) 
  * whose eighth operand is the per-head sinks and ninth the output. */
 template <int HD, int GQA, int KV8, bool TREE = false, bool SHARED = false, bool FWD = false>
 static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
-    constexpr int R = Geo<HD>::R, BK = Geo<HD>::BK, BQ = R / GQA, ESZ = KV8 ? 1 : 2;
+    constexpr int R = RowsG<HD, GQA>::R, BK = Geo<HD>::BK, BQ = R / GQA, ESZ = KV8 ? 1 : 2;
     /* A slot's elements: K then V, and for the int8 cache its four bytes of scales
      * (abi/rad_builder.h, rad_kv_row_elems). */
     constexpr int SLOT_E = 2 * HD + (KV8 == 2 ? 4 : 0);
@@ -1284,8 +1343,9 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
     /* WMMA path for prefill-shaped steps: longest query >= kWmmaMinQ rows and mean >= half that.
      * Decode and verify batches keep the scalar kernel and its split-KV. Needs 16-byte aligned
      * query and output rows. Both agree with libref's ref_attn_paged to a few 1e-3 rel_l2 (the
-     * standalone check in the lane's log) and differ from each other only in summation order. */
-    {
+     * standalone check in the lane's log) and differ from each other only in summation order. A
+     * GQA the WMMA rows do not split over (gqa 3) keeps the scalar kernel. */
+    if constexpr (WGeo<HD>::R % GQA == 0) {
         int64_t qmax_w = qlen_u;
         if (cu) {
             qmax_w = r3dh_geti_or(a, "q_len", rows);
@@ -1367,7 +1427,7 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
 extern "C" {
 
 int r3d_rad_attn_prefill_h128(const RadArgs*, RadStream);
-int r3dh_rad_attn_window_h128_gqa8_bf16(const RadArgs* a, RadStream s) {
+int r3dh_rad_attn_prefill_h128_gqa8_bf16(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 8) return RAD_E_INVAL;
     const RadTensor* bt = r3dh_opt(a, AP_BT);
     const RadTensor* su = r3dh_opt(a, AP_SEQ);
@@ -1378,7 +1438,9 @@ int r3dh_rad_attn_window_h128_gqa8_bf16(const RadArgs* a, RadStream s) {
     return r3dh_win::launch_attn<128, 8, 0>(a, s);
 }
 
-/* The bf16 cache (KV8 0) and the int8 one (KV8 2, kv_store_i8's row) at the two geometries. */
+/* The bf16 cache (KV8 0) and the int8 one (KV8 2, kv_store_i8's row) at the windowed geometries:
+ * libhalo's HALO_WIN_DEF / HALO_WIN_DEF2 lattice (halo_attn_paged_window.hip), the E4M3 leg
+ * dropped (libr3d carries no fp8-kv window rows). */
 #define R3DH_WIN_DEF(HD, G)                                                                        \
     int r3dh_rad_attn_window_h##HD##_gqa##G##_bf16(const RadArgs* a, RadStream s) {                \
         return r3dh_win::launch_attn<HD, G, 0>(a, s);                                              \
@@ -1386,11 +1448,25 @@ int r3dh_rad_attn_window_h128_gqa8_bf16(const RadArgs* a, RadStream s) {
     int r3dh_rad_attn_window_h##HD##_gqa##G##_i8(const RadArgs* a, RadStream s) {                  \
         return r3dh_win::launch_attn<HD, G, 2>(a, s);                                              \
     }
-R3DH_WIN_DEF(256, 2) R3DH_WIN_DEF(512, 8)
+R3DH_WIN_DEF(128, 8) R3DH_WIN_DEF(256, 2) R3DH_WIN_DEF(512, 8)
+R3DH_WIN_DEF(128, 1) R3DH_WIN_DEF(128, 4)
+R3DH_WIN_DEF(256, 1) R3DH_WIN_DEF(256, 4) R3DH_WIN_DEF(256, 8)
+R3DH_WIN_DEF(512, 1) R3DH_WIN_DEF(512, 2) R3DH_WIN_DEF(512, 4)
 #undef R3DH_WIN_DEF
+/* h128 gqa16 (Muse Glimmer's sliding layers, 32 query heads over 2 KV heads) and h512 gqa16 (the
+ * Gemma 4 12B's full layers at one rank), bf16 and int8 caches -- libhalo's HALO_WIN_DEF2. */
+#define R3DH_WIN_DEF2(HD, G)                                                                       \
+    int r3dh_rad_attn_window_h##HD##_gqa##G##_bf16(const RadArgs* a, RadStream s) {                \
+        return r3dh_win::launch_attn<HD, G, 0>(a, s);                                              \
+    }                                                                                              \
+    int r3dh_rad_attn_window_h##HD##_gqa##G##_i8(const RadArgs* a, RadStream s) {                  \
+        return r3dh_win::launch_attn<HD, G, 2>(a, s);                                              \
+    }
+R3DH_WIN_DEF2(128, 16) R3DH_WIN_DEF2(512, 16)
+#undef R3DH_WIN_DEF2
 
 /* A tree verify: the same kernel with TREE, which reads the ninth operand (spec_parent) and masks
- * each row to itself and its ancestors. The scratch is the shared h256 one. */
+ * each row to itself and its ancestors. The scratch is the geometry's own shared one. */
 #define R3DH_WIN_TREE_DEF(HD, G)                                                                   \
     int r3dh_rad_attn_window_tree_h##HD##_gqa##G##_bf16(const RadArgs* a, RadStream s) {           \
         return r3dh_win::launch_attn<HD, G, 0, true>(a, s);                                        \
@@ -1399,9 +1475,55 @@ R3DH_WIN_DEF(256, 2) R3DH_WIN_DEF(512, 8)
         return r3dh_win::launch_attn<HD, G, 2, true>(a, s);                                        \
     }
 R3DH_WIN_TREE_DEF(256, 2)
+R3DH_WIN_TREE_DEF(256, 1) R3DH_WIN_TREE_DEF(256, 4) R3DH_WIN_TREE_DEF(256, 8)
+R3DH_WIN_TREE_DEF(512, 1) R3DH_WIN_TREE_DEF(512, 2) R3DH_WIN_TREE_DEF(512, 4) R3DH_WIN_TREE_DEF(512, 8)
 #undef R3DH_WIN_TREE_DEF
 
+/* attn_paged_ahead and attn_paged_qrow_ahead: a non-causal window that bounds the keys behind only
+ * (FWD), the sliding layers' mask over a picture's rows (docs/OPS.md) -- libhalo's
+ * HALO_WIN_AHEAD_DEF at h256, bf16 and int8 caches. */
+#define R3DH_WIN_AHEAD_DEF(HD, G)                                                                  \
+    int r3dh_rad_attn_window_ahead_h##HD##_gqa##G##_bf16(const RadArgs* a, RadStream s) {          \
+        return r3dh_win::launch_attn<HD, G, 0, false, false, true>(a, s);                          \
+    }                                                                                              \
+    int r3dh_rad_attn_window_ahead_h##HD##_gqa##G##_i8(const RadArgs* a, RadStream s) {            \
+        return r3dh_win::launch_attn<HD, G, 2, false, false, true>(a, s);                          \
+    }
+R3DH_WIN_AHEAD_DEF(256, 1) R3DH_WIN_AHEAD_DEF(256, 2) R3DH_WIN_AHEAD_DEF(256, 4)
+R3DH_WIN_AHEAD_DEF(256, 8)
+#undef R3DH_WIN_AHEAD_DEF
+
+/* attn_paged_sink: the windowed kernels with the sink folded in -- a sink logit joins each row's
+ * max and sum with no value. LiLiCorr's drafter geometries, both caches. */
+#define R3DH_WINSINK_DEF(HD, G)                                                                    \
+    int r3dh_rad_attn_window_sink_h##HD##_gqa##G##_bf16(const RadArgs* a, RadStream s) {           \
+        return r3dh_win::launch_attn<HD, G, 0>(a, s, true);                                        \
+    }                                                                                              \
+    int r3dh_rad_attn_window_sink_h##HD##_gqa##G##_i8(const RadArgs* a, RadStream s) {             \
+        return r3dh_win::launch_attn<HD, G, 2>(a, s, true);                                        \
+    }
+R3DH_WINSINK_DEF(64, 8) R3DH_WINSINK_DEF(128, 8) R3DH_WINSINK_DEF(128, 16)
+#undef R3DH_WINSINK_DEF
+
+/* Exact DSpark mask (attn_paged_anchor_window): every query row uses the first query position as
+ * the sliding-window anchor. A distinct op name so a library without this semantic cannot silently
+ * resolve it. gqa 3 is libr4d's (Inkling 2's drafter): RowsG gives it 24 rows a workgroup and the
+ * WMMA guard keeps it on the scalar kernel. */
+#define R3DH_WIN_ANCHOR_DEF(HD, G)                                                                 \
+    int r3dh_rad_attn_anchor_window_h##HD##_gqa##G##_bf16kv(const RadArgs* a, RadStream s) {       \
+        return r3dh_win::launch_attn<HD, G, 0, false, true>(a, s);                                 \
+    }                                                                                              \
+    int r3dh_rad_attn_anchor_window_h##HD##_gqa##G##_i8kv(const RadArgs* a, RadStream s) {         \
+        return r3dh_win::launch_attn<HD, G, 2, false, true>(a, s);                                 \
+    }
+R3DH_WIN_ANCHOR_DEF(128, 1) R3DH_WIN_ANCHOR_DEF(128, 3)
+R3DH_WIN_ANCHOR_DEF(256, 1) R3DH_WIN_ANCHOR_DEF(256, 2) R3DH_WIN_ANCHOR_DEF(256, 4) R3DH_WIN_ANCHOR_DEF(256, 8)
+R3DH_WIN_ANCHOR_DEF(512, 1) R3DH_WIN_ANCHOR_DEF(512, 2) R3DH_WIN_ANCHOR_DEF(512, 4) R3DH_WIN_ANCHOR_DEF(512, 8)
+#undef R3DH_WIN_ANCHOR_DEF
+
 /* Called at declare with no tensors: the partials are capped, so the size is a constant. */
+int64_t r3dh_rad_attn_window_h64_scratch(const RadArgs*)  { return r3dh_win::scratch_need<64>(); }
+int64_t r3dh_rad_attn_window_h128_scratch(const RadArgs*) { return r3dh_win::scratch_need<128>(); }
 int64_t r3dh_rad_attn_window_h256_scratch(const RadArgs*) { return r3dh_win::scratch_need<256>(); }
 int64_t r3dh_rad_attn_window_h512_scratch(const RadArgs*) { return r3dh_win::scratch_need<512>(); }
 

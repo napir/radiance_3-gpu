@@ -322,6 +322,27 @@ TEST(a_video_card_states_the_steps_a_request_may_give) {
     CHECK(!c.contains("video_default_steps") && !c.contains("video_max_steps"));
 }
 
+/* A video card states the recommended ranges the plugin gave, and a latent upscaler's largest
+ * factor and default refine steps; a model without them has none of these fields. */
+TEST(a_video_card_states_its_recommendations_and_its_upscaler) {
+    Videos v;
+    const auto caps = [&] { return json::parse(v.f->get("/v1/models").body)["data"][0]["capabilities"]; };
+    json c = caps();
+    for (const char* k : { "video_recommended_steps", "video_recommended_guidance",
+                           "video_latent_upscale_max", "video_upscale_refine_steps" })
+        CHECK(!c.contains(k));
+    v.gen.inf.recommended = { 8, 8, -1.0, -1.0 };
+    v.gen.inf.upscale_max = 2.0;
+    v.gen.inf.upscale_refine = 3;
+    c = caps();
+    CHECK_EQ(c["video_recommended_steps"], json::array({ 8, 8 }));
+    CHECK(!c.contains("video_recommended_guidance"));
+    CHECK_EQ(c.value("video_latent_upscale_max", 0.0), 2.0);
+    CHECK_EQ(c.value("video_upscale_refine_steps", 0), 3);
+    v.gen.inf.recommended = { 30, 50, 4.0, 6.0 };
+    CHECK_EQ(caps()["video_recommended_guidance"], json::array({ 4.0, 6.0 }));
+}
+
 TEST(a_short_first_chunk_is_counted_in_the_video_api_duration) {
     Videos v;
     auto& d = v.gen.inf;
@@ -518,6 +539,7 @@ TEST(a_video_job_completes_and_serves_its_file) {
      * reads steps_done/steps_total while in_progress, and they survive into the finished object. */
     CHECK_EQ(o["steps_done"].get<int>(), 2);
     CHECK_EQ(o["steps_total"].get<int>(), 2);
+    CHECK(!o.contains("phase"));   /* only an in-progress job has one */
     CHECK(o["completed_at"].is_number());
     CHECK(o["expires_at"].get<int64_t>() > o["completed_at"].get<int64_t>());
     CHECK(o["error"].is_null());
@@ -693,12 +715,17 @@ TEST(ref2va_videos_and_audios_are_encoded_and_spoken) {
     CHECK_EQ((int)g.refs[3].kind, (int)gen::VideoRefMedia::AUDIO);
     CHECK_EQ(g.refs[3].enc_n, (int64_t)850);
 
-    /* The prompt speaks every reference before the words, in the reference's order. */
+    /* The prompt speaks every reference before the words, in the reference's order, with the
+     * picture's and video's vision token runs placed right after their labels. */
     std::vector<int32_t> want;
     append_chars(want, "<v><Picture 1>: ");
     want.insert(want.end(), s.mm.expand.begin(), s.mm.expand.end());
-    append_chars(want, "<Audio 1>: <Video 1>: <Audio 2>: fox");
+    append_chars(want, "<Audio 1>: <Video 1>: ");
+    want.insert(want.end(), s.mm.expand.begin(), s.mm.expand.end());
+    append_chars(want, "<Audio 2>: fox");
     CHECK(g.tokens == want);
+    REQUIRE(g.media != nullptr);
+    CHECK_EQ(g.media->items.size(), (size_t)2);
 }
 
 /* Keyframes (task fl2va): a first and a last frame reach the generator as FIRST_FRAME and
@@ -1402,6 +1429,214 @@ TEST(stop_videos_cancels_inflight_jobs_cleanly_after_delete) {
     CHECK_EQ(v.f->srv->in_flight(), 0);
     std::lock_guard<std::mutex> lk(v.gen.got_m);
     for (const auto& req : v.gen.got) CHECK(req->ticket->cancel.load());
+}
+
+TEST(video_cards_advertise_long_video_and_keyframes_with_refs) {
+    Videos v;
+    const auto caps = [&] {
+        return json::parse(v.f->get("/v1/models").body)["data"][0]["capabilities"];
+    };
+    /* Default fake has no rolling-window cap and keyframes_with_refs = false: both omitted. */
+    json c = caps();
+    CHECK_EQ(c["video_max_frames"].get<int>(), 345);
+    CHECK(!c.contains("video_max_long_frames"));
+    CHECK(!c.contains("video_keyframes_with_refs"));
+
+    /* MiniMax-H3 rolling-window contract: max_long_chunks = 85 -> 1450 frames; video_max_frames
+     * remains the single-window cap (345). */
+    v.gen.inf.max_long_chunks = 85;
+    v.gen.inf.keyframes_with_refs = true;
+    c = caps();
+    CHECK_EQ(c["video_max_frames"].get<int>(), 345);
+    CHECK_EQ(c["video_max_long_frames"].get<int>(), 1450);
+    CHECK_EQ(c["video_keyframes_with_refs"].get<bool>(), true);
+}
+
+TEST(long_video_duration_and_keyframes_with_refs_requests) {
+    MmVideos s(256);
+    s.gen.inf.max_text = 128;
+    s.gen.inf.max_long_chunks = 85;
+    s.gen.inf.keyframes_with_refs = true;
+
+    /* 60 s -> 1440 frames -> ceil((1440 - 5) / 17) = 85 chunks = 1450 frames = 60.42 s. */
+    {
+        HttpResponse r = s.f->post("/v1/videos",
+                                   Videos::body({ { "seconds", 60 } }).dump());
+        REQUIRE_EQ(r.status, 200);
+        CHECK_EQ(s.gen.last().chunks, 85);
+        const json o = json::parse(r.body, nullptr, false);
+        CHECK_EQ(str_at(o, "seconds"), std::string("60.42"));
+    }
+    /* target.duration_seconds accepts up to max_long_chunks too. */
+    {
+        HttpResponse r = s.f->post("/v1/videos", json({
+            { "prompt", "fox" },
+            { "target", { { "aspect_ratio", "16:9" }, { "short_edge", 256 },
+                          { "duration_seconds", 30 } } }
+        }).dump());
+        REQUIRE_EQ(r.status, 200);
+        CHECK_EQ(s.gen.last().chunks, 43);   /* 720 frames -> 17*43+5 = 736 */
+    }
+    /* Above max_long_chunks is refused naming the field. */
+    {
+        HttpResponse r = s.f->post("/v1/videos",
+                                   Videos::body({ { "seconds", 61 } }).dump());
+        CHECK_EQ(r.status, 400);
+        CHECK_EQ(str_at(json::parse(r.body, nullptr, false)["error"], "param"),
+                 std::string("seconds"));
+    }
+    {
+        HttpResponse r = s.f->post("/v1/videos", json({
+            { "prompt", "fox" },
+            { "target", { { "aspect_ratio", "16:9" }, { "short_edge", 256 },
+                          { "duration_seconds", 61 } } }
+        }).dump());
+        CHECK_EQ(r.status, 400);
+        CHECK_EQ(str_at(json::parse(r.body, nullptr, false)["error"], "param"),
+                 std::string("target"));
+    }
+
+    /* Keyframes + reference images together under task: "ref2va": <Picture 1..2> for refs,
+     * <Picture 3> for first_frame, <Picture 4> for last_frame, with guide_audio scaled for 30 s. */
+    {
+        HttpResponse r = s.post({ FormPart{ "task", "", "", "ref2va" },
+                                  FormPart{ "seconds", "", "", "30" },
+                                  FormPart{ "ref_image_1", "a.png", "image/png", "PA" },
+                                  FormPart{ "ref_image_2", "b.png", "image/png", "PB" },
+                                  FormPart{ "first_frame", "f.png", "image/png", "PF" },
+                                  FormPart{ "last_frame", "l.png", "image/png", "PL" },
+                                  kSong });
+        REQUIRE_EQ(r.status, 200);
+        const gen::VideoRequest& g = s.gen.last();
+        CHECK_EQ(g.chunks, 43);
+        REQUIRE_EQ(g.refs.size(), (size_t)5);
+        CHECK_EQ((int)g.refs[0].kind, (int)gen::VideoRefMedia::IMAGE);
+        CHECK_EQ(g.refs[0].index, 1);
+        CHECK_EQ((int)g.refs[1].kind, (int)gen::VideoRefMedia::IMAGE);
+        CHECK_EQ(g.refs[1].index, 2);
+        CHECK_EQ((int)g.refs[2].kind, (int)gen::VideoRefMedia::FIRST_FRAME);
+        CHECK_EQ(g.refs[2].index, 3);
+        CHECK_EQ((int)g.refs[3].kind, (int)gen::VideoRefMedia::LAST_FRAME);
+        CHECK_EQ(g.refs[3].index, 4);
+        CHECK_EQ((int)g.refs[4].kind, (int)gen::VideoRefMedia::GUIDE_AUDIO);
+        CHECK(s.mm.aenc_max > 500000);       /* scaled beyond single-window max_enc_samples */
+        REQUIRE(g.media != nullptr);
+        REQUIRE_EQ(g.media->items.size(), (size_t)4);
+        std::vector<int32_t> want;
+        for (int i = 1; i <= 4; ++i) {
+            append_chars(want, (i == 1 ? "<v>" : "") + std::string("<Picture ") +
+                               std::to_string(i) + ">: ");
+            want.insert(want.end(), s.mm.expand.begin(), s.mm.expand.end());
+        }
+        append_chars(want, "fox");
+        CHECK(g.tokens == want);
+    }
+
+    /* When keyframes_with_refs is off, mixing them stays refused under first_frame. */
+    s.gen.inf.keyframes_with_refs = false;
+    CHECK_EQ(s.refused({ FormPart{ "task", "", "", "ref2va" },
+                         FormPart{ "ref_image_1", "a.png", "image/png", "PA" },
+                         FormPart{ "first_frame", "f.png", "image/png", "PF" } }),
+             std::string("first_frame"));
+}
+
+/* Multi-window video jobs emit interleaved STEP / AUDIO / FRAMES events across windows: aggregate
+ * progress must stay monotonic (never jump above 90 after window 0 decode and then drop on window
+ * 1 steps), and reach 100 with a valid MP4 on completion. */
+TEST(multi_window_progress_stays_monotonic_and_finishes_valid_mp4) {
+    struct MultiWindowGen : FakeVideoGen {
+        int submit(std::unique_ptr<gen::VideoRequest> r, std::string*) override {
+            std::lock_guard<std::mutex> lk(got_m);
+            gen::VideoTicket& t = *r->ticket;
+            t.frames = 6;
+            t.width = r->width;
+            t.height = r->height;
+            t.steps = 4;
+            t.sample_rate = inf.sample_rate;
+            t.channels = inf.channels;
+            t.fps = 24.0;
+            got.push_back(std::move(r));
+            return RAD_OK;
+        }
+    };
+    MultiWindowGen gen;
+    gen.inf.max_long_chunks = 85;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+        d.videos = &gen;
+        o.video_model = true;
+    } });
+    HttpResponse created = f.post("/v1/videos", Videos::body({ { "seconds", 20 } }).dump());
+    REQUIRE_EQ(created.status, 200);
+    const std::string id = str_at(json::parse(created.body), "id");
+    gen::VideoTicket& t = *gen.last().ticket;
+
+    auto poll_until = [&](int want_steps, int want_frames) {
+        json o;
+        for (int i = 0; i < 200; ++i) {
+            o = json::parse(f.get(("/v1/videos/" + id).c_str()).body, nullptr, false);
+            if (o.value("steps_done", 0) >= want_steps &&
+                (want_frames == 0 || o.value("progress", 0) > 0)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return o;
+    };
+    auto push_step = [&](int s) {
+        gen::VideoEvent e; e.kind = gen::VideoEvent::STEP; e.steps_done = s;
+        t.push(std::move(e));
+    };
+    auto push_audio = [&]() {
+        gen::VideoEvent a; a.kind = gen::VideoEvent::AUDIO;
+        a.samples.assign(2 * 4000, 0.05f);
+        t.push(std::move(a));
+    };
+    auto push_frames = [&](int first, int n) {
+        gen::VideoEvent fr; fr.kind = gen::VideoEvent::FRAMES;
+        fr.first = first; fr.n = n;
+        fr.rgb.assign((size_t)n * 256 * 256 * 3, 64);
+        t.push(std::move(fr));
+    };
+
+    /* Window 0: steps 1..2, then audio + 3 frames. Progress must be ~50 (45 + 5), NOT 95. */
+    push_step(1);
+    push_step(2);
+    push_audio();
+    push_frames(0, 3);
+    /* Wait briefly for video_work to consume the frames. */
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const json mid0 = poll_until(2, 3);
+    const int p0 = mid0.value("progress", -1);
+    CHECK_EQ(mid0.value("steps_done", -1), 2);
+    CHECK_EQ(mid0.value("steps_total", -1), 4);
+    CHECK(p0 >= 45 && p0 <= 55);
+
+    /* Window 1: step 3 must not move progress backward. */
+    push_step(3);
+    const json mid1 = poll_until(3, 3);
+    const int p1 = mid1.value("progress", -1);
+    CHECK(p1 >= p0 && p1 < 100);
+
+    push_step(4);
+    push_audio();
+    push_frames(3, 3);
+    t.finish(RAD_OK, {});
+
+    json done;
+    for (int i = 0; i < 400; ++i) {
+        done = json::parse(f.get(("/v1/videos/" + id).c_str()).body, nullptr, false);
+        const std::string st = str_at(done, "status");
+        if (st == "completed" || st == "failed") break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (str_at(done, "status") == "failed" &&
+        has(str_at(done["error"], "message"), "no libavcodec"))
+        SKIP("video encoder unavailable");
+    CHECK_EQ(str_at(done, "status"), std::string("completed"));
+    CHECK_EQ(done.value("progress", -1), 100);
+    CHECK_EQ(done.value("steps_done", -1), 4);
+    CHECK_EQ(done.value("steps_total", -1), 4);
+    const HttpResponse mp4 = f.get(("/v1/videos/" + id + "/content").c_str());
+    CHECK_EQ(mp4.status, 200);
+    CHECK(!mp4.body.empty());
 }
 
 RAD_TEST_MAIN()

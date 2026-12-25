@@ -104,7 +104,187 @@ void steps_lint_clean(RadBuilder& b, int rank, int world) {
     CHECK(c3.step_fail.empty());
 }
 
+/* incoai/Flint-DFlash2's config.json as rad-convert --draft-model merges it under `draft.`. */
+MetaKV flint_df2_meta() {
+    MetaKV k = flint_meta();
+    k.set("draft.architectures", "DFlash2DraftModel")
+     .set("draft.num_hidden_layers", "5")
+     .set("draft.head_dim", "128")
+     .set("draft.num_attention_heads", "32")
+     .set("draft.num_key_value_heads", "8")
+     .set("draft.hidden_size", "2048")
+     .set("draft.intermediate_size", "6144")
+     .set("draft.rms_norm_eps", "1e-06")
+     .set("draft.rope_parameters.rope_theta", "10000")
+     .set("draft.vocab_size", "150144")
+     .set("draft.is_causal", "0")
+     .set("draft.use_sliding_window", "1")
+     .set("draft.sliding_window", "2048")
+     .set("draft.dflash_config.block_size", "8")
+     .set("draft.dflash_config.conv_group_size", "16")
+     .set("draft.dflash_config.conv_kernel_size", "2")
+     .set("draft.dflash_config.mask_token_id", "150019")
+     .set("draft.dflash_config.selector_rank", "256")
+     .set("draft.dflash_config.selector_top_k", "16")
+     .set("draft.dflash_config.target_layer_ids", "5 15 26 36 46");
+    return k;
+}
+
+/* data/recipes/flint-iq8r-df2.recipe's: the IQ8R trunk, the drafter's seven linears rotated int8
+ * at a bf16 scale a (row, 128), its head int8 unrotated at an f16 scale. The drafter's names go
+ * first: `attn_q.weight` is in `dflash.blk.0.attn_q.weight`. */
+void iq8r_df2_encs(RadBuilder* b) {
+    iq8r_encs(b);
+    std::vector<std::pair<std::string, RadEncoding>> d;
+    d.push_back({ "dflash.draft_head.", rad_enc_affine(RAD_I8, RAD_F16, 1, 128) });
+    d.push_back({ "dflash.fc.", i8h() });
+    d.push_back({ "dflash.blk.", i8h() });
+    b->encs.insert(b->encs.begin(), d.begin(), d.end());
+}
+
+const int kTaps[] = { 5, 15, 26, 36, 46 };
+
 }  /* namespace */
+
+/* The DFlash2 drafter (incoai/Flint-DFlash2): declared from the container's `draft.` config at
+ * one rank and both of two, with a windowed KV group of its own bound past the trunk's layers.
+ * One engine step -- trunk, context pass, query pass -- lints clean, and the trunk copies the
+ * five streams the drafter reads. */
+TEST(dflash2_drafter_is_declared_and_steps_clean) {
+    for (int world : { 1, 2 })
+        for (int rank = 0; rank < world; ++rank) {
+            MetaKV mk = flint_df2_meta();
+            RadBuilder b;
+            iq8r_df2_encs(&b);
+            RadBuildCtx ctx = spec_ctx(rank, world, 7);
+            REQUIRE_EQ(flint::declare(&b, mk.meta(), &ctx), RAD_OK);
+            const flint::Model& m = flint::g_model[rank];
+            REQUIRE(m.have_df);
+            CHECK_EQ(m.taps.n, 5);
+            for (int t = 0; t < 5; ++t) CHECK_EQ(m.taps.layer[t], kTaps[t]);
+            CHECK_EQ(m.df.cfg.block, 8);
+            CHECK_EQ(m.df.cfg.window, 2048);
+            CHECK_EQ(m.df.cfg.causal, 0);
+            CHECK_EQ(m.df.cfg.sel_rank, 256);
+            CHECK_EQ(m.df.cfg.sel_topk, 16);
+            CHECK(m.df.cfg.act_i8);
+            CHECK_EQ(m.df.cfg.act_g8, 128);
+
+            CHECK_EQ(b.drafter_name, std::string("dflash2"));
+            CHECK_EQ(b.drafter.kind, (int)RAD_DRAFT_BLOCK);
+            CHECK_EQ(b.drafter.depth, 7);
+            CHECK_EQ(b.drafter.block, 8);
+            CHECK_EQ(b.drafter.window, 2048);
+            CHECK_EQ(b.drafter.mask_token, 150019);
+
+            REQUIRE_EQ(b.kv_groups.size(), (size_t)3);
+            const auto& kd = b.kv_groups[2];
+            CHECK_EQ(kd.d.kind, (int)RAD_KV_WINDOW);
+            CHECK_EQ(kd.d.window, 2048);
+            CHECK_EQ(kd.d.n_head_kv, 8 / world);
+            int bound = 0;
+            for (const auto& bd : b.binds)
+                if (bd.second == m.kv_draft) {
+                    CHECK(bd.first >= 49 && bd.first < 54);
+                    ++bound;
+                }
+            CHECK_EQ(bound, 5);
+
+            const RecBuf* src = find_b(b, "draft_src");
+            REQUIRE(src != nullptr);
+            CHECK_EQ(src->d.shape[1], 5 * 2048);
+
+            auto trunk = kit(b, { 1, 1 }, {});
+            auto cp = context_pass(b, *trunk);
+            auto qp = query_pass(b, 2, 8, 7);
+            auto v = run_passes(b, flint::step, { trunk.get(), cp.get(), qp.get() }, rank, world);
+            CHECK_PASSES(b, v);
+            CHECK_EQ(count_issued(issued_ops(b, *v[0]), "cast"), 5);
+            /* Each tapped layer keeps its residual add (the last layer's is the sixth), so the
+             * copy reads the layer's real output; the next layer's norm folds nothing. */
+            CHECK_EQ(count_issued(issued_ops(b, *v[0]), "add"), 6);
+            CHECK_EQ(count_issued(issued_ops(b, *v[1]), "qkv_norm_rope_kv_store"), 5);
+            CHECK(count_issued(issued_ops(b, *v[2]), "dflash_select") == 1);
+
+            /* A prefill chunk taps too: the drafter conditions on every committed token. */
+            auto pre = kit(b, {}, { 200 });
+            auto pv = run_passes(b, flint::step, { pre.get() }, rank, world);
+            CHECK_PASSES(b, pv);
+            CHECK_EQ(count_issued(issued_ops(b, *pv[0]), "cast"), 5);
+        }
+}
+
+/* Without speculation the graph is the plain one, drafter config or not; drafting by prompt
+ * lookup alone leaves the head off the card. */
+TEST(dflash2_costs_nothing_unspeculated) {
+    auto fp_of = [](MetaKV& mk, int max_spec, bool df) {
+        RadBuilder b;
+        if (df) iq8r_df2_encs(&b); else iq8r_encs(&b);
+        RadBuildCtx ctx = spec_ctx(0, 1, max_spec);
+        int rc = flint::declare(&b, mk.meta(), &ctx);
+        CHECK_EQ(rc, RAD_OK);
+        return std::make_pair(b.ops.size(), count_op(b, "cast"));
+    };
+    MetaKV plain = flint_meta(), df = flint_df2_meta();
+    const auto base = fp_of(plain, 0, false);
+    const auto off  = fp_of(df, 0, true);
+    CHECK_EQ(off.first, base.first);
+    CHECK_EQ(off.second, base.second);
+    CHECK(!flint::g_model[0].have_df);
+    CHECK_EQ(flint::g_model[0].taps.n, 0);
+
+    /* Prompt lookup only (--spec-ngram): the head stays off the card. */
+    {
+        RadBuilder b;
+        iq8r_df2_encs(&b);
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        ctx.draft_head_off = 1;
+        REQUIRE_EQ(flint::declare(&b, df.meta(), &ctx), RAD_OK);
+        CHECK(!flint::g_model[0].have_df);
+        CHECK(b.drafter_name.empty());
+    }
+
+    const auto on = fp_of(df, 7, true);
+    CHECK(on.first > base.first);
+}
+
+/* The probe offers the drafter's trained depth and no other; a drafter of another kind, or one
+ * that names no layer of this trunk, is refused by name; a draft pass without a drafter fails the
+ * step. */
+TEST(dflash2_probe_depth_and_refusals) {
+    MetaKV df = flint_df2_meta();
+    RadArchProbe probe{};
+    CHECK_OK(flint::probe(df.meta(), &probe));
+    CHECK_EQ(probe.draft_depth, 7);
+    CHECK_EQ(probe.draft_depth_fixed, 1);
+    {
+        MetaKV mk = flint_df2_meta();
+        mk.set("draft.architectures", "DFlashDraftModel");
+        RadBuilder b;
+        iq8r_df2_encs(&b);
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        CHECK_EQ(stderr_of_rc([&] { return flint::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
+    {
+        MetaKV mk = flint_df2_meta();
+        mk.set("draft.dflash_config.target_layer_ids", "60 70");
+        RadBuilder b;
+        iq8r_df2_encs(&b);
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        CHECK(stderr_of_rc([&] { return flint::declare(&b, mk.meta(), &ctx); }) < 0);
+    }
+    {
+        MetaKV mk = flint_meta();
+        RadBuilder b;
+        iq8r_encs(&b);
+        RadBuildCtx ctx = build_ctx();
+        REQUIRE_EQ(flint::declare(&b, mk.meta(), &ctx), RAD_OK);
+        auto qp = query_pass(b, 1, 8, 7);
+        auto v = run_passes(b, flint::step, { qp.get() });
+        CHECK(!v[0]->step_fail.empty());
+    }
+}
 
 /* The attention of every layer: the sink op, the 513 window on the sliding layers, and the fused
  * prologue with the rotary on the sliding layers and none (`rotary_dim` 0) on the full ones, on

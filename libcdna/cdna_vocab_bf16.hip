@@ -493,9 +493,9 @@ int gemm_launch(long xv, long wv, long yv, int M, int N, int K, int x_ld, int y_
     if (!x_ld) x_ld = K;
     if (!y_ld) y_ld = N;
     if (x_ld % 8) return -3;
-    if (y_ld % (YF32 ? 4 : 8)) return -3;
+    /* y is stored an element at a time on both arms: any pitch (a GDP projection's N=132). */
     if (x_ld < K || y_ld < N) return -3;
-    if ((xv & 15) || (wv & 15) || (yv & 15)) return -5;
+    if ((xv & 15) || (wv & 15) || (yv & (YF32 ? 3 : 1))) return -5;
 
     const uint16_t* x = (const uint16_t*)(uintptr_t)xv;
     const uint16_t* w = (const uint16_t*)(uintptr_t)wv;
@@ -629,7 +629,7 @@ int rad_gemm_run(const RadArgs* a, RadStream s, int y_is_f32, const char* nkey, 
     if (!cdna_contig(w)) return CDNA_NO(RAD_E_STRIDE);
     if (M > (long long)1 << 24 || N > (long long)1 << 28 || K > (long long)1 << 28)
         return CDNA_NO(RAD_E_SHAPE);
-    if (!cdna_aligned(cdna_p(x), 16) || !cdna_aligned(cdna_p(w), 16) || !cdna_aligned(cdna_p(y), 16))
+    if (!cdna_aligned(cdna_p(x), 16) || !cdna_aligned(cdna_p(w), 16) || !cdna_aligned(cdna_p(y), 2))
         return CDNA_NO(RAD_E_ALIGN);
 
     const int sk = 1, kb = 0, nt = 0;

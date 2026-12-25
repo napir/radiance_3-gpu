@@ -171,6 +171,21 @@ TEST(pinned_host_memory_can_name_its_node) {
     CHECK(refused("models:\n  a: {model: /m/a.rad, pinned-numa-node: 0}\n"));
 }
 
+/* memory.pinned-numa-policy: prefer (default, MPOL_PREFERRED) or bind (MPOL_BIND). */
+TEST(pinned_host_memory_policy_is_prefer_or_bind) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK(!fc.pinned_numa_bind);
+    CHECK_EQ(yload("memory:\n  pinned-numa-node: 1\n  pinned-numa-policy: bind\n"
+                   "models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK(fc.pinned_numa_bind);
+    CHECK_EQ(yload("memory:\n  pinned-numa-policy: prefer\n"
+                   "models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK(!fc.pinned_numa_bind);
+    CHECK(refused("memory:\n  pinned-numa-policy: interleave\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad, pinned-numa-policy: bind}\n"));
+}
+
 TEST(host_floor_is_a_memory_key) {
     fleet::FleetConfig fc;
     CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
@@ -395,6 +410,11 @@ TEST(fleet_keys_on_a_model) {
     CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n    park: {restore: full}\n", &fc), RAD_OK);
     CHECK(fc.models[0].park.restore == fleet::ParkSpec::Restore::Full);
     CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    park: {restore: whole}\n"));
+    CHECK(fc.models[0].park.weights == fleet::ParkSpec::Weights::Container);
+    CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n    park: {ram: required, weights: ram}\n", &fc), RAD_OK);
+    CHECK(fc.models[0].park.weights == fleet::ParkSpec::Weights::Ram);
+    CHECK(fc.models[0].park.ram == fleet::ParkSpec::Ram::Required);
+    CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    park: {weights: disk}\n"));
 }
 
 /* metadata: is the operator's, passed through as JSON: any YAML values under a mapping, on a
@@ -421,6 +441,59 @@ TEST(metadata_is_carried_as_json) {
     CHECK(refused("models:\n  q: {model: /m/q.rad, metadata: [fast]}\n"));
     CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    metadata:\n      tier: a\n      tier: b\n"));
     CHECK(refused("defaults: {metadata: {tier: fast}}\nmodels:\n  q: {model: /m/q.rad}\n"));
+}
+
+/* request-defaults: request fields as the JSON a request carries, typed and range-checked at
+ * load, on a model or a virtual id, outside the engine's flag list like metadata. */
+TEST(request_defaults_are_checked_and_carried_as_json) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n    request-defaults:\n"
+                   "      num_inference_steps: 30\n      guidance_scale: 3\n      size: 1024x768\n"
+                   "      rebalance: balanced\n"
+                   "  v: {model: /m/v.rad, request-defaults: {latent_upscale: 2, upscale_refine_steps: 3}}\n"
+                   "  q-fast:\n    pool: [q]\n    request-defaults:\n"
+                   "      loras: [{name: style/fast, weight: 0.8}, {name: detail}]\n"
+                   "      num_inference_steps: 4\n      guidance_scale: 1\n", &fc), RAD_OK);
+    CHECK_EQ(fc.models[0].request_defaults, "{\"num_inference_steps\":30,\"guidance_scale\":3.0,"
+                                            "\"size\":\"1024x768\",\"rebalance\":\"balanced\"}");
+    CHECK_EQ(fc.models[1].request_defaults, "{\"latent_upscale\":2.0,\"upscale_refine_steps\":3}");
+    CHECK_EQ(fc.virtuals.size(), 1u);
+    if (!fc.virtuals.empty())
+        CHECK_EQ(fc.virtuals[0].request_defaults,
+                 "{\"loras\":[{\"name\":\"style/fast\",\"weight\":0.8},{\"name\":\"detail\"}],"
+                 "\"num_inference_steps\":4,\"guidance_scale\":1.0}");
+
+    fleet::FleetConfig a, b;
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad, request-defaults: {rebalance: true}}\n", &a), RAD_OK);
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad}\n", &b), RAD_OK);
+    CHECK_EQ(a.models[0].request_defaults, "{\"rebalance\":true}");
+    CHECK(a.models[0].args == b.models[0].args);
+
+    const std::string m = "models:\n  q: {model: /m/q.rad, request-defaults: ";
+    CHECK(refused(m + "{steps: 4}}\n"));
+    CHECK(refused(m + "{num_inference_steps: 0}}\n"));
+    CHECK(refused(m + "{num_inference_steps: 4.5}}\n"));
+    CHECK(refused(m + "{guidance_scale: -1}}\n"));
+    CHECK(refused(m + "{size: 1024}}\n"));
+    CHECK(refused(m + "{size: 1024x768x2}}\n"));
+    CHECK(refused(m + "{rebalance: strong}}\n"));
+    CHECK(refused(m + "{latent_upscale: 0.5}}\n"));
+    CHECK(refused(m + "{loras: style/fast}}\n"));
+    CHECK(refused(m + "{loras: [style/fast]}}\n"));
+    CHECK(refused(m + "{loras: [{weight: 1}]}}\n"));
+    CHECK(refused(m + "{loras: [{name: a, strength: 1}]}}\n"));
+    CHECK(refused(m + "[4]}\n"));
+    CHECK(refused(m + "{recommended_steps: [8, 4]}}\n"));
+    CHECK(refused(m + "{recommended_steps: [4]}}\n"));
+    CHECK(refused(m + "{recommended_steps: [0, 4]}}\n"));
+    CHECK(refused(m + "{recommended_guidance: [1, 200]}}\n"));
+
+    fleet::FleetConfig r;
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad, request-defaults: {recommended_steps: [4, 8], "
+                   "recommended_guidance: [1, 1.5]}}\n", &r), RAD_OK);
+    CHECK_EQ(r.models[0].request_defaults,
+             "{\"recommended_steps\":[4,8],\"recommended_guidance\":[1.0,1.5]}");
+    CHECK(refused("defaults: {request-defaults: {num_inference_steps: 4}}\nmodels:\n  q: {model: /m/q.rad}\n"));
 }
 
 /* A model's own cards: a list among the fleet's, long enough for its ranks. They are not part of
@@ -499,15 +572,14 @@ TEST(defaults_sit_under_models) {
     CHECK_EQ(fc.models[1].priority, 5);
 }
 
-/* The scheduling policy is a model key like any other: defaults set it fleet-wide. */
-TEST(sched_policy_is_a_model_key) {
+/* Admission aging is a model key like any other: defaults set it fleet-wide. */
+TEST(sched_max_wait_is_a_model_key) {
     fleet::FleetConfig fc;
-    CHECK_EQ(yload("defaults:\n  sched-policy: throughput\n  sched-max-wait-ms: 1200000\n"
-                   "models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n    sched-policy: latency\n", &fc),
+    CHECK_EQ(yload("defaults:\n  sched-max-wait-ms: 1200000\n"
+                   "models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n    sched-max-wait-ms: 300000\n", &fc),
              RAD_OK);
-    CHECK(fc.models[0].cfg.sched_policy == Config::SchedPolicy::Throughput);
     CHECK_EQ(fc.models[0].cfg.sched_max_wait_ms, 1200000);
-    CHECK(fc.models[1].cfg.sched_policy == Config::SchedPolicy::Latency);
+    CHECK_EQ(fc.models[1].cfg.sched_max_wait_ms, 300000);
 }
 
 /* One model of a fleet holds slots and another none: the flag is per model like any other. */
@@ -545,6 +617,20 @@ TEST(control_vector_file_is_per_model) {
     CHECK_EQ(fc.models[0].cfg.control_vector, "off");
     CHECK(fc.models[1].cfg.control_vector_file.empty());
     CHECK_EQ(fc.models[1].cfg.control_vector, "disabled");
+}
+
+/* A per-model key under defaults reaches every model, and one model overrides it: per-card-budget
+ * is a plain string option on the config table, so the YAML loader's key of the same name carries
+ * `off` into that model and an explicit `on` overrides it. */
+TEST(per_card_budget_is_a_model_key) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("defaults:\n  per-card-budget: off\n"
+                   "models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n    per-card-budget: on\n",
+                   &fc), RAD_OK);
+    CHECK_EQ(fc.models[0].cfg.per_card_budget, "off");
+    CHECK_EQ(fc.models[0].cfg.given.at("--per-card-budget"), "defaults.per-card-budget");
+    CHECK_EQ(fc.models[1].cfg.per_card_budget, "on");
+    CHECK_EQ(fc.models[1].cfg.given.at("--per-card-budget"), "models.b.per-card-budget");
 }
 
 TEST(anchors_and_merge_keys) {

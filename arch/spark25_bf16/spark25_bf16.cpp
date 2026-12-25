@@ -611,13 +611,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 for (const char* proj : {"attn_q", "attn_k", "attn_v"}) {
                     std::snprintf(stem, sizeof stem, "blk.%lld.%s", (long long)l, proj);
                     ok = calib_write(c, a.tap_in.h, a.tap_in.K, m.calib_rows, stem, 0) && ok;
+                    ok = a.tap_in.write_rows(c, calib_dir(), stem, proj[5] == 'v') && ok;
                 }
                 std::snprintf(stem, sizeof stem, "blk.%lld.attn_output", (long long)l);
                 ok = calib_write(c, a.tap_o.h, a.tap_o.K, m.calib_rows, stem, 0) && ok;
+                ok = a.tap_o.write_rows(c, calib_dir(), stem) && ok;
                 std::snprintf(stem, sizeof stem, "blk.%lld.ffn_gate_up", (long long)l);
                 ok = calib_write(c, a.tap_gu.h, a.tap_gu.K, m.calib_rows, stem, 0) && ok;
+                ok = a.tap_gu.write_rows(c, calib_dir(), stem) && ok;
                 std::snprintf(stem, sizeof stem, "blk.%lld.ffn_down", (long long)l);
                 ok = calib_write(c, a.tap_down.h, a.tap_down.K, m.calib_rows, stem, 0) && ok;
+                ok = a.tap_down.write_rows(c, calib_dir(), stem) && ok;
             }
             m.tap_live = false;
             std::fprintf(stderr, "radiance: spark25 rank %d wrote calibration Grams for layers "

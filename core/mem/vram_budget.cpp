@@ -26,6 +26,17 @@ int64_t to_mib_up(int64_t bytes) { return bytes > 0 ? (bytes + kMiB - 1) / kMiB 
 constexpr int64_t kDriverDrift = 16 * kMiB;
 }  /* namespace */
 
+/* A rank's expert floor against the host room it actually gets: every expert (plus the slab's
+ * spare slots) less what that room can hold, never more than all of them. The expert_vram_floor the
+ * planner uses adds a two-unit churn cushion on top (core/place/planner.h); this check does not,
+ * because that cushion is planning slack the engine runs without (a 32 GiB card at 492 experts ran
+ * with its pool exactly full), and requiring it here refused a configuration that works. */
+static int64_t rank_expert_floor(int64_t experts, int64_t spare, int64_t room) {
+    if (experts <= 0) return 0;
+    const int64_t all = experts + spare;
+    return std::min(all, std::max<int64_t>(all - room, 0));
+}
+
 /* One buffer of the prefill staging ring: a layer's share of the experts left off the card
  * (`off` of `experts`), the most one step can see, RAD_ALIGN_UNIT-aligned. */
 static int64_t stage_buffer(int64_t off, int64_t experts, int64_t layer_max) {
@@ -283,6 +294,12 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     b.elastic = b.claimable - b.statics;
     if (b.elastic < 0) b.elastic = 0;
 
+    /* The common split could not keep the experts the host pool cannot hold, when the cache lends;
+     * whether that is worth a warning is decided once the per-card sizing has run: under a per-card
+     * budget the common split's even host-pool share is not what every rank gets, so warning here
+     * would cry wolf. */
+    bool common_short = false;
+
     /* ---- the rest is divided ---------------------------------------------------------------- */
     {
         /* An unset cache ceiling (plan_groups failed) bounds nothing. An expert ceiling of zero is
@@ -308,13 +325,9 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
             kv  = std::min(kv_cap, std::max(b.elastic - exp, kv_min));
             exp = std::min(std::max(b.expert_ceiling, b.expert_floor), b.elastic - kv);
             /* One full-length sequence wins; experts it pushes off the card have no tier and the
-             * planner refuses them. Warn here too, with the flags that fix it. */
-            if (log && b.expert_floor > 0 && exp < b.expert_floor)
-                RAD_WARN("one --max-model-len sequence's cache (%s) leaves the experts %s, short of "
-                         "the %s the pinned host pool cannot hold: raise --host-pool-mib or lower "
-                         "--max-model-len",
-                         humanb(kv_one).c_str(), humanb(exp).c_str(),
-                         humanb(b.expert_floor).c_str());
+             * planner refuses them. Warned about below, once the per-card sizing has run, for the
+             * reason above. */
+            common_short = b.expert_floor > 0 && exp < b.expert_floor;
         } else {
             /* No lender: an unused block would sit empty, so experts come first and the cache
              * keeps one --max-model-len sequence. */
@@ -357,7 +370,21 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * there, as in an even world. A world where a rank frees pool room (an attention-zero rank with
      * every expert resident) still sizes its rings per rank. */
     bool stage_from_experts = false;
-    const bool off_card = layer_max > 0 && b.expert_ceiling > b.experts;
+    /* When >2/3 of routed experts live in host RAM even with idle-KV lending on a single-pass
+     * prefill (max_tok <= 2048), SDMA staging is link-bound below zero-copy shader read bandwidth
+     * and steals ring VRAM from resident experts. Skipping the ring keeps its VRAM in b.experts
+     * while leaving decode arena lending active. Multi-pass prefills (max_tok > 2048) still stage
+     * each layer once across MoE passes. */
+    const int64_t max_on_card = std::min(
+        b.expert_ceiling, b.experts + (b.lends ? std::max<int64_t>(0, b.kv - kv_one) : 0));
+    const int64_t min_off_card = b.expert_ceiling - max_on_card;
+    const bool heavy_spill =
+        b.expert_ceiling > 0 && min_off_card * 3 > b.expert_ceiling * 2 && cfg.max_tok <= 2048;
+    const bool off_card = layer_max > 0 && b.expert_ceiling > b.experts && !heavy_spill;
+    if (log && layer_max > 0 && b.expert_ceiling > b.experts && heavy_spill)
+        RAD_INFO("prefill ring: skipped (%s of %s experts off-card on single-pass prefill; "
+                 "zero-copy streaming keeps the ring VRAM in resident experts)",
+                 humanb(min_off_card).c_str(), humanb(b.expert_ceiling).c_str());
     const int64_t one =
         off_card ? stage_buffer(b.expert_ceiling - b.experts, b.expert_ceiling, layer_max) : 0;
     /* Engine::plan's own arithmetic for the per-rank rings, at the common split: true when some
@@ -438,6 +465,138 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * KVManager::carve_into requires budget_bytes > fixed (0). */
     if (kv_one == 0 && b.kv_ceiling == 0 && cfg.vram_kv_mib <= 0)
         cfg.vram_kv_mib = 1;
+
+    /* ---- per card: each card sized by its own memory ------------------------------------------
+     *
+     * The common split above is the smallest card's: one block table serves every rank, so the cache
+     * and its block count are the same everywhere, and the split fits the card that binds. On cards of
+     * different capacity under an uneven --expert-split, that leaves the larger card's extra memory
+     * idle while its experts stream over the link. So each card is sized by its own capacity: what it
+     * has above the common pools moves to its own weights pool, up to every one of its experts
+     * resident plus the slab's spare slots. The KV cache stays common. Engine::plan gives rank i its
+     * per_card[i] weights pool and the common cache; the host pool is re-split afterwards on the new
+     * per-rank overflow, so a card that now holds all its experts gets none. Equal cards, an even
+     * split, the default `off` and a fleet claim leave per_card empty, and every rank gets the same
+     * split as before. */
+    if (cfg.per_card_budget == "on" && !claimed && per_rank.size() > 1 &&
+        cfg.placement == "expert_tiered") {
+        bool expert_uneven = false, cap_differs = false;
+        for (const VramFacts& f : per_rank) {
+            expert_uneven = expert_uneven || f.experts != per_rank[0].experts;
+            cap_differs   = cap_differs   || f.capacity != per_rank[0].capacity;
+        }
+        if (expert_uneven && cap_differs) {
+            b.per_card.reserve(per_rank.size());
+            for (size_t i = 0; i < per_rank.size(); ++i) {
+                const VramFacts& f = per_rank[i];
+                /* Its own fixed terms: the same ones the common split charges, from this card's
+                 * readings and program rather than the worst rank's. */
+                const int64_t head = std::max(vram_budget_headroom_mib(cfg, i) * kMiB,
+                                              f.host_reserve);
+                const int64_t held = std::max<int64_t>(f.capacity - f.free - f.held_out, 0);
+                const int64_t q = (int64_t)f.n_queues * f.queue_bytes + f.queue_scratch;
+                const int64_t fixed = held + b.drift + head + f.arena + f.staging + q + f.prefetch +
+                                      f.host_pinned;
+                b.per_card.push_back(vram_budget_rank_capacity(
+                    f.capacity, fixed, f.statics, f.experts, f.expert_spare,
+                    cfg.vram_weights_mib, cfg.vram_kv_mib));
+                b.per_card.back().expert_count = f.expert_count;
+            }
+            /* The smaller card (the least capacity), the expert count it holds, whether every one
+             * is resident, and the largest even count it could hold fully resident with the common
+             * cache: the number to give it in --expert-split. One line, only when the cards differ
+             * and both sides of the split are stated here (facts[i].expert_count). */
+            size_t small = 0;
+            for (size_t i = 1; i < per_rank.size(); ++i)
+                if (per_rank[i].capacity < per_rank[small].capacity) small = i;
+            const VramFacts& sf = per_rank[small];
+            const RankBudget& sr = b.per_card[small];
+            if (sf.expert_count > 0 && sf.experts > 0) {
+                const int64_t bpe = sf.experts / sf.expert_count;   /* one expert, average */
+                const int64_t room = sr.claimable - sr.statics - sr.kv_mib * kMiB - sf.expert_spare;
+                b.per_card[small].suggested = vram_budget_suggested_experts(
+                    room, bpe, std::max<int64_t>(sf.expert_least, 2));
+            }
+            /* The common cache must fit every card after that card's own fixed terms, its static
+             * weights and its expert floor (what the host pool cannot hold). Checking only the first
+             * card of least capacity misses a card that is not the smallest but still short, or a
+             * tied smallest card with a bigger floor. Startup refuses here, naming the card and the
+             * shortfall, rather than failing at the first allocation or mid-step.
+             *
+             * `facts[i].expert_floor` cannot be that floor: the engine measures it against an EVEN
+             * share of --host-pool-mib, but Engine::plan then re-splits the pool by each rank's
+             * overflow, so a large card is measured against a share it never gets (a 32 GiB card
+             * with 492 experts was refused on an even 71,250 MiB share while the re-split gave it
+             * 141,359 MiB). So recompute each rank's floor against its own post-re-split share, the
+             * same arithmetic Engine::plan runs. */
+            std::vector<int64_t> host_share_mib(per_rank.size(), std::max<int64_t>(cfg.host_pool_mib, 0));
+            {
+                std::vector<int64_t> over(per_rank.size(), 0);
+                for (size_t i = 0; i < per_rank.size(); ++i) {
+                    /* Every weight resident less this rank's weights pool, as Engine::plan's
+                     * overflow_mib (expert_vram_floor(wf, 0) is every expert plus the spare slots).
+                     * The copyless-resident and disk-tier adjustments are not modelled here; they
+                     * only grow a rank's host demand, so leaving them out cannot refuse a card the
+                     * engine would fit. */
+                    const int64_t all = per_rank[i].statics + per_rank[i].experts +
+                                        per_rank[i].expert_spare;
+                    const int64_t diff = std::max<int64_t>(0, all - b.per_card[i].weights_mib * kMiB);
+                    over[i] = (diff + kMiB - 1) / kMiB;
+                }
+                const int64_t total_host_mib =
+                    std::max<int64_t>(cfg.host_pool_mib, 0) * (int64_t)per_rank.size();
+                std::vector<int64_t> split;
+                if (vram_budget_host_pool_split(over, total_host_mib, &split)) {
+                    std::vector<int64_t> donor_cap(per_rank.size(), 0);
+                    for (size_t i = 0; i < per_rank.size(); ++i) {
+                        if (over[i] <= 0) continue;
+                        const int64_t stat_mib = (per_rank[i].statics + kMiB - 1) / kMiB;
+                        donor_cap[i] = std::max<int64_t>(0, b.per_card[i].weights_mib - stat_mib);
+                    }
+                    /* As Engine::plan: any pool left after the overflows funds spare donor slots,
+                     * which only grows a share and so can only make a card fit. */
+                    vram_budget_host_pool_headroom(over, donor_cap, total_host_mib, &split);
+                    host_share_mib = split;
+                }
+            }
+            for (size_t i = 0; i < per_rank.size(); ++i) {
+                const VramFacts& f = per_rank[i];
+                const RankBudget& r = b.per_card[i];
+                const int64_t fixed_i = f.capacity - r.claimable;
+                const int64_t floor_i = rank_expert_floor(f.experts, f.expert_spare,
+                                                          host_share_mib[i] * kMiB);
+                const int64_t need_i  = fixed_i + r.statics + floor_i + r.kv_mib * kMiB;
+                /* Two MiB of rounding, as everywhere in this resolver: the pools are whole MiB. */
+                if (need_i <= f.capacity + 2 * kMiB) continue;
+                b.report = fmt(
+                    "card rank %zu (%s) cannot hold the common KV cache: it needs %s for its "
+                    "fixed costs, static weights, the experts its %s host share cannot hold (%s) and "
+                    "the %s cache, but has %s, short by %s. Lower --max-model-len or --max-num-seqs "
+                    "(the cache), raise --host-pool-mib (the expert floor), or give this rank "
+                    "fewer experts in --expert-split",
+                    i, humanb(f.capacity).c_str(), humanb(need_i).c_str(),
+                    humanb(host_share_mib[i] * kMiB).c_str(), humanb(floor_i).c_str(),
+                    humanb(r.kv_mib * kMiB).c_str(), humanb(f.capacity).c_str(),
+                    humanb(need_i - f.capacity).c_str());
+                if (log) RAD_ERR("%s", b.report.c_str());
+                if (out) *out = b;
+                return RAD_E_NOMEM;
+            }
+        }
+    }
+
+    /* The common split's shortfall against the host pool, decided now that the per-card sizing has
+     * run. Without per-card sizing the common split is every rank's, so the original warning stands
+     * verbatim. Under per-card sizing there is nothing left to warn about: each card's weights pool
+     * exactly fills the card, so a host pool that cannot hold a rank's off-card experts makes that
+     * rank's floor overflow its own card -- which the refusal above has already reported, naming the
+     * card and the shortfall. Warning here would only duplicate it. */
+    if (log && b.per_card.empty() && common_short)
+        RAD_WARN("one --max-model-len sequence's cache (%s) leaves the experts %s, short of "
+                 "the %s the pinned host pool cannot hold: raise --host-pool-mib or lower "
+                 "--max-model-len",
+                 humanb(kv_one).c_str(), humanb(b.experts).c_str(),
+                 humanb(b.expert_floor).c_str());
 
     /* The report: every term in the order spent. `unclaimed` includes what to_mib truncated,
      * which stays beside the headroom. */
@@ -543,6 +702,65 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
                             humanb(vram_budget_headroom_mib(cfg, i) * kMiB).c_str(),
                             cfg.card_headroom_mib.count(cfg.devices[i])
                                 ? "memory.card-headroom-mib" : "--gpu-headroom-mib");
+    /* The cards differ in capacity under an uneven --expert-split: each is sized by its own memory,
+     * so print each card's own budget instead of one split every rank shares. */
+    if (!b.per_card.empty()) {
+        b.report += fmt("  per card: each sized by its own capacity (%zu cards of differing memory; "
+                        "the cache stays common)\n", b.per_card.size());
+        for (size_t i = 0; i < b.per_card.size(); ++i) {
+            const RankBudget& r = b.per_card[i];
+            std::string experts;
+            if (r.all_resident)
+                experts = fmt("%s resident, all of them", humanb(r.experts).c_str());
+            else
+                experts = fmt("%s resident, %s off the card", humanb(r.experts).c_str(),
+                              humanb(r.expert_off).c_str());
+            b.report += fmt("    card %zu %10s  claimable %10s  statics %10s  weights %10s  kv %10s"
+                            "  %s%s\n",
+                            i, humanb(r.capacity).c_str(), humanb(r.claimable).c_str(),
+                            humanb(r.statics).c_str(), humanb(r.weights_mib * kMiB).c_str(),
+                            humanb(r.kv_mib * kMiB).c_str(), experts.c_str(),
+                            r.unusable_mib > 0
+                                ? fmt("; %s past all-resident unallocated",
+                                      humanb(r.unusable_mib * kMiB).c_str()).c_str()
+                                : (r.weights_mib != r.common_weights_mib
+                                       ? fmt("; +%s over the common pool",
+                                             humanb((r.weights_mib - r.common_weights_mib) * kMiB)
+                                                 .c_str()).c_str()
+                                       : ""));
+        }
+        /* The line the operator acts on: which card is the smaller one, how many experts it holds
+         * under the current split, whether all of them are resident, and the largest even count it
+         * could hold fully resident with the common cache -- the number to give it in
+         * --expert-split. Printed only when both sides of the split are stated (facts
+         * .expert_count), i.e. for a configured list. */
+        size_t small = 0;
+        for (size_t i = 1; i < b.per_card.size(); ++i)
+            if (b.per_card[i].capacity < b.per_card[small].capacity) small = i;
+        const RankBudget& sr = b.per_card[small];
+        if (sr.expert_count > 0) {
+            const std::string holds =
+                sr.all_resident ? std::string("every one is resident, so none crosses its link")
+                                : fmt("%s of them are off the card",
+                                      humanb(sr.expert_off).c_str());
+            if (sr.suggested > 0)
+                b.report += fmt(
+                    "    the smaller card is rank %zu (%s); it holds %lld of a layer's routed "
+                    "experts and %s. The most it could hold fully resident with the common %s cache "
+                    "is %lld experts (even, and at least the routed-expert GEMM's floor): give it "
+                    "that in --expert-split, the rest to the other ranks\n",
+                    small, humanb(sr.capacity).c_str(), (long long)sr.expert_count, holds.c_str(),
+                    humanb(sr.kv_mib * kMiB).c_str(), (long long)sr.suggested);
+            else
+                b.report += fmt(
+                    "    the smaller card is rank %zu (%s); it holds %lld of a layer's routed "
+                    "experts and %s. It cannot hold even the routed-expert GEMM's least fully "
+                    "resident with the common %s cache: give it no experts of its own and keep them "
+                    "all on the larger cards, or free this card\n",
+                    small, humanb(sr.capacity).c_str(), (long long)sr.expert_count, holds.c_str(),
+                    humanb(sr.kv_mib * kMiB).c_str());
+        }
+    }
 
     /* Resident weights that fill everything the card gives after the arena leave the cache
      * nothing; with experts the planner streams them instead, so this is a model whose fixed
@@ -571,6 +789,57 @@ int vram_budget_resolve(Config& cfg, const std::vector<VramFacts>& per_rank, Vra
 int vram_budget_trial(const Config& cfg, const std::vector<VramFacts>& per_rank, VramBudget* out) {
     Config c = cfg;
     return resolve(c, per_rank, out, false);
+}
+
+/* The largest even routed-expert count `room_bytes` holds fully resident, given one expert's bytes.
+ * The floor is rounded up to an even number, since the split's step is 2; and 0 is returned when not
+ * even the floor fits, so a caller never reports a count the card cannot hold. */
+int64_t vram_budget_suggested_experts(int64_t room_bytes, int64_t bytes_per_expert, int64_t least) {
+    if (least < 2) least = 2;
+    if (least % 2) ++least;         /* even: the quantised GEMM keeps two tables by parity */
+    if (bytes_per_expert <= 0) return 0;
+    int64_t n = room_bytes > 0 ? room_bytes / bytes_per_expert : 0;
+    n -= n % 2;
+    if (n < least) return 0;        /* not even the kernels' floor fits: no count to suggest */
+    return n;
+}
+
+RankBudget vram_budget_rank_capacity(int64_t capacity, int64_t fixed, int64_t statics,
+                                     int64_t experts, int64_t expert_spare,
+                                     int64_t common_weights_mib, int64_t common_kv_mib) {
+    RankBudget r;
+    r.capacity = capacity;
+    r.claimable = std::max<int64_t>(capacity - std::max<int64_t>(fixed, 0), 0);
+    r.statics = std::min(std::max<int64_t>(statics, 0), r.claimable);
+    r.common_weights_mib = common_weights_mib;
+    r.weights_mib = common_weights_mib;
+    r.kv_mib = common_kv_mib;
+    /* The room this card has above the common pools: its own claimable memory less what the common
+     * split already gave it. weights_mib is statics + experts, so the statics are inside the pool,
+     * not double counted. The card the common split was sized against has none; a larger one has its
+     * extra capacity. */
+    r.surplus = r.claimable - (common_weights_mib + common_kv_mib) * kMiB;
+    /* The most this card can usefully hold: every one of its experts resident plus the slab's spare
+     * slots, on top of its statics. Rounding the cap up is safe (a few spare bytes); the surplus is
+     * rounded down so the pool never asks for more than the card gave. */
+    const int64_t cap_mib =
+        std::max<int64_t>(common_weights_mib,
+                          to_mib_up(r.statics + std::max<int64_t>(experts, 0) +
+                                    std::max<int64_t>(expert_spare, 0)));
+    if (r.surplus > 0) {
+        const int64_t surplus_mib = to_mib(r.surplus);
+        const int64_t grown = std::min(common_weights_mib + surplus_mib, cap_mib);
+        r.weights_mib = grown;
+        r.unusable_mib = std::max<int64_t>(common_weights_mib + surplus_mib - cap_mib, 0);
+    }
+    /* Experts resident: whatever of the plane the weights pool holds past its statics. Past the
+     * plane the pool holds spare slots (nothing to place); short of it, the rest streams. */
+    const int64_t plane = std::max<int64_t>(experts, 0);
+    const int64_t on_card = std::max<int64_t>(r.weights_mib * kMiB - r.statics, 0);
+    r.experts = std::min(plane, on_card);
+    r.expert_off = std::max<int64_t>(plane - r.experts, 0);
+    r.all_resident = r.expert_off == 0;
+    return r;
 }
 
 RankSplit vram_budget_rank_split(int64_t common_weights_mib, int64_t common_kv_mib,

@@ -856,6 +856,66 @@ AVX_KERNEL(group_norm) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ seg_groupnorm */
+/* libref's segment-wise clip norm: one group over the whole cu_seqlens segment, the masked rows
+ * out of its statistics and zeroed in its output. The statistics are a two-pass f64 reduction over
+ * the segment's kept rows, then one vector pass per row. */
+AVX_KERNEL(seg_groupnorm) {
+    if (a->n_t < 6 || !rad_args_have(a, 3) || !rad_arg_in(a, 3) || !rad_arg_in(a, 5))
+        return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *W = &a->t[1], *B = &a->t[2], *CU = &a->t[3];
+    const RadTensor *MK = rad_arg_in(a, 4), *Y = &a->t[5];
+    const int64_t n = p_int(a, "n", 0);
+    const float eps = p_f32(a, "eps", 1e-5f);
+    if (n <= 0 || numel(W) < n || numel(B) < n) return RAD_E_SHAPE;
+    const int64_t S = numel(CU) - 1;
+    if (S <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(Y, n);
+    if (rows <= 0 || rows_of(X, n) < rows) return RAD_E_SHAPE;
+    const int64_t xs = laststride(X), ys = laststride(Y);
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t r0 = ldi(CU, offlin(CU, s)), r1 = ldi(CU, offlin(CU, s + 1));
+        if (r1 < r0 || r1 > rows) return RAD_E_SHAPE;
+        int64_t kept = 0;
+        for (int64_t r = r0; r < r1; ++r)
+            if (!MK || ldi(MK, offlin(MK, r)) != 0) ++kept;
+        double mu = 0.0, var = 0.0;
+        if (kept > 0) {
+            const double cnt = (double)kept * (double)n;
+            double sum = 0.0;
+            for (int64_t r = r0; r < r1; ++r) {
+                if (MK && ldi(MK, offlin(MK, r)) == 0) continue;
+                const int64_t xb = rowoff(X, r, n);
+                for (int64_t c = 0; c < n; ++c) sum += (double)ldt(X, xb + c * xs);
+            }
+            mu = sum / cnt;
+            for (int64_t r = r0; r < r1; ++r) {
+                if (MK && ldi(MK, offlin(MK, r)) == 0) continue;
+                const int64_t xb = rowoff(X, r, n);
+                for (int64_t c = 0; c < n; ++c) {
+                    const double d = (double)ldt(X, xb + c * xs) - mu;
+                    var += d * d;
+                }
+            }
+            var /= cnt;
+        }
+        const float mean = (float)mu;
+        const float rstd = kept > 0 ? 1.0f / std::sqrt((float)var + eps) : 0.0f;
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t xb = rowoff(X, r, n), yb = rowoff(Y, r, n);
+            const bool on = kept > 0 && (!MK || ldi(MK, offlin(MK, r)) != 0);
+            if (!on) {
+                for (int64_t c = 0; c < n; ++c) stt(Y, yb + c * ys, 0.0f);
+                continue;
+            }
+            AVX_PARALLEL_FOR_IF(n >= AVX_PAR_MIN)
+            for (int64_t c = 0; c < n; ++c)
+                stt(Y, yb + c * ys, (ldt(X, xb + c * xs) - mean) * rstd * ldt(W, c) + ldt(B, c));
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ tconv_dw */
 /* A depthwise convolution along the frames, libref's sum bit for bit: each output row adds its
  * in-volume taps in ascending order, every product rounded before its add, then the bias, a

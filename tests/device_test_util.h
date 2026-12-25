@@ -41,6 +41,10 @@ inline int require_hip_device(const char* plugin_path = nullptr) {
                 std::printf("card %s is not gfx1151: skipped\n", prop.gcnArchName);
                 return 77;
             }
+            if (std::strstr(plugin_path, "libr3d") && std::strncmp(prop.gcnArchName, "gfx110", 6) != 0) {
+                std::printf("card %s is not gfx110x: skipped\n", prop.gcnArchName);
+                return 77;
+            }
             if (std::strstr(plugin_path, "libr4d") && std::strncmp(prop.gcnArchName, "gfx12", 5) != 0) {
                 std::printf("card %s is not gfx12: skipped\n", prop.gcnArchName);
                 return 77;

@@ -1707,6 +1707,7 @@ extern "C" int r2d_rad_ar_ln_had_quant_i8(const RadArgs* a, RadStream s) {
 
     R2dArCfg cfgv;
     r2d_cfg_ar(a, &cfgv);
+    const int overlap = r2d_geti_or(a, "overlap", 0) != 0 ? 1 : 0;
     int nthreads = cfgv.nthreads;
     if (nthreads != 128 && nthreads != 256 && nthreads != 512 && nthreads != 1024)
         return RAD_E_INVAL;
@@ -1715,6 +1716,7 @@ extern "C" int r2d_rad_ar_ln_had_quant_i8(const RadArgs* a, RadStream s) {
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(M * K * 2 / 16, in->max_blocks);
     if (nblocks > (int)M) nblocks = (int)M;
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;   // a tuned count under R2D_AR_MAX_BLOCKS too
+    if (overlap && cfgv.nblocks <= 0 && M > 64 && nblocks > 8) nblocks = 8;
     /* LDS floor on the block count. The compressed wire stages every row a block owns, so a count
      * chosen for the push alone can exceed LDS (at K = 5120, more than two rows per block). Raise
      * the count to the kernel's floor; refuse shapes no count within the flag capacity serves.
@@ -1831,11 +1833,13 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
      * Block count changes no bytes: a block owns whole rows, the wire's 512-element chunk tiles a
      * row, and every reduction closes over one row. A tuned `nblocks` may name a smaller count; the
      * entry point refuses one whose LDS does not fit. The caps bound the flag array. */
+    const int overlap = r2d_geti_or(a, "overlap", 0) != 0 ? 1 : 0;
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
     if (nblocks > (int)M) nblocks = (int)M;
     constexpr int kNbCap = 256;
     if (nblocks > kNbCap) nblocks = kNbCap;
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+    if (overlap && cfgv.nblocks <= 0 && M > 64 && nblocks > 8) nblocks = 8;
     if (nblocks < 1) nblocks = 1;
 
     const int e = hi8

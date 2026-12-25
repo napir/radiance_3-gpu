@@ -84,6 +84,10 @@ enum class Kind { Image, Video, Audio };
  *           to patch * merge; PIL bicubic and CLIP normalization. Raster (channel, y, x) patches;
  *           image placeholders per merged grid row, each followed by IMG_BREAK (last: IMG_END).
  *           Every token has ordinary 1-D positions, and separators retain their token embedding.
+ *           Mistral's native releases (params.json `vision_encoder`, NemoChonk) take mistral_common's
+ *           rule instead: sides capped at max_image_size rounding half-to-even, ceiled to whole
+ *           merged patches, alpha over white, OpenCV INTER_AREA on float RGB, then
+ *           (v / 255 - CLIP mean) / CLIP std rounded to bf16 (pixtral_mistral_common).
  *   Radio   NVIDIA's Nemotron-H Omni with C-RADIO: a picture becomes one tile whose patch grid
  *           falls between min_num_patches and max_num_patches, aspect ratio kept and both sides
  *           even (the pixel shuffle's factor), resized with torch's antialiased bicubic on float
@@ -156,8 +160,11 @@ struct VisionConfig {
     /* MuseGlimmer: the video run's own markers, <vid_start>, <vid_end> and the groups'
      * <|vid_frame_separator|> (a picture shares tok_start and tok_end). A container that numbers
      * them (`video_start_token_id`, `video_end_token_id`, `video_frame_separator_token_id`)
-     * wins; otherwise the vocabulary resolves the spellings at Processor::init. */
+     * wins; otherwise the vocabulary resolves the spellings at Processor::init.
+     * `video_compression_ratio` is 1 on Muse Glimmer 1.0 and 4 on 1.5 (2x2 spatial average
+     * pooling before pixel shuffle on video frames only). */
     int32_t tok_video_start = -1, tok_video_end = -1, tok_video_sep = -1;
+    int32_t video_compression_ratio = 1;
     /* Lfm2: the tiling (see Family). `max_segment_patches` is the tower's longest segment. */
     int32_t min_tiles = 0, max_tiles = 0, tile = 0;
     bool    use_thumbnail = false;
@@ -182,6 +189,12 @@ struct VisionConfig {
     /* Pixtral: resize within this longest edge, then round each side up to patch * merge.
      * Its image rows are separated by real vocabulary tokens, without an opening marker. */
     int32_t pixtral_longest_edge = 0, tok_break = -1;
+    /* Pixtral as mistral_common's ImageEncoder sizes and resamples it (Mistral's native releases,
+     * params.json + tekken.json: NemoChonk), not as Transformers' PixtralImageProcessor: the
+     * capped sides round half-to-even instead of flooring, alpha is composited onto white, and
+     * the resize is OpenCV's INTER_AREA on float pixels (mistral_common >= 2.0.0rc1;
+     * tokens/tokenizers/image.py, transform_image) instead of PIL bicubic on bytes. */
+    bool pixtral_mistral_common = false;
     std::string image_break_token = "[IMG_BREAK]", image_end_token = "[IMG_END]";
 
     /* Deployment bounds, not the checkpoint's. `max_patches` is the encoder's pass size: an image
@@ -207,6 +220,14 @@ struct VisionConfig {
         return d;
     }
     int32_t factor() const { return patch * merge; }
+    int32_t video_pool_factor() const {
+        if (video_compression_ratio <= 1) return 1;
+        if (video_compression_ratio == 4) return 2;
+        int64_t r = 1;
+        while ((r + 1) * (r + 1) <= (int64_t)video_compression_ratio) ++r;
+        return (int32_t)r;
+    }
+    int32_t video_factor() const { return patch * merge * video_pool_factor(); }
 
     /* Read from the container; refuses one with no vision tower. Processor-only keys the
      * container omits take the family's defaults. */
@@ -249,7 +270,7 @@ struct ImageMode {
  *             padding, and, where that exceeds a whole chunk, frames past it that the encoder
  *             reads as zero. Plane 1 of the coordinates marks those (RadBatch::enc_coord), which
  *             keeps one chunk's convolution from seeing the next. */
-enum class AudioFamily { Gemma4, Qwen3ASR, Gemma4Unified };
+enum class AudioFamily { Gemma4, Qwen3ASR, Gemma4Unified, CohereAsr };
 
 /* Audio features, configured from the container: Gemma 4's framing from `preprocessor.*` (the
  * checkpoint's preprocessor_config.json), Qwen3-ASR's from `processor.feature_extractor.*`
@@ -264,7 +285,16 @@ enum class AudioFamily { Gemma4, Qwen3ASR, Gemma4Unified };
  * floor((n - frame_length / 2 - 1) / hop) + 1 real frames and keeps ceil(real / merge) output
  * rows: that many placeholders between <boa> and <eoa>. The staged patches are the real frames
  * then zero frames up to a whole row, which matches the reference's zeroed frames past the end
- * for every row it keeps. */
+ * for every row it keeps.
+ *
+ * Cohere Transcribe 2 (`encoder_config.model_type cohere_asr_v2_encoder`): a centred STFT of the
+ * whole clip -- n_fft 512, a 400-point symmetric Hann window centred in it, hop 160 -- over the
+ * pre-emphasised, dithered waveform, its power spectrum through a Slaney mel bank, log(x + 2^-24),
+ * and then a standardisation across the mel bins of every frame. An n-sample clip has
+ * floor(n / hop) real frames, staged as ceil(real / merge) x merge of them with zeros past the
+ * end, which is exactly the row count the encoder's three stride-2 convolutions keep. Its clip is
+ * not in the token stream: the rows reach the decoder through a cross-attention, so the item
+ * carries no placeholder run (RadEncoderDecl::cross). */
 struct AudioConfig {
     AudioFamily family = AudioFamily::Gemma4;
     int32_t rate = 0, frame_length = 0, hop = 0, fft = 0, n_mels = 0;
@@ -280,10 +310,28 @@ struct AudioConfig {
     int64_t min_samples = 0;
     int32_t chunk = 0;
     int32_t tok_audio = -1, tok_start = -1, tok_end = -1;
+    /* CohereAsr: torch.stft's window, shorter than its n_fft and centred in it, and the
+     * deterministic dither the extractor adds to the waveform before the pre-emphasis. A dither of
+     * 0 leaves the waveform alone; a non-zero one is torch's own Box-Muller draw from a generator
+     * seeded by the clip's valid length, reproduced here (mt19937 + the cached pair), so the
+     * features are the reference's bit for bit. */
+    int32_t win_length = 0;
+    double  dither = 0.0;
 
     /* The encoder's: frames per output row, and the most frames a pass carries. */
     int32_t merge = 0;
     int64_t max_frames = 0;
+
+    /* CohereAsr: what the word times need beyond the features. `align_blank` is the alignment
+     * vocabulary's blank, whose spelling the container's processor_config names; the three
+     * constants are the reference processor's word-boundary window in frames, its penalty per
+     * frame away from the CTC anchor and a word's minimum length in frames. `align_word` is the
+     * word-start token the blank is spelled by, which is also what cuts a transcript into words
+     * under Metaspace. An empty `align_word` leaves the alignment off. */
+    std::string align_word;
+    int32_t align_blank = -1;
+    double  align_window = 48, align_penalty = 0.05;
+    int64_t align_min_duration = 6;
 
     /* Read from the container; refuses one that states no audio tower this processor knows.
      * Qwen3-ASR's config names no token around its placeholders, so tok_start and tok_end stay
@@ -295,6 +343,8 @@ struct AudioConfig {
     /* Qwen3ASR: the encoder rows a chunk of `frames` real frames keeps -- three convolutions of
      * kernel 3, stride 2 and padding 1, so a whole chunk of 100 is 13. */
     static int64_t chunk_rows(int64_t frames);
+    /* CohereAsr: the encoder rows a clip of `frames` real frames keeps -- the same three
+     * stride-2 convolutions -- and the frames it is staged as, a whole number of rows. */
 };
 
 /* One media part after processing: its patches, its place in the prompt's token stream and, once
@@ -417,9 +467,22 @@ struct Item {
     }
     /* Same row order as embd; preserved across encoder passes and prefill chunks. */
     std::vector<std::vector<uint16_t>> aux_embd;
+    /* The encoder's alignment readback (RadEncoderDecl::align_out / bound_out), which outlives the
+     * pass because the transcript they time is the decoder's: `align` is the word-timestamp head's
+     * logits, [n_rows, align_dim] in the order of `embd`, and `bound` the word-boundary head's,
+     * [n_patch, bound_dim] in the order the processor staged the frames -- one more row than
+     * `valid` for the frame the reference's own STFT keeps and its mask drops. Empty for an
+     * encoder that exports neither. */
+    std::vector<uint16_t> align;
+    std::vector<uint16_t> bound;
+    int32_t align_dim = 0, bound_dim = 0;
     bool encoded = false;
     /* Handed to the engine's encoder queue and not yet encoded. Scheduler thread only. */
     bool queued = false;
+    /* Set when a prefix-cache hit already covers every row of this item: the scheduler marks it
+     * encoded without running the tower, and embd stays empty. If an admission later needs rows
+     * this item would have encoded, the item is cleared back to unencoded and encoded then. */
+    bool prefix_covered = false;
     /* Set when the owning request closes/cancels so in-flight or queued encoder passes drop it
      * instead of burning GPU passes and head-of-line blocking live requests. */
     std::atomic<bool> cancelled{false};
@@ -508,13 +571,15 @@ public:
      * checkpoint's picture modes where it has more than one (Unlimited-OCR). */
     int image(const uint8_t* bytes, size_t n, int32_t image_tokens, std::shared_ptr<Item>* out,
               std::string* why, int64_t max_pixels = 0, const ImageMode& mode = ImageMode{}) const;
-    int video(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out, std::string* why) const;
+    int video(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out, std::string* why,
+              int64_t max_frame_pixels = 0) const;
 
     /* image() from a decoded frame: a keyframe's canvas frame (IMultimodal::prepare_frame), or a
      * test's synthetic one. */
     int image_from(const Frame& f, std::shared_ptr<Item>* out, std::string* why,
                    const ImageMode& mode = ImageMode{}) const;
-    int video_from(const Video& v, std::shared_ptr<Item>* out, std::string* why) const;
+    int video_from(const Video& v, std::shared_ptr<Item>* out, std::string* why,
+                   int64_t max_frame_pixels = 0) const;
 
     /* Media for a video generator's VAE encoders (RadVideoGenDecl), decoded under `image`'s guard.
      * A reference picture, scaled with its aspect kept to sides that are multiples of `ratio`, the
@@ -555,6 +620,7 @@ private:
                            std::string* why) const;
     int image_glm5next(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
+    int image_pixtral_mistral(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_deepseek41(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_radio(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_muse(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
@@ -575,6 +641,8 @@ private:
                        std::string* why) const;
     int audio_unified(const std::vector<float>& samples, std::shared_ptr<Item>* out,
                       std::string* why) const;
+    int audio_cohereasr(const std::vector<float>& samples, std::shared_ptr<Item>* out,
+                        std::string* why) const;
 
     std::vector<float>  hann_;          /* the window, float32 as the reference stores it */
     std::vector<double> mel_;           /* [n_mels, fft/2 + 1]: filter b's weight on bin k */
@@ -636,6 +704,9 @@ void resize_bicubic_aa_f32(const Frame& in, int32_t w, int32_t h, std::vector<fl
 /* PIL's antialiased bicubic resample of packed RGB, bit for bit: fixed-point coefficients, a
  * horizontal pass into an 8-bit intermediate and then a vertical one. */
 void resize_bicubic(const Frame& in, int32_t w, int32_t h, Frame* out);
+/* OpenCV's cv2.resize(..., INTER_AREA) on the picture as float32 RGB, [h, w, 3] floats
+ * (mistral_common's transform_image; processor.cpp says which of OpenCV's three paths runs). */
+void resize_area_cv(const Frame& in, int32_t w, int32_t h, std::vector<float>* out);
 /* ...and torchvision's on a uint8 tensor (ATen's CPU kernel), which is the same filter with the
  * coefficients at the most precision 16 bits hold, chosen per axis, rather than PIL's 22. */
 void resize_bicubic_torch(const Frame& in, int32_t w, int32_t h, Frame* out);
