@@ -280,6 +280,9 @@ void usage() {
         "                       draft_head and all trunk weights) from a safetensors drafter\n"
         "                       directory into a new output container.\n"
         "                       Supports --recipe (at most one), --home, --kernels and --plan-only.\n"
+        "      --language-model-only      convert only the language model (omit vision and audio\n"
+        "                       encoders; combine with --max-spec 0 to omit draft heads;\n"
+        "                       incompatible with --add-vision and --replace-draft)\n"
         "      --reuse-only     with --reuse, refuse any weight not found with matching encoding,\n"
         "                       quantiser, options, shape and expert slot; no fresh conversion\n"
         "      --changed FILE   with --reuse: checkpoint tensors (one name a line) "
@@ -406,6 +409,7 @@ int main(int argc, char** argv) {
     double      lora_strength = 1.0;
     std::string lora_map;
     bool        in_place = false, reuse_only = false;
+    bool        language_model_only = false;
     int         kv_dtype = RAD_DT_INVALID;
     std::vector<std::pair<std::string, std::string>> set_kv;
     std::vector<int> gpus;           /* --gpus: the cards the quantisers may run on */
@@ -462,6 +466,7 @@ int main(int argc, char** argv) {
             }
             vision_base = path;
         }
+        else if (a == "--language-model-only") language_model_only = true;
         else if (a == "--replace-draft") {
             const char* path = next("--replace-draft");
             if (!*path || !replace_draft_base.empty()) {
@@ -538,7 +543,7 @@ int main(int argc, char** argv) {
     }
 
     if (!vision_base.empty()) {
-        if (in.empty() || out.empty() || in_place || list_quant || !reuse_path.empty() ||
+        if (in.empty() || out.empty() || in_place || list_quant || language_model_only || !reuse_path.empty() ||
             reuse_only || !recipe_files.empty() || !quant_flags.empty() || !set_kv.empty() ||
             !expert_stats.empty() || !arch_override.empty() || !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() ||
             !add_files.empty() || !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() ||
@@ -556,7 +561,7 @@ int main(int argc, char** argv) {
     }
     if (!replace_draft_base.empty()) {
         if (in.empty() || out.empty() || recipe_files.size() > 1 || in_place || list_quant ||
-            !reuse_path.empty() || !reuse_more.empty() || reuse_only || !quant_flags.empty() ||
+            language_model_only || !reuse_path.empty() || !reuse_more.empty() || reuse_only || !quant_flags.empty() ||
             !set_kv.empty() || !expert_stats.empty() || !arch_override.empty() ||
             !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() || !add_files.empty() ||
             !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() || !lora_map.empty() ||
@@ -1012,12 +1017,13 @@ int main(int argc, char** argv) {
      * per-width tables with `vision_config.image_size` above them (Unlimited-OCR's DeepEncoder,
      * whose widths each carry their own patch_size). Either means its weights are here to map,
      * and the plugin declares the encoder only when `max_enc_patches` leaves it a whole view. */
-    if (rad_meta_geti(&meta.m, "vision_config.patch_size", 0) > 0 ||
-        rad_meta_geti(&meta.m, "vision_config.image_size", 0) > 0) {
+    if (!language_model_only &&
+        (rad_meta_geti(&meta.m, "vision_config.patch_size", 0) > 0 ||
+         rad_meta_geti(&meta.m, "vision_config.image_size", 0) > 0)) {
         ctx.max_enc_patches = 16384;
         if (probe.enc_merge > 1) ctx.max_enc_patches -= ctx.max_enc_patches % probe.enc_merge;
     }
-    ctx.max_audio_frames = probe.audio_frames > 0 ? probe.audio_frames : 0;
+    ctx.max_audio_frames = (!language_model_only && probe.audio_frames > 0) ? probe.audio_frames : 0;
 
     /* Each weight's planned encoding, answered to declare via rad_weight_encoding: the recipe's
      * when a rule matches, else the checkpoint's own when trivial. Answers are memoised, except
@@ -1718,9 +1724,13 @@ int main(int argc, char** argv) {
         const std::string tj = ck.tok_dir() + "/tokenizer.json";
         RAD_INFO("vocab    %s", tj.c_str());
         if (parse_tokenizer_json(tj.c_str(), vb, use_post_processor_ids) < 0) { w.abort(); return 1; }
+    } else if (file_exists(ck.tok_dir() + "/tekken.json")) {
+        const std::string tj = ck.tok_dir() + "/tekken.json";
+        RAD_INFO("vocab    %s", tj.c_str());
+        if (parse_tekken_json(tj.c_str(), vb) < 0) { w.abort(); return 1; }
     } else {
-        RAD_ERR("a safetensors checkpoint carries no vocab and there is no tokenizer.json beside "
-                "it. Pass --tokenizer tokenizer.json.");
+        RAD_ERR("a safetensors checkpoint carries no vocab and there is no tokenizer.json or "
+                "tekken.json beside it. Pass --tokenizer <file>.");
         w.abort();
         return 1;
     }

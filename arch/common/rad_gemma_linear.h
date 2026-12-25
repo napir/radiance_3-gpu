@@ -66,6 +66,12 @@ struct G4Linear {
         }
         return RAD_OK;
     }
+    /* This rank's [lo, hi) rows of a RAD_SHARD_ROW weight where the even share is the wrong cut
+     * (a replicated KV head); the scale plane keeps one scale row a weight row on every grid. */
+    int  span(RadBuilder* b, int64_t lo, int64_t hi) const {
+        RAD_ARCH_TRY(rad_weight_shard_span(b, w, lo, hi));
+        return ws ? rad_weight_shard_span(b, ws, lo, hi) : RAD_OK;
+    }
 };
 
 /* An empty `src` means the caller made the weight's name map (a probe asked it first). */

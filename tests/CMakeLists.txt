@@ -19,7 +19,7 @@
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test nemotronh_test qwen25_vit_test zimage_arch_test seedvr2_test flashvsr_arch_test)
+set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemochonk_test nemotron35_test spark25_arch_test laguna_arch_test nemotronh_test qwen25_vit_test zimage_arch_test seedvr2_test flashvsr_arch_test)
 
 # Pure header-only / standalone host tests grouped into rad_suite_standalone (zero rad_core link).
 set(RAD_SUITE_STANDALONE_TESTS
@@ -905,13 +905,16 @@ endforeach()
 
 # arch_test and nemotronh_test read libref's vocabulary from $RADIANCE_HOME/kernels to check that
 # each architecture declares on it, and glm5next_test checks both libref and libavx schemas.
-foreach(t arch_test breeze_arch_test flashvsr_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test)
+foreach(t arch_test breeze_arch_test flashvsr_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemochonk_test nemotronh_test)
   if(TARGET libref AND TARGET ${t})
     add_dependencies(${t} libref)
   endif()
 endforeach()
 if(TARGET libavx AND TARGET glm5next_test)
   add_dependencies(glm5next_test libavx)
+endif()
+if(TARGET libavx AND TARGET nemochonk_test)
+  add_dependencies(nemochonk_test libavx)
 endif()
 if(TARGET glm AND TARGET glm5next_test)
   add_dependencies(glm5next_test glm)
@@ -1199,6 +1202,15 @@ if(RAD_PYTHON3 AND EXISTS ${CMAKE_SOURCE_DIR}/dashboard/package.json)
   set_tests_properties(dashboard_page PROPERTIES
     LABELS "fast;unit"
     TIMEOUT ${RAD_TEST_TIMEOUT})
+endif()
+if(RAD_PYTHON3 AND TARGET rad-convert AND TARGET rad-info AND TARGET radiance AND TARGET libref AND TARGET nemochonk)
+  add_test(NAME nemochonk_synthetic_e2e
+           COMMAND ${RAD_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/test_nemochonk_synthetic.py
+                   --build-dir ${CMAKE_BINARY_DIR})
+  set_tests_properties(nemochonk_synthetic_e2e PROPERTIES
+    LABELS "e2e"
+    TIMEOUT 300
+    ENVIRONMENT "ROCR_VISIBLE_DEVICES=99;RADIANCE_HOST_VRAM_MIB=1024;OMP_NUM_THREADS=2")
 endif()
 # The header's digest proves sources and its own claim agree, nothing more: it cannot catch a
 # tamper of the committed served bytes that rewrites that digest to match. This hashes the

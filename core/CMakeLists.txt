@@ -119,7 +119,7 @@ if(RAD_HIP_FOUND)
   # this at startup and refuses to run without it.
   foreach(sym hipLaunchKernel hipMemcpy2DAsync hipMemcpyAsync hipMemsetAsync hipMemset hipStreamSynchronize
               hipEventRecord hipStreamWaitEvent hipGetLastError hipPeekAtLastError
-              rad_aql_owns_stream
+              rad_aql_owns_stream rad_aql_set_next_fence
               __hipRegisterFatBinary __hipRegisterFunction __hipUnregisterFatBinary
               __hipRegisterVar __hipRegisterManagedVar __hipRegisterSurface __hipRegisterTexture)
     target_link_options(rad_core INTERFACE "LINKER:--export-dynamic-symbol=${sym}")

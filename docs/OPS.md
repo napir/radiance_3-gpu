@@ -49,6 +49,10 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `raon_mhc_route` | `M`(range) `n` `streams` `dtype` `eps`:f64 `post_factor`:f64 | `stream`, `fn`w, `scale`w, `base`w → `h_pre`, `h_post`, `h_res` (fused selector: fn rows phi_pre\|phi_post\|phi_z, scale (a_pre, a_post, a_z, eta), base b_pre\|b_post\|b_z; GEMM in model dtype rounded before its RMS scale; f32 gates and Helmert chart coefficients) |
 | `raon_mhc_agg` | `M`(range) `n` `streams` `dtype` | `stream`, `h_pre` → `y` (gate-weighted sum of the streams, one rounding) |
 | `raon_mhc_mix` | `M`(range) `n` `streams` `dtype` | `stream`, `branch`, `h_post`, `h_res` → `out` (`h_res @ stream + h_post ⊗ branch`, one rounding) |
+| `wide_res_init` | `M`(range) `n` `streams` `dtype` | `x` → `y` |
+| `wide_res_read_rmsnorm` | `M`(range) `n` `streams` `eps`:f64 `dtype` | `r`, `read_logit`w, `norm_w`w → `y` |
+| `wide_res_write` | `M`(range) `n` `streams` `max_forget`:f64 `dtype` | `r`:inout, `u`, `write_logit`w, `ret_logit`w |
+| `clamped_relu2` | `M`(range) `n` `clamp_scale`:f64 `dtype` | `x` → `y` |
 | `layernorm` | `M`(range) `n` `eps`:f64 `dtype` | `x`, `w`w, `b`w? → `y` |
 | `grid_embed` | `M`(range) `n` `side` `dtype` | `x`:inout, `table`w, `coord` |
 | `grid_embed_pad` | `M`(range) `n` `side` `dtype` | `x`:inout, `table`w, `coord` |
@@ -118,6 +122,7 @@ Activation quantisers, FWHT/block rotations, and KV/state packing (see `docs/IQR
 | `dequant` | `M`(range) `n` `group` `dtype` | `q`, `scale` → `y` |
 | `gram_accum` | `M`(range) `n` `group` `dtype` `upper`/opt | `a`, `a_scale`?, `h`:inout |
 | `quant_act_fp8` | `M` `n` `group` `dtype` `ue8m0`/opt | `x` → `q`, `scale` |
+| `quant_fp8_pow2` | `M`(range) `n` `dtype` | `x` → `q`, `scale` |
 | `quant_cols_fp8` | `M` `n` `dtype` | `x` → `y`, `scale` |
 | `rmsnorm_quant_fp8` | `M` `n` `eps`:f64 `group` `dtype` `wadd`:f64/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
 | `gated_quant_fp8` | `M` `n` `group` `dtype` `act`:str/opt | `gate_up` → `q`, `scale`, `out_bf16`? |
@@ -145,7 +150,7 @@ Dense, quantised, trellis (`exl3i`), GGML and batched matrix multiplications.
 | `gemm_nt_multi` | `M`(range) `K` `N0` `N1`/opt `N2`/opt `dtype` `src0`/opt `src1`/opt `src2`/opt | `a0`, `b0`w, `b1`w?, `b2`w?, `y0`, `y1`?, `y2`?, `a1`? |
 | `gemm_nt_f32` | `M`(range) `N` `K` `dtype` `w_dtype`:str/opt | `a`, `b`w → `y` |
 | `gemm_nt_bias` | `M`(range) `N` `K` `dtype` `act`/opt | `a`, `b`w, `bias`w, `res`? → `y` |
-| `gemm_nt_q` | `M`(range) `N` `K` `group` `dtype` `pb1`/opt `pb2`/opt `split_n`/opt `w_rb`/opt | `a`, `a_scale`?, `b`w, `b_scale`w → `y`; `a_sum`?, `b_ref`w? |
+| `gemm_nt_q` | `M`(range) `N` `K` `group` `dtype` `pb1`/opt `pb2`/opt `split_n`/opt `w_rb`/opt `w_rows`/opt `w_row`/opt | `a`, `a_scale`?, `b`w, `b_scale`w → `y`; `a_sum`?, `b_ref`w? |
 | `gemm_nt_q_bias` | `M`(range) `N` `K` `group` `dtype` | `a`, `a_scale`, `b`w, `b_scale`w, `bias`w → `y` |
 | `gemm_nt_ggml` | `M`(range) `N` `K` `type` `dtype` | `a`, `w`w → `y` |
 | `gemm_nt_q_multi` | `M`(range) `K` `group` `dtype` `N0` `N1`/opt `N2`/opt `N3`/opt `N4`/opt `src0`/opt `src1`/opt `src2`/opt `src3`/opt `src4`/opt | `a0`, `a0_scale`, `a1`?, `a1_scale`?, `a2`?, `a2_scale`?, `b0`w, `b0_scale`w, `b1`w?, `b1_scale`w?, `b2`w?, `b2_scale`w?, `b3`w?, `b3_scale`w?, `b4`w?, `b4_scale`w? → `y0`, `y1`?, `y2`?, `y3`?, `y4`? |
@@ -349,7 +354,7 @@ Router selection, token/expert dispatch, grouped GEMMs, scatter/gather and heat 
 | `router_gemm_topk_scatter` | `M`(range) `K` `n_expert` `n_local`/opt `top_k` `norm` `dtype` `expert_base`/opt `protect`:str/opt | `a`, `b`w, `gate_b`w? → `logits`, `expert_ids`, `expert_w`, `sorted_tok`, `expert_offset`, `expert_count`, `gate`? |
 | `moe_gemm` | `M`(range) `N` `K` `n_expert` `top_k` `a_order` `dtype` | `a`, `w`wt, `sorted_tok`, `expert_offset` → `y` |
 | `moe_gemm_ggml` | `M`(range) `N` `K` `n_expert` `top_k` `a_order` `type` `dtype` | `a`, `w`wt, `sorted_tok`, `expert_offset` → `y` |
-| `router_sigmoid_topk` | `M`(range) `n_expert` `top_k` `norm` `route_scale`:f64 `dtype` | `logits`, `bias`w → `ids`, `weights` |
+| `router_sigmoid_topk` | `M`(range) `n_expert` `top_k` `norm` `route_scale`:f64 `dtype` `bias_space`/opt | `logits`, `bias`w → `ids`, `weights` |
 | `router_scored_topk` | `M`(range) `n_expert` `top_k` `norm` `route_scale`:f64 `score`:str `dtype` | `logits`, `bias`w → `ids`, `weights` |
 | `router_sigmoid_group_topk` | `M`(range) `n_expert` `top_k` `n_group` `topk_group` `norm` `route_scale`:f64 `dtype` | `logits`, `bias`w → `ids`, `weights` |
 | `router_ernie_topk` | `M`(range) `n_expert` `top_k` `norm` `dtype` | `logits`, `bias`w, `scale`w → `ids`, `weights` |
@@ -388,6 +393,9 @@ Short causal convolution, recurrent/chunked delta-net state update and checkpoin
 | `gdn_recurrent_update_tree` | as `gdn_recurrent_update` | as `gdn_recurrent_update`; `spec_parent` |
 | `gdn_conv_recurrent_update_tree` | as `gdn_conv_recurrent_update` | as `gdn_conv_recurrent_update`; `spec_parent` |
 | `gdn_gated_rmsnorm` | `M`(range) `channels` `eps`:f64 `act`:str | `x`, `z`, `w`w → `o` |
+| `gdp_conv_step` | `M`(range) `channels` `width` `seqs` `dtype` | `x`, `w`w, `state`:inout, `cu`, `slots`, `pos` → `y` |
+| `gdp_recurrence` | `M`(range) `n_heads` `k_dim` `v_dim` `num_householder` `seqs` `has_lower_bound`/opt `lower_bound`:f64/opt `dtype` `state_form`:str/opt | `q`, `k`, `v`, `a`, `b`, `A_log`w, `dt_bias`w, `state`:inout, `cu`, `slots`, `pos` → `o`; `num_accepted`? |
+| `gdp_rmsnorm_gated` | `M`(range) `n_heads` `head_dim` `eps`:f64 `dtype` | `o`, `z`, `w`w → `y` |
 
 ## Collectives
 
@@ -478,6 +486,7 @@ Block-key indexing, top-k block selection and sparse attention passes (see `docs
 | `dsa_index_store` | `M`(range) `n` `block_size` | `k`, `k_scale`, `slot_mapping`, `cache`:inout |
 | `dsa_token_score` | `M`(range) `n` `heads` `window` `block_size` `seqs` `dtype` `row_part`/opt | `q`, `q_scale`, `gate`, `cache`, `bt`, `positions`, `cu` → `score`, `cu_part`? |
 | `dsa_token_select` | `M`(range) `topk` `window` `block_size` `seqs` | `scores`?, `kv_bt`, `positions`, `cu_seqlens` → `slots`, `length` |
+| `sparse_mqa_attn` | `M`(range) `n_head` `head_dim` `max_sel` `block_size` `scale`:f64 `dtype` `kv_dtype` | `q`, `kv_cache`, `slots`, `length` → `o` |
 | `mla_attn_sparse` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `scale`:f64 `dtype` `kv_dtype`/opt | `q`, `q_rope`?, `kv`, `slots`, `length`, `sinks`w? → `out` |
 | `mla_project` | `M`(range) `heads` `head_dim` `latent_dim` `mode` `dtype` `w_stride`/opt `w_offset`/opt | `a`, `b`w → `y` |
 | `mla_expand_paged` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `n_seq` `slots` `offset`/opt `dtype` | `kv`, `block_table`, `seqused`, `kv_b`w, `out`, `offset`, `extent` |

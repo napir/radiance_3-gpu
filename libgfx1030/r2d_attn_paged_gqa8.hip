@@ -93,7 +93,7 @@ using std::max;
  * unit: 21 warps, 48 query positions). */
 #ifndef G8_P_NWARPS
 #if (256 % R2D_ATTN_GQA) == 0
-#define G8_P_NWARPS 16
+#define G8_P_NWARPS 8
 #define G8_P_TILE   32
 #else
 #define G8_P_NWARPS 12
@@ -734,11 +734,20 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
     constexpr bool INT_QK = (R2D_KVR_INT_QK != 0) && (KVB != 0);
     constexpr int QW_H = (INT_QK && KVB == 4) ? 3 : 4;
     using SkT = typename R2dSkElem<KVB>::type;
-    __shared__ SkT sK[2][16][32];
+    constexpr bool SPILL_ACC_LDS = (KVB == 0 && R_QH == 3 && GQ == 3);
+    __shared__ union {
+        struct {
+            SkT sK[2][16][32];
+            uint4 sV0[2][8][32];
+            uint4 sV1[2][8][32];
+        } kv;
+        float sAcc[SPILL_ACC_LDS ? 8 : 1][2][16][32];
+    } sh;
+    auto& sK  = sh.kv.sK;
+    auto& sV0 = sh.kv.sV0;
+    auto& sV1 = sh.kv.sV1;
     __shared__ uint16_t sKsc[INT_QK ? 2 : 1][INT_QK ? 16 : 1];
     __shared__ float sQMeta[INT_QK ? 8 : 1][INT_QK ? 2 : 1][INT_QK ? R_QH * 2 : 1];
-    __shared__ uint4 sV0[2][8][32];
-    __shared__ uint4 sV1[2][8][32];
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -805,14 +814,13 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
     }
 
     float acc[R_QH][16];
-    float m_ref[R_QH], l_i[R_QH], off[R_QH];
+    float m_ref[R_QH], l_i[R_QH];
 #pragma unroll
     for (int r = 0; r < R_QH; ++r) {
 #pragma unroll
         for (int d = 0; d < 16; ++d) acc[r][d] = 0.0f;
         m_ref[r] = -3.0e38f;
         l_i[r]   = 0.0f;
-        off[r]   = DT16<1>::SHIFT + 3.0e38f;
     }
 
     if (ntiles > 0) {
@@ -821,8 +829,7 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
         const int h8 = (l16 >> 3) & 1;
         const int h4 = (l16 >> 2) & 1;
 
-        auto load_kv = [&](int ti, uint2& ka, uint2& kb, uint2& kc, uint2& kd,
-                           uint32_t& kvs0, uint32_t& kvs1) {
+        auto load_k = [&](int ti, uint2& ka, uint2& kb, uint32_t& kvs0, uint32_t& kvs1) {
             const int p0 = ti << 2;
             const int pg = __builtin_amdgcn_readfirstlane(U[min(p0 + (w >> 1), cnt - 1)]);
             const size_t slot0 = (size_t)pg * a.kv_block_stride + (size_t)(2 * (w & 1)) * ROWB;
@@ -831,6 +838,12 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
             kvs0 = *(const uint32_t*)(kv_base + slot0 + KSOFF);
             kb = r2d_kv_load8<KVB>(kv_base + slot1, 0, lane);
             kvs1 = *(const uint32_t*)(kv_base + slot1 + KSOFF);
+        };
+        auto load_v = [&](int ti, uint2& kc, uint2& kd) {
+            const int p0 = ti << 2;
+            const int pg = __builtin_amdgcn_readfirstlane(U[min(p0 + (w >> 1), cnt - 1)]);
+            const size_t slot0 = (size_t)pg * a.kv_block_stride + (size_t)(2 * (w & 1)) * ROWB;
+            const size_t slot1 = slot0 + ROWB;
             kc = r2d_kv_load8<KVB>(kv_base + slot0, 1, lane);
             kd = r2d_kv_load8<KVB>(kv_base + slot1, 1, lane);
         };
@@ -859,13 +872,14 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
                 __builtin_amdgcn_perm(vo[3], ve[3], 0x07060302u));
         };
 
-        uint2 ka{}, kb{}, kc{}, kd{};
-        uint32_t kvs0 = 0, kvs1 = 0;
-        load_kv(0, ka, kb, kc, kd, kvs0, kvs1);
-        store_kv(0, ka, kb, kc, kd, kvs0, kvs1);
+        {
+            uint2 ka{}, kb{}, kc{}, kd{};
+            uint32_t kvs0 = 0, kvs1 = 0;
+            load_k(0, ka, kb, kvs0, kvs1);
+            load_v(0, kc, kd);
+            store_kv(0, ka, kb, kc, kd, kvs0, kvs1);
+        }
         lds_barrier();
-        if (ntiles > 1)
-            load_kv(1, ka, kb, kc, kd, kvs0, kvs1);
 
 #pragma unroll 1
         for (int ti = 0; ti < ntiles; ++ti) {
@@ -917,40 +931,63 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
                                 sc[r] = fmaf((float)q1, sQMeta[w][h16][r], sQMeta[w][h16][R_QH + r]) * ksc;
                         }
                     } else {
-                    float p[R_QH][4];
+                    float q2[R_QH][2];
+                    for (int j = 0; j < 2; ++j) {
+                        float p0[R_QH], p1[R_QH];
+                        {
+                            const uint4 kd0 = sK[buf][pg * 4 + j][l16];
 #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        const uint4 kd0 = sK[buf][pg * 4 + k][l16];
+                            for (int r = 0; r < R_QH; ++r) {
+                                float d = 0.0f;
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][0]), __builtin_bit_cast(v2hf_dt, kd0.x), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][1]), __builtin_bit_cast(v2hf_dt, kd0.y), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][2]), __builtin_bit_cast(v2hf_dt, kd0.z), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][3]), __builtin_bit_cast(v2hf_dt, kd0.w), d, false);
+                                p0[r] = d;
+                            }
+                            const uint4 kd1 = sK[buf][pg * 4 + j][l16 + 16];
 #pragma unroll
-                        for (int r = 0; r < R_QH; ++r) {
-                            float d = 0.0f;
-                            d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][0]), __builtin_bit_cast(v2hf_dt, kd0.x), d, false);
-                            d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][1]), __builtin_bit_cast(v2hf_dt, kd0.y), d, false);
-                            d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][2]), __builtin_bit_cast(v2hf_dt, kd0.z), d, false);
-                            d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][3]), __builtin_bit_cast(v2hf_dt, kd0.w), d, false);
-                            p[r][k] = d;
+                            for (int r = 0; r < R_QH; ++r) {
+                                float d = p0[r];
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][4]), __builtin_bit_cast(v2hf_dt, kd1.x), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][5]), __builtin_bit_cast(v2hf_dt, kd1.y), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][6]), __builtin_bit_cast(v2hf_dt, kd1.z), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][7]), __builtin_bit_cast(v2hf_dt, kd1.w), d, false);
+                                p0[r] = d;
+                            }
                         }
-                        const uint4 kd1 = sK[buf][pg * 4 + k][l16 + 16];
+                        {
+                            const uint4 kd0 = sK[buf][pg * 4 + 2 + j][l16];
+#pragma unroll
+                            for (int r = 0; r < R_QH; ++r) {
+                                float d = 0.0f;
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][0]), __builtin_bit_cast(v2hf_dt, kd0.x), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][1]), __builtin_bit_cast(v2hf_dt, kd0.y), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][2]), __builtin_bit_cast(v2hf_dt, kd0.z), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][3]), __builtin_bit_cast(v2hf_dt, kd0.w), d, false);
+                                p1[r] = d;
+                            }
+                            const uint4 kd1 = sK[buf][pg * 4 + 2 + j][l16 + 16];
+#pragma unroll
+                            for (int r = 0; r < R_QH; ++r) {
+                                float d = p1[r];
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][4]), __builtin_bit_cast(v2hf_dt, kd1.x), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][5]), __builtin_bit_cast(v2hf_dt, kd1.y), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][6]), __builtin_bit_cast(v2hf_dt, kd1.z), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][7]), __builtin_bit_cast(v2hf_dt, kd1.w), d, false);
+                                p1[r] = d;
+                            }
+                        }
 #pragma unroll
                         for (int r = 0; r < R_QH; ++r) {
-                            float d = p[r][k];
-                            d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][4]), __builtin_bit_cast(v2hf_dt, kd1.x), d, false);
-                            d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][5]), __builtin_bit_cast(v2hf_dt, kd1.y), d, false);
-                            d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][6]), __builtin_bit_cast(v2hf_dt, kd1.z), d, false);
-                            d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][7]), __builtin_bit_cast(v2hf_dt, kd1.w), d, false);
-                            p[r][k] = d;
+                            const float keep = h8 ? p1[r] : p0[r];
+                            const float send = h8 ? p0[r] : p1[r];
+                            q2[r][j] = keep + r2d_xor_lane<8>(send);
                         }
                     }
 #pragma unroll
                     for (int r = 0; r < R_QH; ++r) {
-                        float q2[2];
-#pragma unroll
-                        for (int j = 0; j < 2; ++j) {
-                            const float keep = h8 ? p[r][2 + j] : p[r][j];
-                            const float send = h8 ? p[r][j] : p[r][2 + j];
-                            q2[j] = keep + r2d_xor_lane<8>(send);
-                        }
-                        float q1 = (h4 ? q2[1] : q2[0]) + r2d_xor_lane<4>(h4 ? q2[0] : q2[1]);
+                        float q1 = (h4 ? q2[r][1] : q2[r][0]) + r2d_xor_lane<4>(h4 ? q2[r][0] : q2[r][1]);
                         q1 += r2d_xor_lane<2>(q1);
                         q1 += r2d_xor_lane<1>(q1);
                         if ((l16 & 3) == pg && (uint32_t)(l16 >> 2) < tk) sc[r] = q1;
@@ -978,9 +1015,8 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
                         for (int d = 0; d < 16; ++d) acc[r][d] *= alpha;
                         l_i[r] *= alpha;
                         m_ref[r] = mnew;
-                        off[r]   = DT16<1>::SHIFT - mnew;
                     }
-                    const float pv = ex2(sc[r] + off[r]);
+                    const float pv = ex2(sc[r] + (DT16<1>::SHIFT - m_ref[r]));
                     float lsum = pv;
                     lsum += r2d_xor_lane<8>(lsum);
                     lsum += r2d_xor_lane<4>(lsum);
@@ -991,66 +1027,93 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
                 }
                 __builtin_amdgcn_sched_barrier(0);
 
-                auto pv_pair = [&](int m, int src_lane) {
-                    v2hf_dt ps[R_QH];
-#pragma unroll
-                    for (int r = 0; r < R_QH; ++r)
-                        ps[r] = __builtin_bit_cast(v2hf_dt, (uint32_t)__shfl((int)p_pk[r], src_lane));
+                auto pv_pair_ps = [&](int m, const v2hf_dt (&ps)[R_QH]) {
                     {
-                        const uint4 vp0a = sV0[buf][m][l16];
-                        const uint4 vp1a = sV1[buf][m][l16];
+                        const uint4 vp = sV0[buf][m][l16];
 #pragma unroll
                         for (int r = 0; r < R_QH; ++r) {
-                            acc[r][0] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp0a.x), acc[r][0], false);
-                            acc[r][1] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp0a.y), acc[r][1], false);
-                            acc[r][2] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp0a.z), acc[r][2], false);
-                            acc[r][3] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp0a.w), acc[r][3], false);
-                            acc[r][4] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp1a.x), acc[r][4], false);
-                            acc[r][5] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp1a.y), acc[r][5], false);
-                            acc[r][6] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp1a.z), acc[r][6], false);
-                            acc[r][7] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp1a.w), acc[r][7], false);
+                            acc[r][0] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp.x), acc[r][0], false);
+                            acc[r][1] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp.y), acc[r][1], false);
+                            acc[r][2] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp.z), acc[r][2], false);
+                            acc[r][3] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp.w), acc[r][3], false);
                         }
                     }
                     {
-                        const uint4 vp0b = sV0[buf][m][l16 + 16];
-                        const uint4 vp1b = sV1[buf][m][l16 + 16];
+                        const uint4 vp = sV1[buf][m][l16];
 #pragma unroll
                         for (int r = 0; r < R_QH; ++r) {
-                            acc[r][8]  = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp0b.x), acc[r][8], false);
-                            acc[r][9]  = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp0b.y), acc[r][9], false);
-                            acc[r][10] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp0b.z), acc[r][10], false);
-                            acc[r][11] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp0b.w), acc[r][11], false);
-                            acc[r][12] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp1b.x), acc[r][12], false);
-                            acc[r][13] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp1b.y), acc[r][13], false);
-                            acc[r][14] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp1b.z), acc[r][14], false);
-                            acc[r][15] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp1b.w), acc[r][15], false);
+                            acc[r][4] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp.x), acc[r][4], false);
+                            acc[r][5] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp.y), acc[r][5], false);
+                            acc[r][6] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp.z), acc[r][6], false);
+                            acc[r][7] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp.w), acc[r][7], false);
+                        }
+                    }
+                    {
+                        const uint4 vp = sV0[buf][m][l16 + 16];
+#pragma unroll
+                        for (int r = 0; r < R_QH; ++r) {
+                            acc[r][8]  = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp.x), acc[r][8], false);
+                            acc[r][9]  = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp.y), acc[r][9], false);
+                            acc[r][10] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp.z), acc[r][10], false);
+                            acc[r][11] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp.w), acc[r][11], false);
+                        }
+                    }
+                    {
+                        const uint4 vp = sV1[buf][m][l16 + 16];
+#pragma unroll
+                        for (int r = 0; r < R_QH; ++r) {
+                            acc[r][12] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp.x), acc[r][12], false);
+                            acc[r][13] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp.y), acc[r][13], false);
+                            acc[r][14] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp.z), acc[r][14], false);
+                            acc[r][15] = __builtin_amdgcn_fdot2(ps[r], __builtin_bit_cast(v2hf_dt, vp.w), acc[r][15], false);
                         }
                     }
                 };
+#define R2D_PV_PAIR(M_, LO_) do {                                                                 \
+    v2hf_dt ps[R_QH];                                                                             \
+    for (int r = 0; r < R_QH; ++r) {                                                              \
+        const uint32_t v0 = (uint32_t)__builtin_amdgcn_readlane((int)p_pk[r], (LO_));             \
+        const uint32_t v1 = (uint32_t)__builtin_amdgcn_readlane((int)p_pk[r], 16 + (LO_));        \
+        ps[r] = __builtin_bit_cast(v2hf_dt, h16 ? v1 : v0);                                       \
+    }                                                                                             \
+    pv_pair_ps((M_), ps);                                                                         \
+} while (0)
 
                 if (tk0) {
-                    pv_pair(0, (lane & 16) + 0);
-                    if (tk0 > 2u) pv_pair(1, (lane & 16) + 8);
+                    R2D_PV_PAIR(0, 0);
+                    if (tk0 > 2u) R2D_PV_PAIR(1, 8);
                 }
                 if (tk1) {
-                    pv_pair(2, (lane & 16) + 1);
-                    if (tk1 > 2u) pv_pair(3, (lane & 16) + 9);
+                    R2D_PV_PAIR(2, 1);
+                    if (tk1 > 2u) R2D_PV_PAIR(3, 9);
                 }
                 if (tk2) {
-                    pv_pair(4, (lane & 16) + 2);
-                    if (tk2 > 2u) pv_pair(5, (lane & 16) + 10);
+                    R2D_PV_PAIR(4, 2);
+                    if (tk2 > 2u) R2D_PV_PAIR(5, 10);
                 }
                 if (tk3) {
-                    pv_pair(6, (lane & 16) + 3);
-                    if (tk3 > 2u) pv_pair(7, (lane & 16) + 11);
+                    R2D_PV_PAIR(6, 3);
+                    if (tk3 > 2u) R2D_PV_PAIR(7, 11);
                 }
+#undef R2D_PV_PAIR
             }
             if (ti + 1 < ntiles) {
+                uint2 ka{}, kb{}, kc{}, kd{};
+                uint32_t kvs0 = 0, kvs1 = 0;
+                load_k(ti + 1, ka, kb, kvs0, kvs1);
+                load_v(ti + 1, kc, kd);
                 store_kv(buf ^ 1, ka, kb, kc, kd, kvs0, kvs1);
                 lds_barrier();
-                if (ti + 2 < ntiles)
-                    load_kv(ti + 2, ka, kb, kc, kd, kvs0, kvs1);
             }
+        }
+    }
+
+    if constexpr (SPILL_ACC_LDS) {
+        if (ntiles > 0) lds_barrier();
+#pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            sh.sAcc[w][0][d][lane] = acc[1][d];
+            sh.sAcc[w][1][d][lane] = acc[2][d];
         }
     }
 
@@ -1060,30 +1123,6 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
         if (h16 * R_QH + r >= GQA) continue;
         const int qhead = kvh * GQA + h16 * R_QH + r;
         const size_t job = (size_t)tok_g * a.q_heads + qhead;
-        float lr;
-        float of0[8], of1[8];
-        auto copy_acc = [&](auto idx_tag) {
-            constexpr int R = decltype(idx_tag)::value;
-            lr = l_i[R];
-            const float inv = lr > 0.0f ? (1.0f / lr) : 0.0f;
-#pragma unroll
-            for (int d = 0; d < 8; ++d) {
-                of0[d] = lr > 0.0f ? acc[R][d] * inv : 0.0f;
-                of1[d] = lr > 0.0f ? acc[R][8 + d] * inv : 0.0f;
-            }
-        };
-        if (r == 0) {
-            copy_acc(std::integral_constant<int, 0>{});
-        } else if constexpr (R_QH == 2) {
-            copy_acc(std::integral_constant<int, 1>{});
-        } else if (r == 1) {
-            copy_acc(std::integral_constant<int, 1>{});
-        } else {
-            copy_acc(std::integral_constant<int, 2>{});
-        }
-        if constexpr (KVB != 0) {
-            if (a.i4r_rot & 2) r2d_i4r::unrot256_half16(of0, of1, l16);
-        }
         auto emit_half = [&](const float (&of)[8], int half_idx) {
             uint16_t ob[8];
 #pragma unroll
@@ -1135,8 +1174,50 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
                     q8_pack4<GQ >= 2>(v[4], v[5], v[6], v[7], qinv));
             }
         };
-        emit_half(of0, 0);
-        emit_half(of1, 1);
+        if constexpr (SPILL_ACC_LDS) {
+            const float lr = (r == 0) ? l_i[0] : (R_QH == 2 || r == 1) ? l_i[1] : l_i[2];
+            const float inv = lr > 0.0f ? (1.0f / lr) : 0.0f;
+            auto do_half = [&](int half_idx) {
+                float of[8];
+                if (r == 0) {
+#pragma unroll
+                    for (int d = 0; d < 8; ++d)
+                        of[d] = lr > 0.0f ? acc[0][half_idx * 8 + d] * inv : 0.0f;
+                } else {
+#pragma unroll
+                    for (int d = 0; d < 8; ++d)
+                        of[d] = lr > 0.0f ? sh.sAcc[w][r - 1][half_idx * 8 + d][lane] * inv : 0.0f;
+                }
+                emit_half(of, half_idx);
+            };
+            do_half(0);
+            do_half(1);
+        } else {
+            float lr;
+            float of0[8], of1[8];
+            auto copy_acc = [&](auto idx_tag) {
+                constexpr int R = decltype(idx_tag)::value;
+                lr = l_i[R];
+                const float inv = lr > 0.0f ? (1.0f / lr) : 0.0f;
+#pragma unroll
+                for (int d = 0; d < 8; ++d) {
+                    of0[d] = lr > 0.0f ? acc[R][d] * inv : 0.0f;
+                    of1[d] = lr > 0.0f ? acc[R][8 + d] * inv : 0.0f;
+                }
+            };
+            if (r == 0) {
+                copy_acc(std::integral_constant<int, 0>{});
+            } else if constexpr (R_QH == 2) {
+                copy_acc(std::integral_constant<int, 1>{});
+            } else if (r == 1) {
+                copy_acc(std::integral_constant<int, 1>{});
+            } else {
+                copy_acc(std::integral_constant<int, 2>{});
+            }
+            if (a.i4r_rot & 2) r2d_i4r::unrot256_half16(of0, of1, l16);
+            emit_half(of0, 0);
+            emit_half(of1, 1);
+        }
     }
 }
 
@@ -1190,10 +1271,15 @@ static int g8_union_i8_launch(const R2dArgs* a, long long scratch_bytes, RadStre
 #if R2D_ATTN_GQ && R2D_ATTN_H256 && (G8_GQA == 6 || G8_GQA == 4) && G8_BLOCK_SIZE == 4
 /* Native non-DPP v_dot2c_f32_f16 split-KV paged decode for i8 KV (head_dim=256, bs=4, gqa=4/6):
  * reuses r2d_attn_qsa_union_i8_kernel's 16 KiB double-buffered sK/sV0/sV1 and fdot2 QK/PV math
- * across q_len = 1..8, num_seqs >= 1, causal + spec_parent tree masks, and chain. */
-template <int GQ, bool SPLIT, int KVB = 0>
+ * across q_len = 1..8 (QR_WAVES=2), 1..12 (QR_WAVES=3), or 1..16 (QR_WAVES=4 for gqa=6, i8),
+ * causal + spec_parent tree masks, and chain. */
+template <int GQ, bool SPLIT, int KVB = 0, int QR_WAVES = 2>
 __device__ __forceinline__
 void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQuant& gq) {
+    constexpr int MAX_Q = QR_WAVES * 4;
+    using TmaskT = typename std::conditional<(QR_WAVES > 2), uint64_t, uint32_t>::type;
+    constexpr int TMASK_SH = (QR_WAVES > 2) ? 16 : 8;
+    constexpr uint32_t TMASK_LO = (QR_WAVES > 2) ? 0xffffu : 0xffu;
     constexpr int ROWB = r2d_kv_rowb<KVB>();
     constexpr int KSOFF = r2d_kv_ksoff<KVB>();
     constexpr int VSOFF = KSOFF + 2;
@@ -1203,11 +1289,11 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
     struct DecodeSkInt {
         SkT sk[2][16][32];
         uint16_t ksc[2][16];
-        float qmeta[G8_GQA * 2][8];
+        float qmeta[G8_GQA * QR_WAVES][8];
     };
     union DecodeSk {
         typename std::conditional<INT_QK, DecodeSkInt, SkT[2][16][32]>::type body;
-        int tpar[8];
+        int tpar[MAX_Q];
     };
     __shared__ DecodeSk uK;
     auto& sK = [&]() -> SkT (&)[2][16][32] {
@@ -1254,22 +1340,22 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
     const int cnt = ctx > 0 ? ((ctx + 3) >> 2) : 1;
 
     if (a.spec_parent) {
-        for (int r = tid; r < qlen && r < 8; r += (G8_GQA * 2 * 32))
+        for (int r = tid; r < qlen && r < MAX_Q; r += (G8_GQA * QR_WAVES * 32))
             s_tpar[r] = a.spec_parent[qoff + r];
         __syncthreads();
     }
 
-    const int qh = w >> 1;
-    const int r_half = w & 1;
+    const int qh = (QR_WAVES == 2) ? (w >> 1) : (w / QR_WAVES);
+    const int r_half = (QR_WAVES == 2) ? (w & 1) : (w % QR_WAVES);
     const int qhead = kvh * G8_GQA + qh;
     const float mul = a.scale * 1.44269504089f;
     const int cz = a.causal_seq ? (int)((const unsigned char*)a.causal_seq)[seq] : a.causal;
     const int tbase = ctx - qlen;
-    const bool wave_live = (r_half == 0) || (qlen > 4);
+    const bool wave_live = (r_half == 0) || (qlen > r_half * 4);
 
     uint32_t qf[4][QW];
     int klimit[4];
-    uint32_t tmask_pack = 0u;
+    TmaskT tmask_pack = 0u;
     uint32_t trow_pack = 0u;
 #pragma unroll 1
     for (int r = 0; r < 4; ++r) {
@@ -1304,7 +1390,7 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
         }
         const int pos = ctx - qlen + qrow;
         klimit[r] = cz ? pos : (ctx - 1);
-        if (a.spec_parent && qrow < 8) {
+        if (a.spec_parent && qrow < MAX_Q) {
             int pj = s_tpar[qrow];
             if (pj != -2) {
                 trow_pack |= (1u << r);
@@ -1314,7 +1400,7 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
                     at = pj;
                     pj = s_tpar[pj];
                 }
-                tmask_pack |= ((tm & 0xffu) << (r * 8));
+                tmask_pack |= ((TmaskT)(tm & TMASK_LO) << (r * TMASK_SH));
             }
         }
     }
@@ -1357,7 +1443,7 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
                     sb = *(const uint16_t*)(kv_base + slot_v0 + VSOFF);
                     kc = r2d_kv_load8<KVB>(kv_base + slot_v1, 1, lane);
                     sc = *(const uint16_t*)(kv_base + slot_v1 + VSOFF);
-                } else {
+                } else if (w < 12) {
                     const int wm = w - 8;
                     const int pg_k = U[min(p0 + 2 + (wm >> 1), cnt - 1)];
                     const size_t slot_k0 = (size_t)pg_k * a.kv_block_stride
@@ -1408,7 +1494,7 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
                         __builtin_amdgcn_perm(vo[2], ve[2], 0x07060302u),
                         __builtin_amdgcn_perm(vo[3], ve[3], 0x05040100u),
                         __builtin_amdgcn_perm(vo[3], ve[3], 0x07060302u));
-                } else {
+                } else if (w < 12) {
                     const int kbase = 8 + 2 * (w - 8);
                     const uint32_t ksb_v = ks_v & 0xFFFFu;
                     r2d_sk_store<KVB>(sK, sKsc, buf, kbase + 0, lane, ka, ksa);
@@ -1540,7 +1626,7 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
                         }
 
                         const uint32_t tr = (trow_pack >> r) & 1u;
-                        const uint32_t tm = (tmask_pack >> (r * 8)) & 0xffu;
+                        const uint32_t tm = (uint32_t)((tmask_pack >> (r * TMASK_SH)) & TMASK_LO);
                         const bool valid = (key <= klimit[r]) &&
                                            (!tr || key < tbase || ((tm >> (key - tbase)) & 1u));
                         sc = valid ? sc : -INFINITY;
@@ -1689,26 +1775,118 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
     }
 }
 
-template <int GQ, bool SPLIT, class CH = R2dUnchained, int GQA = G8_GQA, int KVB = 0>
-__global__ __launch_bounds__(GQA * 2 * 32)
-__attribute__((amdgpu_waves_per_eu(8, 8)))
+template <int GQ, bool SPLIT, class CH = R2dUnchained, int GQA = G8_GQA, int KVB = 0, int QR_WAVES = 2>
+__global__ __launch_bounds__(GQA * QR_WAVES * 32)
+__attribute__((amdgpu_waves_per_eu(4, 8)))
 void r2d_attn_decode_i8_fdot2_kernel(const R2dArgs a, int splits, const R2dGateQuant gq) {
     if (CH::on) r2d_chain_wait();
-    r2d_attn_decode_i8_fdot2_body<GQ, SPLIT, KVB>(a, splits, gq);
+    r2d_attn_decode_i8_fdot2_body<GQ, SPLIT, KVB, QR_WAVES>(a, splits, gq);
     if (CH::on) r2d_chain_done();
 }
 
 template <int KVB = 0>
 static int g8_decode_i8_fdot2_launch(const R2dArgs* a, RadStream stream,
                                      const R2dGateQuant* gq = nullptr) {
+    constexpr int kMaxQLen = (G8_GQA == 6 && KVB == 0) ? 16 : 8;
+    const bool allow_cu_q = (G8_GQA == 6 && KVB == 0);
     if (a->k_descale || a->v_descale || a->window != 0 || a->kv_rep > 1 || a->q_ld != 0 ||
-        a->cu_q || a->q_len < 1 || a->q_len > 8 || a->head_dim != 256 || a->block_size != 4 ||
+        (!allow_cu_q && a->cu_q) || a->q_len < 1 || a->q_len > kMaxQLen || a->head_dim != 256 || a->block_size != 4 ||
         a->kv_heads <= 0 || a->q_heads / a->kv_heads != G8_GQA)
         return 1;
     const int splits = r2d_decode_splits(a, R2D_D_TILE);
     hipStream_t s = (hipStream_t)stream;
     const R2dGateQuant gq0 = gq ? *gq : R2dGateQuant{};
     const dim3 grid(splits, a->kv_heads, a->num_seqs);
+    if constexpr (G8_GQA == 6 && KVB == 0) {
+        if (a->q_len > 12) {
+            const dim3 blk4(G8_GQA * 4 * 32);
+            if (splits == 1) {
+                if (!gq) {
+                    if (a->chain)
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, false, r4dchain, G8_GQA, 0, 4>),
+                                           grid, blk4, 0, s, *a, 1, gq0);
+                    else
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, false, R2dUnchained, G8_GQA, 0, 4>),
+                                           grid, blk4, 0, s, *a, 1, gq0);
+                } else if (gq->rot) {
+                    if (a->chain)
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<3, false, r4dchain, G8_GQA, 0, 4>),
+                                           grid, blk4, 0, s, *a, 1, gq0);
+                    else
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<3, false, R2dUnchained, G8_GQA, 0, 4>),
+                                           grid, blk4, 0, s, *a, 1, gq0);
+                } else if (gq->i8) {
+                    if (a->chain)
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<2, false, r4dchain, G8_GQA, 0, 4>),
+                                           grid, blk4, 0, s, *a, 1, gq0);
+                    else
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<2, false, R2dUnchained, G8_GQA, 0, 4>),
+                                           grid, blk4, 0, s, *a, 1, gq0);
+                } else {
+                    if (a->chain)
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<1, false, r4dchain, G8_GQA, 0, 4>),
+                                           grid, blk4, 0, s, *a, 1, gq0);
+                    else
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<1, false, R2dUnchained, G8_GQA, 0, 4>),
+                                           grid, blk4, 0, s, *a, 1, gq0);
+                }
+                CHK8();
+                return 0;
+            }
+            if (a->chain)
+                hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, true, r4dchain, G8_GQA, 0, 4>),
+                                   grid, blk4, 0, s, *a, splits, gq0);
+            else
+                hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, true, R2dUnchained, G8_GQA, 0, 4>),
+                                   grid, blk4, 0, s, *a, splits, gq0);
+            CHK8();
+            return decode_merge_launch<256, 1, 0, 0>(a, splits, s, gq);
+        }
+        if (a->q_len > 8) {
+            const dim3 blk3(G8_GQA * 3 * 32);
+            if (splits == 1) {
+                if (!gq) {
+                    if (a->chain)
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, false, r4dchain, G8_GQA, 0, 3>),
+                                           grid, blk3, 0, s, *a, 1, gq0);
+                    else
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, false, R2dUnchained, G8_GQA, 0, 3>),
+                                           grid, blk3, 0, s, *a, 1, gq0);
+                } else if (gq->rot) {
+                    if (a->chain)
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<3, false, r4dchain, G8_GQA, 0, 3>),
+                                           grid, blk3, 0, s, *a, 1, gq0);
+                    else
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<3, false, R2dUnchained, G8_GQA, 0, 3>),
+                                           grid, blk3, 0, s, *a, 1, gq0);
+                } else if (gq->i8) {
+                    if (a->chain)
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<2, false, r4dchain, G8_GQA, 0, 3>),
+                                           grid, blk3, 0, s, *a, 1, gq0);
+                    else
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<2, false, R2dUnchained, G8_GQA, 0, 3>),
+                                           grid, blk3, 0, s, *a, 1, gq0);
+                } else {
+                    if (a->chain)
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<1, false, r4dchain, G8_GQA, 0, 3>),
+                                           grid, blk3, 0, s, *a, 1, gq0);
+                    else
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<1, false, R2dUnchained, G8_GQA, 0, 3>),
+                                           grid, blk3, 0, s, *a, 1, gq0);
+                }
+                CHK8();
+                return 0;
+            }
+            if (a->chain)
+                hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, true, r4dchain, G8_GQA, 0, 3>),
+                                   grid, blk3, 0, s, *a, splits, gq0);
+            else
+                hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, true, R2dUnchained, G8_GQA, 0, 3>),
+                                   grid, blk3, 0, s, *a, splits, gq0);
+            CHK8();
+            return decode_merge_launch<256, 1, 0, 0>(a, splits, s, gq);
+        }
+    }
     const dim3 blk(G8_GQA * 2 * 32);
     if (splits == 1) {
         if (!gq) {
@@ -1743,7 +1921,7 @@ static int g8_decode_i8_fdot2_launch(const R2dArgs* a, RadStream stream,
         CHK8();
         return 0;
     }
-    if (!gq && a->chain)
+    if (a->chain)
         hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, true, r4dchain, G8_GQA, KVB>),
                            grid, blk, 0, s, *a, splits, gq0);
     else
@@ -1870,7 +2048,7 @@ void r2d_attn_prefill_i8_fdot2_kernel(const R2dArgs a) {
                     sb = *(const uint16_t*)(kv_base + slot_v0 + VSOFF);
                     kc = r2d_kv_load8<KVB>(kv_base + slot_v1, 1, lane);
                     sc = *(const uint16_t*)(kv_base + slot_v1 + VSOFF);
-                } else {
+                } else if (w < 12) {
                     const int wm = w - 8;
                     const int pg_k = U[min(p0 + 2 + (wm >> 1), cnt - 1)];
                     const size_t slot_k0 = (size_t)pg_k * a.kv_block_stride
@@ -1921,7 +2099,7 @@ void r2d_attn_prefill_i8_fdot2_kernel(const R2dArgs a) {
                         __builtin_amdgcn_perm(vo[2], ve[2], 0x07060302u),
                         __builtin_amdgcn_perm(vo[3], ve[3], 0x05040100u),
                         __builtin_amdgcn_perm(vo[3], ve[3], 0x07060302u));
-                } else {
+                } else if (w < 12) {
                     const int kbase = 8 + 2 * (w - 8);
                     const uint32_t ksb_v = ks_v & 0xFFFFu;
                     r2d_sk_store<KVB>(sK, sKsc, buf, kbase + 0, lane, ka, ksa);

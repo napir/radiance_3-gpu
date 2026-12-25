@@ -209,16 +209,17 @@ static inline int r2d_refused(int code, const char* file, int line) {
  * (seven explicit peers). */
 enum { R2D_MAX_RANKS = 8, R2D_MAX_PEERS = 7 };
 
-/* libr2d's all-reduce dtype code: 0 bf16, 1 fp16, 2 fp32. Returns -1 for anything else. */
+/* libr2d's all-reduce dtype code: 0 bf16, 1 fp16, 2 fp32, 3 i8. Returns -1 for anything else. */
 static inline int r2d_ar_dtype_code(const char* s) {
     if (!s) return -1;
     if (!std::strcmp(s, "bf16")) return 0;
     if (!std::strcmp(s, "fp16") || !std::strcmp(s, "f16")) return 1;
     if (!std::strcmp(s, "fp32") || !std::strcmp(s, "f32")) return 2;
+    if (!std::strcmp(s, "i8")) return 3;
     return -1;
 }
 
-static inline int r2d_ar_esize(int code) { return code == 2 ? 4 : 2; }
+static inline int r2d_ar_esize(int code) { return code == 2 ? 4 : code == 3 ? 1 : 2; }
 
 
 /* ================================================================== weight layout constants

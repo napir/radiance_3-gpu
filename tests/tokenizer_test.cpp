@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <thread>
@@ -1642,6 +1643,209 @@ TEST(unigram_and_wordpiece_do_not_emit_control_or_byte_tokens_when_parse_special
         CHECK_EQ(std::count(ids.begin(), ids.end(), 3), 0);
         CHECK(ids == (std::vector<int32_t>{ 1, 2 }));
     }
+}
+
+TEST(tekken_v15_parse_encode_decode_special_reasoning_digits_and_utf8) {
+    /* Minimal Tekken v15 JSON with the exact Mistral 5 / NemoChonk pattern, 1000 reserved special
+     * slots, control + reasoning tokens ([THINK]/[\/THINK] with is_control:false), all 256 byte
+     * tokens (ranks 0..255 -> ids 1000..1255), and merged tokens (ranks >= 256). */
+    auto b64 = [](const std::string& raw) -> std::string {
+        static const char* kT = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        size_t i = 0;
+        while (i + 3 <= raw.size()) {
+            uint32_t v = ((uint8_t)raw[i] << 16) | ((uint8_t)raw[i + 1] << 8) | (uint8_t)raw[i + 2];
+            out.push_back(kT[(v >> 18) & 63]);
+            out.push_back(kT[(v >> 12) & 63]);
+            out.push_back(kT[(v >> 6) & 63]);
+            out.push_back(kT[v & 63]);
+            i += 3;
+        }
+        if (i < raw.size()) {
+            uint32_t v = (uint8_t)raw[i] << 16;
+            if (i + 1 < raw.size()) v |= (uint8_t)raw[i + 1] << 8;
+            out.push_back(kT[(v >> 18) & 63]);
+            out.push_back(kT[(v >> 12) & 63]);
+            out.push_back(i + 1 < raw.size() ? kT[(v >> 6) & 63] : '=');
+            out.push_back('=');
+        }
+        return out;
+    };
+
+    /* Exact Tekken v15 regex pattern from NemoChonk-Nano-95B-A7B-Preview tekken.json. */
+    std::string js =
+        "{\"config\":{"
+        "\"pattern\":\"[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?[\\\\p{Lu}\\\\p{Lt}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]*[\\\\p{Ll}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]+|"
+        "[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?[\\\\p{Lu}\\\\p{Lt}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]+[\\\\p{Ll}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]*|"
+        "\\\\p{N}{1,3}(?=(?:\\\\p{N}{3})*(?!\\\\p{N}))|\\\\p{N}{1,2}|"
+        " ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n/]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+\","
+        "\"num_vocab_tokens\":1271,\"default_vocab_size\":1271,"
+        "\"default_num_special_tokens\":1000,\"version\":\"v15\"},"
+        "\"special_tokens\":["
+        "{\"rank\":0,\"token_str\":\"<unk>\",\"is_control\":true},"
+        "{\"rank\":1,\"token_str\":\"<s>\",\"is_control\":true},"
+        "{\"rank\":2,\"token_str\":\"</s>\",\"is_control\":true},"
+        "{\"rank\":3,\"token_str\":\"[INST]\",\"is_control\":true},"
+        "{\"rank\":4,\"token_str\":\"[/INST]\",\"is_control\":true},"
+        "{\"rank\":11,\"token_str\":\"<pad>\",\"is_control\":true},"
+        "{\"rank\":34,\"token_str\":\"[THINK]\",\"is_control\":false},"
+        "{\"rank\":35,\"token_str\":\"[/THINK]\",\"is_control\":false},"
+        "{\"rank\":36,\"token_str\":\"[MODEL_SETTINGS]\",\"is_control\":true},"
+        "{\"rank\":37,\"token_str\":\"[/MODEL_SETTINGS]\",\"is_control\":true}"
+        "],\"vocab\":[";
+
+    for (int b = 0; b < 256; ++b) {
+        if (b) js += ",";
+        std::string s(1, (char)b);
+        js += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64(s) + "\"}";
+    }
+    /* Merged tokens (ranks 256..270 -> ids 1256..1270):
+     * "he", "ll", "lo", "hel", "hello", "12", "34", "345", "123", "45", "456",
+     * "ca", "f\xc3", "f\xc3\xa9", "caf\xc3\xa9" */
+    const std::vector<std::string> extra = {
+        "he", "ll", "lo", "hel", "hello",
+        "12", "34", "345", "123", "45", "456",
+        "ca", std::string("f\xc3", 2), std::string("f\xc3\xa9", 3), std::string("caf\xc3\xa9", 5)
+    };
+    for (size_t i = 0; i < extra.size(); ++i) {
+        js += ",{\"rank\":" + std::to_string(256 + (int)i) +
+              ",\"token_bytes\":\"" + b64(extra[i]) + "\"}";
+    }
+    js += "]}";
+
+    VocabBuild vb;
+    /* Must auto-detect Tekken format via parse_tokenizer_json_buf as well as parse_tekken_json_buf. */
+    CHECK_OK(parse_tokenizer_json_buf(js, "tekken_v15_test", vb));
+    CHECK_EQ(vb.tokens.size(), (size_t)1271);
+    CHECK_EQ(vb.unk, 0);
+    CHECK_EQ(vb.bos, 1);
+    CHECK_EQ(vb.eos, 2);
+    CHECK_EQ(vb.eot, 2);
+    CHECK_EQ(vb.pad, 11);
+    CHECK(vb.add_bos);
+    CHECK(!vb.add_eos);
+    CHECK(vb.ignore_merges);
+    CHECK_EQ(vb.merges.size(), extra.size());
+
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+
+    /* 1. BPE merge + BOS: "hello" -> [1, 1260] (id 1000+260 = 1260). */
+    std::vector<int32_t> ids;
+    CHECK_OK(t.encode("hello", ids, true, false));
+    CHECK(ids == (std::vector<int32_t>{ 1, 1260 }));
+    CHECK_EQ(t.decode(ids, false), "hello");
+    CHECK_EQ(t.decode(ids, true), "<s>hello");
+
+    /* 2. Right-aligned 3-digit grouping: "12345" -> ["12", "345"] = [1261, 1263], NOT ["12", "34", "5"]. */
+    ids.clear();
+    CHECK_OK(t.encode("12345", ids, false, false));
+    CHECK(ids == (std::vector<int32_t>{ 1261, 1263 }));
+    CHECK_EQ(t.decode(ids, false), "12345");
+
+    ids.clear();
+    CHECK_OK(t.encode("123456", ids, false, false));
+    CHECK(ids == (std::vector<int32_t>{ 1264, 1266 }));
+    CHECK_EQ(t.decode(ids, false), "123456");
+
+    /* 3. Special control tokens vs reasoning tokens ([THINK]/[\/THINK], is_control:false). */
+    ids.clear();
+    CHECK_OK(t.encode("[INST]hello[/INST][THINK]hello[/THINK]</s>", ids, false, true));
+    CHECK(ids == (std::vector<int32_t>{ 3, 1260, 4, 34, 1260, 35, 2 }));
+    /* render_special=false hides control tokens ([INST], [/INST], </s>) but keeps [THINK]/[/THINK]. */
+    CHECK_EQ(t.decode(ids, false), "hello[THINK]hello[/THINK]");
+    CHECK_EQ(t.decode(ids, true), "[INST]hello[/INST][THINK]hello[/THINK]</s>");
+
+    /* With parse_special=false, control tokens like [INST] are NOT matched as control IDs. */
+    ids.clear();
+    CHECK_OK(t.encode("[INST]", ids, false, false));
+    CHECK_EQ(std::count(ids.begin(), ids.end(), 3), 0);
+    CHECK_EQ(t.decode(ids, false), "[INST]");
+
+    /* 4. UTF-8 multi-byte characters & emoji round-trip (including merged "café" = 1270 and
+     * raw byte fallback for 4-byte emoji 🚀 = F0 9F 9A 80). */
+    ids.clear();
+    CHECK_OK(t.encode("caf\xc3\xa9 \xf0\x9f\x9a\x80", ids, false, false));
+    CHECK_EQ(ids.front(), 1270);
+    CHECK_EQ(t.decode(ids, false), "caf\xc3\xa9 \xf0\x9f\x9a\x80");
+
+    /* Streaming Detokenizer over split UTF-8 bytes of 🚀 must never emit partial UTF-8. */
+    Detokenizer det(v);
+    std::string streamed;
+    for (int32_t id : ids) {
+        const std::string chunk = det.push(id);
+        CHECK_EQ(utf8_valid_prefix(chunk), chunk.size());
+        streamed += chunk;
+    }
+    streamed += det.flush();
+    CHECK_EQ(streamed, "caf\xc3\xa9 \xf0\x9f\x9a\x80");
+}
+
+TEST(tekken_v15_loads_sibling_tokenizer_config) {
+    /* parse_tekken_json() must load sibling tokenizer_config.json (chat_template, add_bos_token,
+     * bos/eos overrides) while keeping Tekken's <pad> id when tokenizer_config omits pad_token. */
+    const std::string dir = radtest::tmpdir() + "/tekken_sidecar";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    auto b64 = [](const std::string& raw) -> std::string {
+        static const char* kT = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        size_t i = 0;
+        while (i + 3 <= raw.size()) {
+            uint32_t v = ((uint8_t)raw[i] << 16) | ((uint8_t)raw[i + 1] << 8) | (uint8_t)raw[i + 2];
+            out.push_back(kT[(v >> 18) & 63]);
+            out.push_back(kT[(v >> 12) & 63]);
+            out.push_back(kT[(v >> 6) & 63]);
+            out.push_back(kT[v & 63]);
+            i += 3;
+        }
+        if (i < raw.size()) {
+            uint32_t v = (uint8_t)raw[i] << 16;
+            if (i + 1 < raw.size()) v |= (uint8_t)raw[i + 1] << 8;
+            out.push_back(kT[(v >> 18) & 63]);
+            out.push_back(kT[(v >> 12) & 63]);
+            out.push_back(i + 1 < raw.size() ? kT[(v >> 6) & 63] : '=');
+            out.push_back('=');
+        }
+        return out;
+    };
+    std::string js =
+        "{\"config\":{\"pattern\":\"\\\\S+|\\\\s+\","
+        "\"num_vocab_tokens\":1256,\"default_vocab_size\":1256,"
+        "\"default_num_special_tokens\":1000,\"version\":\"v15\"},"
+        "\"special_tokens\":["
+        "{\"rank\":0,\"token_str\":\"<unk>\",\"is_control\":true},"
+        "{\"rank\":1,\"token_str\":\"<s>\",\"is_control\":true},"
+        "{\"rank\":2,\"token_str\":\"</s>\",\"is_control\":true},"
+        "{\"rank\":11,\"token_str\":\"<pad>\",\"is_control\":true}"
+        "],\"vocab\":[";
+    for (int b = 0; b < 256; ++b) {
+        if (b) js += ",";
+        js += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64(std::string(1, (char)b)) + "\"}";
+    }
+    js += "]}";
+
+    const std::string tek_path = dir + "/tekken.json";
+    const std::string cfg_path = dir + "/tokenizer_config.json";
+    auto write_str = [](const std::string& p, const std::string& s) {
+        FILE* f = std::fopen(p.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        CHECK_EQ(std::fwrite(s.data(), 1, s.size(), f), s.size());
+        std::fclose(f);
+    };
+    write_str(tek_path, js);
+    write_str(cfg_path,
+              "{\"add_bos_token\":false,\"chat_template\":\"{{- bos_token -}}{% for m in messages %}{{ m.content }}{% endfor %}\"}");
+
+    VocabBuild vb;
+    CHECK_OK(parse_tekken_json(tek_path.c_str(), vb));
+    CHECK_EQ(vb.bos, 1);
+    CHECK_EQ(vb.eos, 2);
+    CHECK_EQ(vb.pad, 11);
+    CHECK(!vb.add_bos);
+    CHECK_EQ(vb.chat_template, std::string("{{- bos_token -}}{% for m in messages %}{{ m.content }}{% endfor %}"));
 }
 
 RAD_TEST_MAIN()

@@ -23,6 +23,7 @@
 #include "r2d.h"
 #include "r2d_ar_seq.h"
 #include "r2d_ar_hc.h"      // the gather word and the hc write word, shared with the rotated wire
+#include "r2d_ar_wide.h"    // r2d_ar_extent_epoch()
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
 #include <cstdint>
@@ -442,7 +443,12 @@ int r2d_ar_gather_inv(long inv, long sorted, long T, long stream_i) {
   return (int)hipGetLastError();
 }
 
-void r2d_ar_ipc_free(long p) { if (p) (void)hipFree((void*)p); }
+void r2d_ar_ipc_free(long p) {
+  if (p) {
+    (void)hipFree((void*)p);
+    r2d_ar_extent_epoch().fetch_add(1, std::memory_order_release);
+  }
+}
 
 // Host mailbox. Coherent so a peer's stores are not held in a CPU cache line, mapped so cards can
 // address it, portable so every card can (not only the current one). Cards reach it over the same
@@ -463,7 +469,12 @@ long r2d_ar_host_alloc(long size) {
   }
   return (long)p;
 }
-void r2d_ar_host_free(long p) { if (p) (void)hipHostFree((void*)p); }
+void r2d_ar_host_free(long p) {
+  if (p) {
+    (void)hipHostFree((void*)p);
+    r2d_ar_extent_epoch().fetch_add(1, std::memory_order_release);
+  }
+}
 
 // Enable direct peer access. Ranks are threads of one process sharing an address space, so a peer
 // pointer is valid once this has run and no IPC handle exchange is needed (see r2d_ar_entry.hip).

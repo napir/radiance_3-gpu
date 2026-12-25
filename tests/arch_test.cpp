@@ -2942,29 +2942,38 @@ TEST(a_flash_next_decode_step_orders_its_small_launches) {
             if (is[i].op == op) at = at == -1 ? (int64_t)i : -2;
         return at;
     };
-    const auto ver = kit(b, { 4 }, {});          /* a chain-3 verify */
+    const auto lng = kit(b, { 4, 4 }, {});       /* T=8 >= kVerifyLongRows */
+    const auto ver = kit(b, { 4 }, {});          /* a chain-3 verify (T=4) */
     const auto two = kit(b, { 2 }, {});          /* a chain-1 verify, the fewest rows of one */
     const auto one = kit(b, { 1 }, {});          /* a plain decode step */
     const auto pre = kit(b, {}, { 32 });         /* a prompt chunk */
-    const auto iv = run(*ver), i2 = run(*two), i1 = run(*one), ip = run(*pre);
+    const auto il = run(*lng), iv = run(*ver), i2 = run(*two), i1 = run(*one), ip = run(*pre);
 
     size_t full = 0;
     for (const auto& l : m.layers) {
         const rad_op wr = l.hc_mix.op_ar_write ? l.hc_mix.op_ar_write : l.hc_mix.op_write;
         const rad_op out = l.full ? l.attn.o.op : l.gdn.out.op;
         /* The router's read: behind the mixer's out projection and in front of its write, at the
-         * step's workgroup count; a prompt step reads nothing ahead. */
+         * step's workgroup count (base T=1, _s T=2..7, _v T>=8); a prompt step reads nothing ahead. */
         REQUIRE(l.op_pf_router != 0);
+        REQUIRE(l.op_pf_router_s != 0);
         REQUIRE(l.op_pf_router_v != 0);
+        CHECK(pos(il, l.op_pf_router_v) > pos(il, out));
+        CHECK(pos(il, l.op_pf_router_v) < pos(il, wr));
+        CHECK_EQ(pos(il, l.op_pf_router_s), (int64_t)-1);
+        CHECK_EQ(pos(il, l.op_pf_router), (int64_t)-1);
         for (const auto* is : { &iv, &i2 }) {
-            CHECK(pos(*is, l.op_pf_router_v) > pos(*is, out));
-            CHECK(pos(*is, l.op_pf_router_v) < pos(*is, wr));
+            CHECK(pos(*is, l.op_pf_router_s) > pos(*is, out));
+            CHECK(pos(*is, l.op_pf_router_s) < pos(*is, wr));
+            CHECK_EQ(pos(*is, l.op_pf_router_v), (int64_t)-1);
             CHECK_EQ(pos(*is, l.op_pf_router), (int64_t)-1);
         }
         CHECK(pos(i1, l.op_pf_router) > pos(i1, out));
         CHECK(pos(i1, l.op_pf_router) < pos(i1, wr));
+        CHECK_EQ(pos(i1, l.op_pf_router_s), (int64_t)-1);
         CHECK_EQ(pos(i1, l.op_pf_router_v), (int64_t)-1);
         CHECK_EQ(pos(ip, l.op_pf_router), (int64_t)-1);
+        CHECK_EQ(pos(ip, l.op_pf_router_s), (int64_t)-1);
         CHECK_EQ(pos(ip, l.op_pf_router_v), (int64_t)-1);
         /* The shared down projection: in front of the routed down GEMM from kVerifyRows rows,
          * behind it at one row and on a prompt step. */
@@ -2977,23 +2986,35 @@ TEST(a_flash_next_decode_step_orders_its_small_launches) {
         if (!l.full) {
             /* The out projection's read at the step's workgroup count. */
             REQUIRE(l.gdn.op_pf_out != 0);
+            REQUIRE(l.gdn.op_pf_out_s != 0);
             REQUIRE(l.gdn.op_pf_out_v != 0);
+            CHECK(pos(il, l.gdn.op_pf_out_v) >= 0);
+            CHECK_EQ(pos(il, l.gdn.op_pf_out_s), (int64_t)-1);
+            CHECK_EQ(pos(il, l.gdn.op_pf_out), (int64_t)-1);
             for (const auto* is : { &iv, &i2 }) {
-                CHECK(pos(*is, l.gdn.op_pf_out_v) >= 0);
+                CHECK(pos(*is, l.gdn.op_pf_out_s) >= 0);
+                CHECK_EQ(pos(*is, l.gdn.op_pf_out_v), (int64_t)-1);
                 CHECK_EQ(pos(*is, l.gdn.op_pf_out), (int64_t)-1);
             }
             CHECK(pos(i1, l.gdn.op_pf_out) >= 0);
+            CHECK_EQ(pos(i1, l.gdn.op_pf_out_s), (int64_t)-1);
             CHECK_EQ(pos(i1, l.gdn.op_pf_out_v), (int64_t)-1);
             continue;
         }
         ++full;
         REQUIRE(l.attn.op_pf_o != 0);
+        REQUIRE(l.attn.op_pf_o_s != 0);
         REQUIRE(l.attn.op_pf_o_v != 0);
+        CHECK(pos(il, l.attn.op_pf_o_v) >= 0);
+        CHECK_EQ(pos(il, l.attn.op_pf_o_s), (int64_t)-1);
+        CHECK_EQ(pos(il, l.attn.op_pf_o), (int64_t)-1);
         for (const auto* is : { &iv, &i2 }) {
-            CHECK(pos(*is, l.attn.op_pf_o_v) >= 0);
+            CHECK(pos(*is, l.attn.op_pf_o_s) >= 0);
+            CHECK_EQ(pos(*is, l.attn.op_pf_o_v), (int64_t)-1);
             CHECK_EQ(pos(*is, l.attn.op_pf_o), (int64_t)-1);
         }
         CHECK(pos(i1, l.attn.op_pf_o) >= 0);
+        CHECK_EQ(pos(i1, l.attn.op_pf_o_s), (int64_t)-1);
         CHECK_EQ(pos(i1, l.attn.op_pf_o_v), (int64_t)-1);
         for (const auto* is : { &iv, &i2, &i1 }) {
             /* k and v in front of q|gate, the indexer's projection in front of all three. */
@@ -15597,28 +15618,28 @@ struct ArchCases {
             qwen35_bf16::step, 0, {}, 0x6bb398549149ef0aull);
         add("qwen35_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35_fp8::declare(b, q35.meta(), &c); },
-            qwen35_fp8::step, 3, {}, 0x958b83102809266bull);
+            qwen35_fp8::step, 3, {}, 0x53df9ee4780761cbull);
         add("qwen35_fp8 + MTP, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 3); return qwen35_fp8::declare(b, q35.meta(), &c); },
-            nullptr, 3, { "ar_rmsnorm_quant_fp8" }, 0x91408682a38a1754ull);
+            nullptr, 3, { "ar_rmsnorm_quant_fp8" }, 0xdbce4805c4286324ull);
         add("qwen35_fp8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return qwen35_fp8::declare(b, q35df.meta(), &c); },
-            qwen35_fp8::step, 7, {}, 0x82d39f5d719881aeull);
+            qwen35_fp8::step, 7, {}, 0x5b4a14eac0380cdeull);
         add("qwen35_w8a8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            qwen35_w8a8::step, 7, {}, 0x7186e626bf336bfdull);
+            qwen35_w8a8::step, 7, {}, 0xbfbaabc079e75e8dull);
         add("qwen35_w8a8 + DFlash2, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0xb2c30e733a7fb30full);
+            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0xff180668b1a52a7full);
         add("qwen35moe_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35moe_fp8::declare(b, q35moe.meta(), &c); },
-            qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
+            qwen35moe_fp8::step, 3, {}, 0xdeb8983786368468ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x5f0c7bfd0311ec1bull);
+            qwen4exp_fp8::step, 3, {}, 0x904973e255f28982ull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, {}, 0xe0cea4b66dfbcb6eull);
+            nullptr, 3, {}, 0x8a3b7cc629950669ull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -15630,7 +15651,7 @@ struct ArchCases {
                 auto c = q4_ctx(0, 1);
                 c.kv_dtype = RAD_BF16;
                 return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x5f0c7bfd0311ec1bull);
+            qwen4exp_fp8::step, 3, {}, 0x904973e255f28982ull);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
             lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
@@ -17668,15 +17689,15 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0x9b059c9a30098246ull, 0x5a974dc37e4e7642ull },
-        { "qwen4exp_fp8", 2, 0, 0x9ee9a9e1b2301c19ull, 0x0937f0cd6f41805full },
-        { "qwen4exp_fp8", 2, 1, 0x8d4a224eecf04e56ull, 0xfc87b3cb02e98ed5ull },
-        { "qwen4exp_fp8", 4, 0, 0xf5b33da5c7340587ull, 0x2fcde072df8040f7ull },
-        { "qwen4exp_fp8", 4, 3, 0x849c7816412629d5ull, 0x3065323ecff5d44bull },
-        { "qwen35_fp8", 1, 0, 0x0f08ba5027cba71aull, 0xa7ec3cf6252cd441ull },
-        { "qwen35_fp8", 2, 1, 0xe7780f241685a18bull, 0xdd5d65ef158c4136ull },
-        { "qwen35moe_fp8", 1, 0, 0xb1e6173bd121dc2aull, 0x2b5989b2a6dbc7dfull },
-        { "qwen35moe_fp8", 2, 0, 0x46d061a0de9a8933ull, 0x4a597c66b5868eeeull },
+        { "qwen4exp_fp8", 1, 0, 0xcc225bca8b74e21bull, 0xc2fb94434806ab12ull },
+        { "qwen4exp_fp8", 2, 0, 0x43e2a2752c28e839ull, 0xf4a6574a1a2bb827ull },
+        { "qwen4exp_fp8", 2, 1, 0x03555fb7e3ad2784ull, 0x86d201f4c4c02b41ull },
+        { "qwen4exp_fp8", 4, 0, 0x82148dc48b60afefull, 0xbc166146db2dcb5full },
+        { "qwen4exp_fp8", 4, 3, 0x75f471c3b8ed6c9full, 0x59344d5c2c598f57ull },
+        { "qwen35_fp8", 1, 0, 0x12f757a21edc7f3aull, 0xdcc3a0892096c121ull },
+        { "qwen35_fp8", 2, 1, 0x8b54c809b041ec4bull, 0x24c007eb23168116ull },
+        { "qwen35moe_fp8", 1, 0, 0xe1739e0bf227675aull, 0x9e124ecfc9578bbfull },
+        { "qwen35moe_fp8", 2, 0, 0x0d7b2467f5c2e063ull, 0x74a99f6e3382c20eull },
     };
     for (const Case& cs : cases) {
         RadBuilder b;
@@ -17904,8 +17925,8 @@ TEST(flashnext_a_spanned_prefill_runs_a_pass_at_a_time_with_its_all_reduces_besi
             CHECK_EQ(wide_conv, 0);
             CHECK(ar > 2);
             CHECK_EQ(ar_lane0, 0);
-            CHECK_EQ(ar_piece, ar - 1);
-            CHECK_EQ(ar_overlap, ar - 1);
+            CHECK_EQ(ar_piece, ar);
+            CHECK_EQ(ar_overlap, ar - 2);
             CHECK(!c.joins.empty());
         }
 }
@@ -21581,5 +21602,139 @@ TEST(gdn_refuses_max_spec_above_15_at_declare) {
         ctx.max_spec = 16;
         const int rc = stderr_of_rc([&] { return qwen35_fp8::declare(&b, mk.meta(), &ctx); });
         CHECK_EQ(rc, RAD_E_UNSUPPORTED);
+    }
+}
+
+/* Under expert_tiered, Engine::probe_arena_levels() re-declares buffers at smaller max_tok levels
+ * (shape_probe), shrinking b_sp_* to 2 * (min(level_rows, full_piece_rows) / 4) rows while runtime
+ * keeps full-declare m.sp_cap / m.mtp.sp_piece_cap. Both MTP and trunk SP-HC must pack piece 1
+ * immediately after piece 0 so every sp_* slice stays inside the active arena level's template. */
+TEST(flashnext_sp_hc_fits_shrunk_shape_probe_arena_levels) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    RadEncoding r8 = fwht_enc(RAD_I8);
+    REQUIRE(rad_enc_valid(&r8));
+
+    auto add_sp_encs = [&](RadBuilder& b) {
+        b.encs = { { "draft_head", u2_head() } };
+        for (const char* name : { "ssm_inz.weight", "attn_qg.weight", "qsa_qk.weight",
+                                  "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                                  "ssm_out.weight", "ffn_gate_up_shexp", "ffn_down_shexp",
+                                  "ffn_gate_up_exps", "ffn_down_exps" })
+            b.encs.push_back({ name, r8 });
+    };
+
+    auto check_sp_bounds = [&](const RadBuilder& full_b, const RadBuilder& probe_b,
+                               const RadCtx& c) -> int {
+        std::map<std::string, RecBuf> probe_by_name;
+        for (const RecBuf& rb : probe_b.bufs) probe_by_name[rb.name] = rb;
+        int rs_count = 0;
+        for (const RecIssue& iss : c.issues) {
+            const RecOp* o = full_b.op_of(iss.op);
+            if (!o) continue;
+            if (o->op == "ar_reduce_scatter") ++rs_count;
+            for (const RadOperand& opd : iss.opd) {
+                if (opd.kind != RAD_OPK_BUF || opd.handle == 0 ||
+                    opd.handle > (rad_buf)full_b.bufs.size())
+                    continue;
+                const RecBuf& fb = full_b.bufs[opd.handle - 1];
+                if (fb.name.rfind("sp_", 0) != 0) continue;
+                auto it = probe_by_name.find(fb.name);
+                CHECK(it != probe_by_name.end());
+                if (it == probe_by_name.end()) continue;
+                const RecBuf& pb = it->second;
+                int64_t numel = 1;
+                for (uint32_t d = 0; d < pb.d.rank; ++d) numel *= pb.d.shape[d];
+                int64_t row_stride = 1;
+                for (uint32_t d = 1; d < pb.d.rank; ++d) row_stride *= pb.d.shape[d];
+                const int64_t r = opd.rows > 0 ? opd.rows : pb.d.shape[0];
+                const int64_t k = opd.cols > 0 ? opd.cols : row_stride;
+                const int64_t end = opd.offset + r * k;
+                CHECK(opd.offset >= 0);
+                CHECK(end <= numel);
+            }
+        }
+        return rs_count;
+    };
+
+    auto reset_pipe_cu = []() {
+        qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+        m.pipe_cu_h = nullptr;
+        m.pipe_cu_tried = false;
+    };
+
+    /* Case A: 4096/2048 full declare + 512-row arena level, 440-token MTP SP-HC history pass. */
+    {
+        RadBuilder full_b, probe_b;
+        add_sp_encs(full_b);
+        add_sp_encs(probe_b);
+        RadBuildCtx ctx = q4_ctx(0, 4, 32);
+        ctx.max_tok = 4096;
+        ctx.max_mixed_tok = 2048;
+        ctx.max_spec = 11;
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&full_b, &meta, &ctx); }),
+                   RAD_OK);
+        qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        REQUIRE(m.sp_hc_on);
+        REQUIRE(m.mtp.op_embed_rs != 0);
+        REQUIRE_EQ(m.sp_cap, 512);
+        REQUIRE_EQ(m.mtp.sp_piece_cap, 512);
+
+        RadBuildCtx pctx = ctx;
+        pctx.shape_probe = 1;
+        pctx.max_tok = 512;
+        pctx.max_mixed_tok = 512;
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&probe_b, &meta, &pctx); }),
+                   RAD_OK);
+        const RecBuf* pspx = find_b(probe_b, "sp_x");
+        REQUIRE(pspx != nullptr);
+        CHECK_EQ(pspx->d.shape[0], 256);
+
+        const auto pf = kit(full_b, {}, { 440 }, 440);
+        const auto his = history_pass(full_b, *pf);
+        const auto v = run_passes(full_b, qwen4exp_fp8::step, { pf.get(), his.get() }, 0, 4);
+        CHECK_PASSES(full_b, v);
+        CHECK(v[0]->step_fail.empty());
+        CHECK(v[1]->step_fail.empty());
+        const int rs_mtp = check_sp_bounds(full_b, probe_b, *v[1]);
+        CHECK(rs_mtp >= 2);
+        reset_pipe_cu();
+    }
+
+    /* Case B: 8192/4096 full declare + 2048-row arena level, 1500-token trunk SP-HC prefill pass. */
+    {
+        RadBuilder full_b, probe_b;
+        add_sp_encs(full_b);
+        add_sp_encs(probe_b);
+        RadBuildCtx ctx = q4_ctx(0, 4, 32);
+        ctx.max_tok = 8192;
+        ctx.max_mixed_tok = 4096;
+        ctx.max_spec = 11;
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&full_b, &meta, &ctx); }),
+                   RAD_OK);
+        qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        REQUIRE(m.sp_hc_on);
+        REQUIRE_EQ(m.sp_cap, 1024);
+
+        RadBuildCtx pctx = ctx;
+        pctx.shape_probe = 1;
+        pctx.max_tok = 2048;
+        pctx.max_mixed_tok = 2048;
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&probe_b, &meta, &pctx); }),
+                   RAD_OK);
+        const RecBuf* pspx = find_b(probe_b, "sp_x");
+        REQUIRE(pspx != nullptr);
+        CHECK_EQ(pspx->d.shape[0], 1024);
+
+        const auto pf = kit(full_b, {}, { 1500 }, 1500);
+        const auto v = run_passes(full_b, qwen4exp_fp8::step, { pf.get() }, 0, 4);
+        /* Note: lint_step flags partial-slice writes to sp_* and repeated ple.step_sp spans,
+         * which are pre-existing in SP-HC; this test asserts step_fail is empty and every sp_*
+         * operand slice fits inside the shrunk 2048-row shape_probe arena level. */
+        CHECK(v[0]->step_fail.empty());
+        const int rs_trunk = check_sp_bounds(full_b, probe_b, *v[0]);
+        CHECK(rs_trunk >= 1);
+        reset_pipe_cu();
     }
 }

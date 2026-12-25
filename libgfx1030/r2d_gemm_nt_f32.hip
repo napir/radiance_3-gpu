@@ -14,15 +14,25 @@
 
 namespace {
 
+template <bool W_BF16>
+__device__ __forceinline__ float load_w_f32(const void* wr, int idx) {
+    if constexpr (W_BF16)
+        return bf16_to_f32(((const uint16_t*)wr)[idx]);
+    else
+        return ((const float*)wr)[idx];
+}
+
+template <bool W_BF16>
 __global__ void __launch_bounds__(32) gemm_nt_f32_kernel(const uint16_t* __restrict__ x,
-                                                         const float* __restrict__ w,
+                                                         const void* __restrict__ w,
                                                          float* __restrict__ y,
                                                          int K, long ldx, long ldw, long ldy) {
     const int m = (int)blockIdx.y;
     const int n = (int)blockIdx.x;
     const int lane = (int)threadIdx.x;
     const uint16_t* xr = x + (long)m * ldx;
-    const float* wr = w + (long)n * ldw;
+    const void* wr = W_BF16 ? (const void*)((const uint16_t*)w + (long)n * ldw)
+                            : (const void*)((const float*)w + (long)n * ldw);
     /* The same folds in the same order (k = lane, lane + 32, ...), with each run of kU loads
      * issued before its fmas: one load in flight a lane made the row's 72 steps (K 2304)
      * 72 memory latencies, 21.7 us for a router read of 1.2 MiB on the V620. */
@@ -34,13 +44,13 @@ __global__ void __launch_bounds__(32) gemm_nt_f32_kernel(const uint16_t* __restr
 #pragma unroll
         for (int u = 0; u < kU; ++u) {
             xv[u] = bf16_to_f32(xr[k + 32 * u]);
-            wv[u] = wr[k + 32 * u];
+            wv[u] = load_w_f32<W_BF16>(wr, k + 32 * u);
         }
 #pragma unroll
         for (int u = 0; u < kU; ++u) acc = fmaf(xv[u], wv[u], acc);
     }
     for (; k < K; k += 32)
-        acc = fmaf(bf16_to_f32(xr[k]), wr[k], acc);
+        acc = fmaf(bf16_to_f32(xr[k]), load_w_f32<W_BF16>(wr, k), acc);
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) acc += __shfl_xor(acc, mask);
     if (lane == 0) y[(long)m * ldy + n] = acc;
@@ -49,8 +59,9 @@ __global__ void __launch_bounds__(32) gemm_nt_f32_kernel(const uint16_t* __restr
 /* Tiled M>=8, N>=8 kernel: 16x16 output tile across 8 waves (256 threads), BK=64.
  * Each wave owns 4x8 outputs and steps k = lane, lane+32, ... via LDS, matching the exact
  * per-lane fmaf order and xor butterfly of gemm_nt_f32_kernel so results are byte-identical. */
+template <bool W_BF16>
 __global__ void __launch_bounds__(256) gemm_nt_f32_tiled_kernel(const uint16_t* __restrict__ x,
-                                                                const float* __restrict__ w,
+                                                                const void* __restrict__ w,
                                                                 float* __restrict__ y,
                                                                 int M, int N, int K,
                                                                 long ldx, long ldw, long ldy) {
@@ -69,7 +80,8 @@ __global__ void __launch_bounds__(256) gemm_nt_f32_tiled_kernel(const uint16_t* 
     const bool x_in = m0 + lr < M;
     const bool w_in = n0 + lr < N;
     const uint16_t* xr = x + (long)(m0 + lr) * ldx;
-    const float*    wr = w + (long)(n0 + lr) * ldw;
+    const void*     wr = W_BF16 ? (const void*)((const uint16_t*)w + (long)(n0 + lr) * ldw)
+                                : (const void*)((const float*)w + (long)(n0 + lr) * ldw);
 
     float acc[4][8] = {};
 
@@ -81,9 +93,8 @@ __global__ void __launch_bounds__(256) gemm_nt_f32_tiled_kernel(const uint16_t* 
                 for (int u = 0; u < 4; ++u) sx[lr][lc + u] = bf16_to_f32(xp[u]);
             }
             if (w_in) {
-                const float* wp = wr + k0 + lc;
                 #pragma unroll
-                for (int u = 0; u < 4; ++u) sw[lr][lc + u] = wp[u];
+                for (int u = 0; u < 4; ++u) sw[lr][lc + u] = load_w_f32<W_BF16>(wr, k0 + lc + u);
             }
             __syncthreads();
             #pragma unroll
@@ -107,10 +118,9 @@ __global__ void __launch_bounds__(256) gemm_nt_f32_tiled_kernel(const uint16_t* 
                     if (k0 + lc + u < K) sx[lr][lc + u] = bf16_to_f32(xp[u]);
             }
             if (w_in) {
-                const float* wp = wr + k0 + lc;
                 #pragma unroll
                 for (int u = 0; u < 4; ++u)
-                    if (k0 + lc + u < K) sw[lr][lc + u] = wp[u];
+                    if (k0 + lc + u < K) sw[lr][lc + u] = load_w_f32<W_BF16>(wr, k0 + lc + u);
             }
             __syncthreads();
             for (int step = 0; step < 2; ++step) {
@@ -152,10 +162,13 @@ extern "C" int r2d_rad_gemm_nt_f32(const RadArgs* a, RadStream stream) {
     const RadTensor* W = r2d_opt(a, 1);
     const RadTensor* Y = r2d_opt(a, 2);
     if (!X || !W || !Y) return R2D_NO(RAD_E_INVAL);
-    // `w_dtype` bf16 (libr4d's bf16-weight form) is not served here; f32, the default, is.
-    if (const char* wd = r2d_gets(a, "w_dtype"))
-        if (std::strcmp(wd, "f32") != 0) return R2D_NO(RAD_E_UNSUPPORTED);
-    if (X->dtype != RAD_BF16 || W->dtype != RAD_F32 || Y->dtype != RAD_F32)
+    bool w_bf16 = false;
+    if (const char* wd = r2d_gets(a, "w_dtype")) {
+        if (std::strcmp(wd, "bf16") == 0) w_bf16 = true;
+        else if (std::strcmp(wd, "f32") != 0) return R2D_NO(RAD_E_DTYPE);
+    }
+    const uint32_t expected_wdt = w_bf16 ? RAD_BF16 : RAD_F32;
+    if (X->dtype != RAD_BF16 || W->dtype != expected_wdt || Y->dtype != RAD_F32)
         return R2D_NO(RAD_E_DTYPE);
     const char* dt = r2d_gets(a, "dtype");
     if (dt && *dt && std::strcmp(dt, "bf16")) return R2D_NO(RAD_E_DTYPE);
@@ -174,14 +187,24 @@ extern "C" int r2d_rad_gemm_nt_f32(const RadArgs* a, RadStream stream) {
 
     if (M >= 8 && N >= 8 && K <= 0x7fffffffll) {
         dim3 grid((unsigned)((N + 15) / 16), (unsigned)((M + 15) / 16));
-        hipLaunchKernelGGL((gemm_nt_f32_tiled_kernel), grid, 256, 0, (hipStream_t)stream,
-            (const uint16_t*)r2d_p(X), (const float*)r2d_p(W), (float*)r2d_p(Y),
-            (int)M, (int)N, (int)K, ldx, ldw, ldy);
+        if (w_bf16)
+            hipLaunchKernelGGL((gemm_nt_f32_tiled_kernel<true>), grid, 256, 0, (hipStream_t)stream,
+                (const uint16_t*)r2d_p(X), r2d_p(W), (float*)r2d_p(Y),
+                (int)M, (int)N, (int)K, ldx, ldw, ldy);
+        else
+            hipLaunchKernelGGL((gemm_nt_f32_tiled_kernel<false>), grid, 256, 0, (hipStream_t)stream,
+                (const uint16_t*)r2d_p(X), r2d_p(W), (float*)r2d_p(Y),
+                (int)M, (int)N, (int)K, ldx, ldw, ldy);
     } else {
         dim3 grid((unsigned)N, (unsigned)M);
-        hipLaunchKernelGGL((gemm_nt_f32_kernel), grid, 32, 0, (hipStream_t)stream,
-            (const uint16_t*)r2d_p(X), (const float*)r2d_p(W), (float*)r2d_p(Y),
-            (int)K, ldx, ldw, ldy);
+        if (w_bf16)
+            hipLaunchKernelGGL((gemm_nt_f32_kernel<true>), grid, 32, 0, (hipStream_t)stream,
+                (const uint16_t*)r2d_p(X), r2d_p(W), (float*)r2d_p(Y),
+                (int)K, ldx, ldw, ldy);
+        else
+            hipLaunchKernelGGL((gemm_nt_f32_kernel<false>), grid, 32, 0, (hipStream_t)stream,
+                (const uint16_t*)r2d_p(X), r2d_p(W), (float*)r2d_p(Y),
+                (int)K, ldx, ldw, ldy);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }

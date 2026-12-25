@@ -28,9 +28,10 @@ typedef struct RadMtpCoupleDraw {
     int32_t  card;
     uint32_t mode;   /* bit 0: 1 = sample x~Q, 0 = greedy; bits 8..31: optional request temp in milli-units (0 = use op q_temp) */
 } RadMtpCoupleDraw;
-/* status 1: x sampled from the exact q[] stored here; 0: greedy proposal kept; -1: malformed
- * shortlist or row identity, greedy proposal kept. `pos` is the verify row's output position, bound
- * by the host after commit; the device writes 0. ids[count..7] = -1, q[count..7] = 0. */
+/* status 1: x sampled from the exact q[] stored here; 2: greedy proposal kept with top-8 T=1 Q
+ * recorded for adaptive draft depth (never coupled); 0: greedy proposal kept without Q;
+ * -1: malformed shortlist or row identity, greedy proposal kept. `pos` is the verify row's output
+ * position, bound by the host after commit; the device writes 0. ids[count..7] = -1, q[count..7] = 0. */
 typedef struct RadMtpCoupleState {
     RadMtpCoupleDraw draw;
     uint64_t pos;

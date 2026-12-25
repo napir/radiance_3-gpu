@@ -69,6 +69,7 @@ struct GdnQ {
         int64_t v_dim()    const { return n_head_v * head_v; }
         int64_t conv_dim() const { return 2 * k_dim() + v_dim(); }
         int64_t ab_dim()   const { return 2 * n_head_v; }
+        int64_t ab_dim_all() const { return 2 * (n_head_v_all > 0 ? n_head_v_all : n_head_v); }
         int64_t in_dim()   const { return conv_dim() + ab_dim(); }
     };
 
@@ -116,6 +117,20 @@ struct GdnQ {
      * projection would queue behind. Its concurrent buffers cost memory (at Qwen3.8-27B TP2: +70
      * MiB arena and +33 MiB queues a card) for about +1 % at one stream. */
     bool       ab_lane = false;
+    /* Set by the architecture before declare when sequence-parallel HC is eligible: replicate
+     * w_ab (RAD_SHARD_NONE, [2*n_head_v_all, n_embd]) so step_ab_sp + all_gather produces every
+     * rank's exact a|b heads without scrambling across TP ranks. */
+    bool       ab_all = false;
+    bool    ab_replicated() const { return !bf16_pack && ab_all && g.world > 1 && cfg.n_head_v_all > cfg.n_head_v; }
+    int64_t ab_width() const { return ab_replicated() ? 2 * cfg.n_head_v_all : 2 * cfg.n_head_v; }
+    int64_t ab_a_off() const {
+        if (!ab_replicated()) return 0;
+        return cfg.uneven() ? cfg.v_first : (int64_t)g.rank * cfg.n_head_v;
+    }
+    int64_t ab_b_off() const {
+        if (!ab_replicated()) return cfg.n_head_v;
+        return cfg.n_head_v_all + ab_a_off();
+    }
     /* Set by the architecture before declare on the smallest layer index with a GDN block. Under
      * chaining that layer's step does the empty lane-1 join that keeps the next step's prefill
      * off its lane-1 stall (see step()'s else branch). */
@@ -150,7 +165,9 @@ struct GdnQ {
     /* The same read as a second op for steps of at least pf_out_v_rows rows, where the
      * architecture measured another workgroup count for them (decl_prefetch's `blocks`); 0 where
      * every step takes op_pf_out. */
+    rad_op  op_pf_out_s = 0;
     rad_op  op_pf_out_v = 0;
+    int64_t pf_out_s_rows = 0;
     int64_t pf_out_v_rows = 0;
     rad_op op_ar = 0, op_add = 0;
     /* The next block absorbs this block's closing all-reduce (see rad_block_attn_gated_q.h). */
@@ -172,16 +189,26 @@ struct GdnQ {
      * trailing add, which would read the delta before the reduction. */
     void step(RadCtx* c, const RadBatch* batch, bool own_ar = true,
               ArPieces* pieces = nullptr) const;
-    void step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64_t n,
-                    const int32_t* cu) const;
     void step_piece(RadCtx* c, const RadBatch* batch, ArPieces* pieces, int64_t p,
-                    bool hand = true) const;
+                    bool hand = true, bool ab_done = false,
+                    void (*after_in)(void*) = nullptr, void* after_in_u = nullptr) const;
+    void step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64_t n,
+                    const int32_t* cu, bool ab_done = false,
+                    const int32_t* cu_ck = nullptr,
+                    void (*after_in)(void*) = nullptr, void* after_in_u = nullptr) const;
+    void step_ab_sp(RadCtx* c, rad_buf x_sp, rad_buf ab_sp, int64_t sp0, int64_t sr) const;
     /* Whether step() with `own_ar` false runs the whole block a piece at a time over `pieces`
      * (its piece path), asked by a caller that must know before it commits to a schedule. */
-    bool takes_pieces(const RadBatch* batch, const ArPieces* pieces) const {
-        return pieces && pieces->cu && pieces->cuts(batch->n_tok) &&
+    bool takes_pieces(const RadBatch* batch, const ArPieces* pieces,
+                      bool need_done = true) const {
+        const bool ck_ok = !pieces || batch->ckpt_cut <= 0 || batch->ckpt_cut >= batch->n_tok ||
+                           batch->ckpt_cut == pieces->rows ||
+                           (batch->ckpt_cut > pieces->rows && pieces->cu_ck != nullptr);
+        return pieces && pieces->cu &&
+               (need_done ? pieces->cuts(batch->n_tok)
+                          : (pieces->rows > 0 && batch->n_tok > pieces->rows)) &&
                batch->n_tok <= 2 * pieces->rows && (ext_in || pieces->in_ready) && !op_add &&
-               batch->n_seq == 1 && batch->phase == RAD_PHASE_PREFILL;
+               batch->n_seq == 1 && batch->phase == RAD_PHASE_PREFILL && ck_ok;
     }
     /* Whether a step of T rows issues the all-reduce itself, asked by a caller before taking it
      * over; and that all-reduce over rows [r0, r0 + rows) of the output. */
@@ -349,9 +376,14 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     /* The decay and beta projections, bf16 as in the checkpoint. Row-sharded with their value
      * heads: the two-part split gives rank r rows [r*n_head_v, (r+1)*n_head_v) of each of a and
      * b, which a contiguous slice of the concatenation would not. */
-    w_ab       = decl_w(b, nm.f("blk.%d.ssm_ab.weight", l),     RAD_BF16, {ab_dim, g.n_embd},
-                        RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l), 0,
-                        {cfg.n_head_v, cfg.n_head_v});
+    const bool rep_ab = ab_replicated();
+    const int64_t ab_w = rep_ab ? 2 * cfg.n_head_v_all : ab_dim;
+    w_ab       = rep_ab
+                 ? decl_w(b, nm.f("blk.%d.ssm_ab.weight", l), RAD_BF16, {ab_w, g.n_embd},
+                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l))
+                 : decl_w(b, nm.f("blk.%d.ssm_ab.weight", l), RAD_BF16, {ab_dim, g.n_embd},
+                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l), 0,
+                          {cfg.n_head_v, cfg.n_head_v});
     /* The depthwise convolution shards with its channels, [q|k|v] (three parts). */
     w_conv     = decl_w(b, nm.f("blk.%d.ssm_conv1d.weight", l), RAD_BF16,
                         {conv_dim, cfg.conv_width},
@@ -391,10 +423,12 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         const int64_t clo[3] = { kl, kl, vl }, chi[3] = { kl + cfg.k_dim(), kl + cfg.k_dim(), vl + cfg.v_dim() };
         const int64_t ctot[3] = { ka, ka, va };
         RAD_ARCH_TRY(rad_weight_shard_span_parts(b, w_conv, clo, chi, ctot, 3));
-        const int64_t alo[2] = { cfg.v_first, cfg.v_first };
-        const int64_t ahi[2] = { cfg.v_first + cfg.n_head_v, cfg.v_first + cfg.n_head_v };
-        const int64_t atot[2] = { cfg.n_head_v_all, cfg.n_head_v_all };
-        RAD_ARCH_TRY(rad_weight_shard_span_parts(b, w_ab, alo, ahi, atot, 2));
+        if (!rep_ab) {
+            const int64_t alo[2] = { cfg.v_first, cfg.v_first };
+            const int64_t ahi[2] = { cfg.v_first + cfg.n_head_v, cfg.v_first + cfg.n_head_v };
+            const int64_t atot[2] = { cfg.n_head_v_all, cfg.n_head_v_all };
+            RAD_ARCH_TRY(rad_weight_shard_span_parts(b, w_ab, alo, ahi, atot, 2));
+        }
         RAD_ARCH_TRY(rad_weight_shard_span(b, w_a_log,   cfg.v_first, cfg.v_first + cfg.n_head_v));
         RAD_ARCH_TRY(rad_weight_shard_span(b, w_dt_bias, cfg.v_first, cfg.v_first + cfg.n_head_v));
     }
@@ -408,7 +442,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
      * contiguous weights (a re-convert) or a grouped gemm_nt over a weight-pointer table, as
      * moe_gemm_q does. */
     op_ab = rw(b, RAD_OP(b, "gemm_nt",
-                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", ab_dim),
+                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", ab_w),
                               RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
                    RAD_WEIGHTS(w_ab)), {w.h.x}, {w.ab});
     if (ab_lane) {
@@ -465,30 +499,45 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         const rad_buf oq[2] = { w.o.cq(), w.o.cs() };
         RAD_ARCH_TRY(rad_op_writes(b, op_recur, oq, 2));
     }
-    /* The conv + recurrent fold. Its window is a register preload, so the band stops at eight
-     * tokens per sequence. Optional (no RAD_ARCH_TRY): without it the pair runs. */
+    /* The conv + recurrent fold. Its window is a register preload (CV=1 at T<=8, CV=2 at T=9..16),
+     * so the band serves up to 16 tokens per sequence. Optional (no RAD_ARCH_TRY): without it the
+     * pair runs. */
     {
-        const int64_t hi = g.max_tok < 8 ? g.max_tok : 8;
+        int64_t hi = g.max_tok < 16 ? g.max_tok : 16;
         /* The fold's rotated epilogue writes one scale per (row, 128), or per 256 for an IQ8R
          * trunk's codes (ActQ::g8; `group`, stated to that form alone: last, and cut off
          * otherwise), where this rank's value heads pair up. */
         const bool cr_wide = w.o.q8_rot && w.o.g8 == RAD_I8_GROUP_WIDE && cfg.n_head_v % 2 == 0;
         cr_codes = w.o.cq() && (!w.o.q8_rot || w.o.g8 == RAD_SCALE_GROUP || cr_wide);
-        const RadParam cp[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
-                                RAD_INT("head_v", cfg.head_v),
-                                RAD_INT("conv_width", cfg.conv_width),
-                                RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
-                                RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
-                                RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
-                                RAD_INT("group", RAD_I8_GROUP_WIDE) };
         const rad_weight cw[] = { w_conv, w_a_log, w_dt_bias, w_out_norm };
         const char* cr_name = w.o.q8_rot && cr_codes ? "gdn_conv_recurrent_update_had"
                                                      : "gdn_conv_recurrent_update";
-        if (rad_op_declared(b, cr_name))
-            op_cr = rw(b, rad_decl_op(b, cr_name,
-                                      cp, (int)(sizeof cp / sizeof *cp) - (cr_wide && cr_codes ? 0 : 1),
-                                      cw, 4),
-                       {w.in.x, w.ab}, {w.o.x});
+        const int n_cp = 10 - (cr_wide && cr_codes ? 0 : 1);
+        if (rad_op_declared(b, cr_name)) {
+            rad_op h_cr = 0;
+            if (hi > 8) {
+                const RadParam cp16[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+                                          RAD_INT("head_v", cfg.head_v),
+                                          RAD_INT("conv_width", cfg.conv_width),
+                                          RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                                          RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
+                                          RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
+                                          RAD_INT("group", RAD_I8_GROUP_WIDE) };
+                h_cr = rad_decl_op_optional(b, cr_name, cp16, n_cp, cw, 4);
+            }
+            if (!h_cr) {
+                hi = g.max_tok < 8 ? g.max_tok : 8;
+                const RadParam cp8[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+                                         RAD_INT("head_v", cfg.head_v),
+                                         RAD_INT("conv_width", cfg.conv_width),
+                                         RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                                         RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
+                                         RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
+                                         RAD_INT("group", RAD_I8_GROUP_WIDE) };
+                h_cr = rad_decl_op_optional(b, cr_name, cp8, n_cp, cw, 4);
+            }
+            if (h_cr) op_cr = rw(b, h_cr, {w.in.x, w.ab}, {w.o.x});
+        }
         if (op_cr && cr_codes) {
             const rad_buf oq[2] = { w.o.cq(), w.o.cs() };
             RAD_ARCH_TRY(rad_op_writes(b, op_cr, oq, 2));
@@ -504,19 +553,36 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         const bool wide = had && w.o.g8 == RAD_I8_GROUP_WIDE && cfg.n_head_v % 2 == 0;
         const char* name = had ? "gdn_conv_recurrent_update_had_tree"
                                : "gdn_conv_recurrent_update_tree";
-        const int64_t hi = g.max_tok < 16 ? g.max_tok : 16;
-        const RadParam tp[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
-                                RAD_INT("head_v", cfg.head_v),
-                                RAD_INT("conv_width", cfg.conv_width),
-                                RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
-                                RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
-                                RAD_STR("state_form", "anchor"),
-                                RAD_INT("group", RAD_I8_GROUP_WIDE) };
+        int64_t hi = g.max_tok < 16 ? g.max_tok : 16;
         const rad_weight tw[] = { w_conv, w_a_log, w_dt_bias, w_out_norm };
-        if (rad_op_declared(b, name) && g.max_spec + 1 <= hi)
-            op_cr_tree = rw(b, rad_decl_op(b, name, tp,
-                                           (int)(sizeof tp / sizeof *tp) - (wide ? 0 : 1), tw, 4),
-                            {w.in.x, w.ab}, {w.o.x});
+        const int n_tp = 10 - (wide ? 0 : 1);
+        if (rad_op_declared(b, name)) {
+            rad_op h_tr = 0;
+            if (hi > 8 && g.max_spec + 1 <= hi) {
+                const RadParam tp16[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+                                          RAD_INT("head_v", cfg.head_v),
+                                          RAD_INT("conv_width", cfg.conv_width),
+                                          RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                                          RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
+                                          RAD_STR("state_form", "anchor"),
+                                          RAD_INT("group", RAD_I8_GROUP_WIDE) };
+                h_tr = rad_decl_op_optional(b, name, tp16, n_tp, tw, 4);
+            }
+            if (!h_tr) {
+                hi = g.max_tok < 8 ? g.max_tok : 8;
+                if (g.max_spec + 1 <= hi) {
+                    const RadParam tp8[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+                                             RAD_INT("head_v", cfg.head_v),
+                                             RAD_INT("conv_width", cfg.conv_width),
+                                             RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                                             RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
+                                             RAD_STR("state_form", "anchor"),
+                                             RAD_INT("group", RAD_I8_GROUP_WIDE) };
+                    h_tr = rad_decl_op_optional(b, name, tp8, n_tp, tw, 4);
+                }
+            }
+            if (h_tr) op_cr_tree = rw(b, h_tr, {w.in.x, w.ab}, {w.o.x});
+        }
         if (op_cr_tree && cr_codes) {
             const rad_buf oq[2] = { w.o.cq(), w.o.cs() };
             RAD_ARCH_TRY(rad_op_writes(b, op_cr_tree, oq, 2));
@@ -549,8 +615,15 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     return RAD_OK;
 }
 
+inline void GdnQ::step_ab_sp(RadCtx* c, rad_buf x_sp, rad_buf ab_sp, int64_t sp0, int64_t sr) const {
+    RAD_ISSUE_N(c, op_ab, sr, brow_slice(x_sp, sp0, sr, g.n_embd), RAD_W(w_ab),
+                brow_slice(ab_sp, sp0, sr, ab_width()));
+}
+
 inline void GdnQ::step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64_t n,
-                               const int32_t* cu) const {
+                               const int32_t* cu, bool ab_done,
+                               const int32_t* cu_ck,
+                               void (*after_in)(void*), void* after_in_u) const {
     const RadKVGroupBatch* st = kv_batch(batch, kv_state);
     const RadKVGroupBatch* cv = kv_batch(batch, kv_conv);
     const int32_t* st_idx = st ? st->state_index : nullptr;
@@ -562,24 +635,58 @@ inline void GdnQ::step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64
     const int64_t v_dim    = cfg.v_dim();
     const int64_t in_w     = conv_dim + v_dim;
     in.step(c, w.h, w.in.x, T, r0, n);
-    RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
-                brow_slice(w.ab, r0, n, 2 * H));
-    RAD_ISSUE_N(c, op_conv_prep, n,
-                bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
-                RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
-                bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
-                praw(cv_idx, RAD_I32, 1), praw(batch->positions + r0, RAD_I32, 1),
-                brows(w.q, T), brows(w.k, T), brows(w.v, T),
-                brows(w.gdec, T), brows(w.beta, T));
-    RAD_ISSUE_N(c, op_kkt, n,
-                brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
-                praw(cu, RAD_I32, 2), brows(w.kkt, T));
-    RAD_ISSUE_N(c, op_scan, n,
-                brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
-                brows(w.gdec, T), brows(w.beta, T),
-                kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
-                brows(w.o.x, T), kv_cache(kv_state, layer),
-                praw2(st_idx, RAD_I32, 1, st_w));
+    if (after_in) after_in(after_in_u);
+    if (!ab_done)
+        RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
+                    brow_slice(w.ab, r0, n, ab_width()));
+    const int64_t ck = batch->ckpt_cut;
+    if (ck > r0 && ck < r0 + n && cu_ck) {
+        for (int64_t s = 0; s < 2; ++s) {
+            const int64_t sn  = (s == 0) ? (ck - r0) : (r0 + n - ck);
+            const int64_t sr0 = (s == 0) ? r0 : ck;
+            RAD_ISSUE_N(c, op_conv_prep, sn,
+                        bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
+                        RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu_ck + s, RAD_I32, 2),
+                        bcol(w.ab, ab_a_off(), H, T), bcol(w.ab, ab_b_off(), H, T),
+                        praw(cv_idx, RAD_I32, 1), praw(batch->positions + sr0, RAD_I32, 1),
+                        brows(w.q, T), brows(w.k, T), brows(w.v, T),
+                        brows(w.gdec, T), brows(w.beta, T));
+            RAD_ISSUE_N(c, op_kkt, sn,
+                        brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
+                        praw(cu_ck + s, RAD_I32, 2), brows(w.kkt, T));
+            RAD_ISSUE_N(c, op_scan, sn,
+                        brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+                        brows(w.gdec, T), brows(w.beta, T),
+                        kv_cache(kv_state, layer), praw(cu_ck + s, RAD_I32, 2),
+                        brows(w.o.x, T), kv_cache(kv_state, layer),
+                        praw2(st_idx, RAD_I32, 1, st_w));
+            if (s == 0) {
+                rad_ckpt_snap(c, kv_state, layer);
+                rad_ckpt_snap(c, kv_conv, layer);
+            }
+        }
+    } else {
+        RAD_ISSUE_N(c, op_conv_prep, n,
+                    bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
+                    RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
+                    bcol(w.ab, ab_a_off(), H, T), bcol(w.ab, ab_b_off(), H, T),
+                    praw(cv_idx, RAD_I32, 1), praw(batch->positions + r0, RAD_I32, 1),
+                    brows(w.q, T), brows(w.k, T), brows(w.v, T),
+                    brows(w.gdec, T), brows(w.beta, T));
+        RAD_ISSUE_N(c, op_kkt, n,
+                    brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
+                    praw(cu, RAD_I32, 2), brows(w.kkt, T));
+        RAD_ISSUE_N(c, op_scan, n,
+                    brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+                    brows(w.gdec, T), brows(w.beta, T),
+                    kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
+                    brows(w.o.x, T), kv_cache(kv_state, layer),
+                    praw2(st_idx, RAD_I32, 1, st_w));
+        if (ck > 0 && ck == r0 + n) {
+            rad_ckpt_snap(c, kv_state, layer);
+            rad_ckpt_snap(c, kv_conv, layer);
+        }
+    }
     RAD_ISSUE_N(c, op_gnorm, n,
                 brow_slice(w.o.x, r0, n, v_dim),
                 bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
@@ -589,11 +696,12 @@ inline void GdnQ::step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64
 }
 
 inline void GdnQ::step_piece(RadCtx* c, const RadBatch* batch, ArPieces* pieces, int64_t p,
-                               bool hand) const {
+                               bool hand, bool ab_done,
+                               void (*after_in)(void*), void* after_in_u) const {
     const int64_t T  = batch->n_tok;
     const int64_t r0 = p * pieces->rows;
     const int64_t n  = p == 0 ? pieces->rows : T - pieces->rows;
-    step_slice(c, batch, r0, n, pieces->cu + p);
+    step_slice(c, batch, r0, n, pieces->cu + p, ab_done, pieces->cu_ck, after_in, after_in_u);
     if (hand && p == 0) pieces->hand(r0, n);
 }
 
@@ -748,7 +856,9 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * holds nothing behind it), else on the second lane behind a join from lane 0 (as
      * prefetch_beside). */
     if (op_pf_out && D > 0 && D <= pf_out_seqs && P == 0 && T <= pf_out_rows) {
-        const rad_op pf = op_pf_out_v && T >= pf_out_v_rows ? op_pf_out_v : op_pf_out;
+        const rad_op pf = (op_pf_out_v && T >= pf_out_v_rows) ? op_pf_out_v
+                        : (op_pf_out_s && T >= pf_out_s_rows) ? op_pf_out_s
+                                                              : op_pf_out;
         if (prefetch_lane0()) {
             RAD_ISSUE(c, pf, RAD_W(out.w));
         } else {
@@ -763,7 +873,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE_N(c, op_cr_tree, qd,
                     bcol(w.in.x, 0, conv_dim, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
                     praw(cv_idx, RAD_I32, D),
-                    bcol(w.ab, 0, H, DT), bcol(w.ab, H, H, DT),
+                    bcol(w.ab, ab_a_off(), H, DT), bcol(w.ab, ab_b_off(), H, DT),
                     RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
                     praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
                     praw(batch->cu_seqlens, RAD_I32, D + 1),
@@ -776,7 +886,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE_N(c, op_cr, qd,
                     bcol(w.in.x, 0, conv_dim, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
                     praw(cv_idx, RAD_I32, D),
-                    bcol(w.ab, 0, H, DT), bcol(w.ab, H, H, DT),
+                    bcol(w.ab, ab_a_off(), H, DT), bcol(w.ab, ab_b_off(), H, DT),
                     RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
                     praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
                     praw(batch->cu_seqlens, RAD_I32, D + 1),
@@ -792,7 +902,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     brows(w.q, DT), brows(w.k, DT), brows(w.v, DT));
         RAD_ISSUE_N(c, op_recur, qd,
                     brows(w.q, DT), brows(w.k, DT), brows(w.v, DT),
-                    bcol(w.ab, 0, H, DT), bcol(w.ab, H, H, DT),
+                    bcol(w.ab, ab_a_off(), H, DT), bcol(w.ab, ab_b_off(), H, DT),
                     RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
                     praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
                     praw(batch->cu_seqlens, RAD_I32, D + 1),
@@ -822,7 +932,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             RAD_ISSUE_N(c, op_conv_prep, n,
                         bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
                         RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
-                        bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+                        bcol(w.ab, ab_a_off(), H, T), bcol(w.ab, ab_b_off(), H, T),
                         praw(cv_idx, RAD_I32, 1),
                         praw(p == 0 ? batch->ctx_lens : batch->positions + ck, RAD_I32, 1),
                         brows(w.q, T), brows(w.k, T), brows(w.v, T),
@@ -847,7 +957,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE(c, op_conv_prep,
                   bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log), RAD_W(w_dt_bias),
                   kv_cache(kv_conv, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
-                  bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+                  bcol(w.ab, ab_a_off(), H, T), bcol(w.ab, ab_b_off(), H, T),
                   praw(cv_idx ? cv_idx + D : nullptr, RAD_I32, P),
                   praw(batch->ctx_lens + D, RAD_I32, P),
                   brows(w.q, T), brows(w.k, T), brows(w.v, T),

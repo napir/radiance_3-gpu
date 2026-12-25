@@ -226,6 +226,21 @@ TEST(hyv3_plugins_declare_the_checkpoint_native_tool_format) {
         CHECK_EQ(f->string_value, (uint32_t)RAD_CHAT_VALUE_RAW);
         CHECK_EQ(f->other_value, (uint32_t)RAD_CHAT_VALUE_JSON);
     }
+    if (const Plugin* p = r.plugin("nemochonk")) {
+        REQUIRE(p->arch_chat_format != nullptr);
+        const RadChatFormat* f = p->arch_chat_format(nullptr);
+        REQUIRE(f != nullptr);
+        CHECK_EQ(std::string(f->reasoning_open), std::string("[THINK]"));
+        CHECK_EQ(std::string(f->reasoning_close), std::string("[/THINK]"));
+        CHECK_EQ(f->reasoning_in_prompt, (uint32_t)RAD_CHAT_THINK_FROM_PROMPT);
+        REQUIRE(f->reasoning_breaks != nullptr && f->n_reasoning_breaks == 1);
+        CHECK_EQ(std::string(f->reasoning_breaks[0]), std::string("[TOOL_CALLS]"));
+        CHECK_EQ(f->args_form, (uint32_t)RAD_CHAT_ARGS_OBJECT);
+        CHECK_EQ(std::string(f->name_prefix), std::string("[TOOL_CALLS]"));
+        CHECK_EQ(std::string(f->name_suffix), std::string("[ARGS]"));
+        REQUIRE(f->n_triggers == 1 && f->triggers != nullptr);
+        CHECK_EQ(std::string(f->triggers[0]), std::string("[TOOL_CALLS]"));
+    }
 }
 
 /* A checkpoint whose quantisation was imported weight by weight (Quark, ParoQuant, GPTQ, NVFP4)

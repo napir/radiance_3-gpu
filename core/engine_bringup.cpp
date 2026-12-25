@@ -4011,10 +4011,12 @@ int Engine::load_vocab() {
         /* With tokenizer_config.json and chat_template.jinja: beside config.json in a model
          * repository, in a diffusers pipeline's processor/ or tokenizer/ folder. */
         const std::string tj = ckpt_->tok_dir() + "/tokenizer.json";
-        if (parse_tokenizer_json(tj.c_str(), vb,
-                                 uses_qwen3_embedding_tokenizer(meta_) ||
-                                 uses_modernbert_tokenizer(meta_)) < 0) {
-            RAD_ERR("%s: no readable tokenizer.json in %s", cfg_.model.c_str(),
+        const std::string tk = ckpt_->tok_dir() + "/tekken.json";
+        const bool use_pp = uses_qwen3_embedding_tokenizer(meta_) ||
+                            uses_modernbert_tokenizer(meta_);
+        if (parse_tokenizer_json(tj.c_str(), vb, use_pp) < 0 &&
+            parse_tekken_json(tk.c_str(), vb) < 0) {
+            RAD_ERR("%s: no readable tokenizer.json or tekken.json in %s", cfg_.model.c_str(),
                     ckpt_->tok_dir().c_str());
             return RAD_E_FORMAT;
         }

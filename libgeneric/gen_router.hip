@@ -170,14 +170,15 @@ template <int OWN>
 __device__ __forceinline__ int router_sigmoid_row_bias(const float* logits, const float (&b)[OWN],
                                                        int* ids, float* weights, long lp, long ip,
                                                        long wp, int r, int ne, int k, int norm,
-                                                       float factor, int lane) {
+                                                       float factor, int lane, int bias_space = 0) {
     float p[OWN];
     uint32_t rk[OWN];
 #pragma unroll
     for (int i = 0; i < OWN; ++i) {
         const int e = lane + 32 * i, s = e < ne ? e : 0;
-        p[i] = 1.0f / (1.0f + expf(-logits[(long)r * lp + s]));
-        rk[i] = e < ne ? router_rank_u32(p[i] + b[i]) : 0u;
+        const float x = logits[(long)r * lp + s];
+        p[i] = 1.0f / (1.0f + expf(-x));
+        rk[i] = e < ne ? router_rank_u32((bias_space == 1 ? x : p[i]) + b[i]) : 0u;
     }
     int mine_e = 0;
     for (int j = 0; j < k; ++j) {
@@ -224,7 +225,7 @@ template <int OWN>
 __device__ __forceinline__ int router_sigmoid_row(const float* logits, const float* bias, int* ids,
                                                   float* weights, long lp, long bp, long ip,
                                                   long wp, int r, int ne, int k, int norm,
-                                                  float factor, int lane) {
+                                                  float factor, int lane, int bias_space = 0) {
     float b[OWN];
 #pragma unroll
     for (int i = 0; i < OWN; ++i) {
@@ -232,7 +233,7 @@ __device__ __forceinline__ int router_sigmoid_row(const float* logits, const flo
         b[i] = bias[(long)s * bp];
     }
     return router_sigmoid_row_bias<OWN>(logits, b, ids, weights, lp, ip, wp, r, ne, k, norm, factor,
-                                        lane);
+                                        lane, bias_space);
 }
 
 template <int OWN>
@@ -321,12 +322,12 @@ template <int OWN, class CH = GenUnchained>
 __global__ void __launch_bounds__(128)
     router_sigmoid_wave_kernel(const float* logits, const float* bias, int* ids, float* weights,
                                long lp, long bp, long ip, long wp, int m, int ne, int k, int norm,
-                               float factor) {
+                               float factor, int bias_space) {
     if (CH::on) gen_chain_wait();
     const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (r < m)
         (void)router_sigmoid_row<OWN>(logits, bias, ids, weights, lp, bp, ip, wp, r, ne, k, norm,
-                                      factor, lane);
+                                      factor, lane, bias_space);
     if (CH::on) gen_chain_done();
 }
 
@@ -670,6 +671,8 @@ extern "C" int gen_rad_router_sigmoid_topk(const RadArgs* a, RadStream stream) {
         bias.stride[0] < 1)
         return RAD_E_SHAPE;
     const int norm = (int)(gen_geti_or(a, "norm", 0) != 0);
+    const int bias_space = (int)gen_geti_or(a, "bias_space", 0);
+    if (bias_space != 0 && bias_space != 1) return RAD_E_SHAPE;
     const bool chain = gen_geti_or(a, "chain", 0) != 0;
     const dim3 grid((unsigned)((lg.shape[0] + 3) / 4));
     if (ne <= 9 * 32)
@@ -679,14 +682,14 @@ extern "C" int gen_rad_router_sigmoid_topk(const RadArgs* a, RadStream stream) {
                         grid, dim3(128), 0,
                         (const float*)lg.data, (const float*)bias.data, (int*)ids.data,
                         (float*)w.data, lg.stride[0], bias.stride[0], ids.stride[0], w.stride[0],
-                        (int)lg.shape[0], (int)ne, (int)k, norm, factor);
+                        (int)lg.shape[0], (int)ne, (int)k, norm, factor, bias_space);
     return GEN_EMIT(stream,
                     (chain ? router_sigmoid_wave_kernel<16, r4dchain>
                            : router_sigmoid_wave_kernel<16, GenUnchained>),
                     grid, dim3(128), 0,
                     (const float*)lg.data, (const float*)bias.data, (int*)ids.data, (float*)w.data,
                     lg.stride[0], bias.stride[0], ids.stride[0], w.stride[0], (int)lg.shape[0],
-                    (int)ne, (int)k, norm, factor);
+                    (int)ne, (int)k, norm, factor, bias_space);
 }
 
 extern "C" int gen_rad_router_sigmoid_group_topk(const RadArgs* a, RadStream stream) {

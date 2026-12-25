@@ -160,7 +160,7 @@ static inline int fill_paged_row(const RadArgs* a, R2dArgs* r, int expect_head_d
 
     /* Set by the caller from the tuned `splits`; 0 means libr2d's own split law. */
     r->splits = 0;
-    r->chain = r2d_geti_or(a, "chain", 0) != 0 ? 1 : 0;
+    r->chain = (r2d_geti_or(a, "chain", 0) != 0 && r->total_q <= 64) ? 1 : 0;
     return RAD_OK;
 }
 

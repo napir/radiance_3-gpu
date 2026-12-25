@@ -68,8 +68,10 @@ bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* 
 /* ------------------------------------------------------------------ fence policy
  *
  * Extra fence scope for the next dispatch on this thread, beyond the agent scope every kernel
- * gets. Set by the backend around its own blits; cleared by the dispatch that consumes it. */
-enum : uint8_t { kFenceAcquireSystem = 1, kFenceReleaseSystem = 2 };
+ * gets. Set by the backend around its own blits or by plugins via rad_aql_set_next_fence; cleared
+ * by the dispatch that consumes it. `kFenceOverridePeer` suppresses `t_peer`'s forced system-scope
+ * acquire/release bits so a collective launch can specify its exact per-sub-kernel fence scope. */
+enum : uint8_t { kFenceAcquireSystem = 1, kFenceReleaseSystem = 2, kFenceOverridePeer = 4 };
 
 /* ------------------------------------------------------------------ test hooks */
 
@@ -132,7 +134,8 @@ struct RadCopyRange;
 extern "C" {
 /* `link`: either side is pinned host memory, so use one narrow workgroup instead of a full grid
  * (see aql_blit.hip). */
-int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, void* stream, bool link = false);
+int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, void* stream, bool link = false,
+                      bool rel_sys = false);
 int rad_aql_blit_copy2d(void* dst, uint64_t dpitch, const void* src, uint64_t spitch,
                         uint64_t width, uint64_t height, void* stream);
 int rad_aql_blit_fill(void* dst, int value, uint64_t bytes, void* stream);

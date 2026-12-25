@@ -19,8 +19,8 @@
  * block mapping, bio), serialising a call's cold rows, and it keeps a 4 KiB page per 160-byte row
  * (pages average ~1 useful row out of 25). So RowCache (below) holds rows, shared by every
  * gathering thread, and a miss is an O_DIRECT read of the aligned span holding the row (~2 us to
- * submit, 512 bytes instead of 4096). With eight varied sequences a 2^19-row cache (80 MiB)
- * misses 51.0% of rows against 50.6% for an unbounded one.
+ * submit, 512 bytes instead of 4096). RowCache holds 2^21 rows (~320 MiB data + 16 MiB set words
+ * at 160 B/row; originally tuned at 2^19 / 80 MiB where miss rate was 51.0% vs 50.6% unbounded).
  *
  * Each miss is read once. Every rank gathers every row. A thread claims a missing row by marking
  * its slot LOADING, reads it and publishes it READY; others wait instead of re-reading. Ranks start
@@ -94,8 +94,8 @@ static inline uint32_t rad_stx_dio_offset_align(const struct statx& sx) { return
 
 namespace {
 
-/* Prefetch distance, in rows, for cache lookups and decodes. Rows are scattered over an 80 MiB
- * cache and the set words over 4 MiB, so each is an L3 or DRAM miss. */
+/* Prefetch distance, in rows, for cache lookups and decodes. Rows are scattered over a 320 MiB
+ * cache and the set words over 16 MiB (at 160 B/row), so each is an L3 or DRAM miss. */
 constexpr long long kPrefetchRows = 8;
 
 /* One read of a row's aligned span: row m of the call, its key, and its cache slot (-1: decoded
@@ -256,7 +256,7 @@ long long direct_granule(int fd, const uint8_t* map_lo, long long map_off, const
  * committed only as slots fill. */
 struct RowCache {
     static constexpr int      kWays = 8;
-    static constexpr uint64_t kRows = 1ull << 19;
+    static constexpr uint64_t kRows = 1ull << 21;
     enum : uint64_t { EMPTY = 0, LOADING = 1, READY = 2 };
 
     long long              n        = 0;
@@ -314,7 +314,8 @@ struct RowCache {
                 if (x != EMPTY && (x >> 10) == key) {
                     *slot = (int64_t)(s0 + w);
                     if ((x & 3) == READY) {
-                        ref[s0 + w].store(1, std::memory_order_relaxed);
+                        if (!ref[s0 + w].load(std::memory_order_relaxed))
+                            ref[s0 + w].store(1, std::memory_order_relaxed);
                         return HIT;
                     }
                     return ((x >> 2) & 255) == me ? MINE : THEIRS;
@@ -938,10 +939,10 @@ int stream_read_and_publish_one(const TableFile& tf, RowCache& rc, ReadRing& rr,
     return status;
 }
 
-/* Non-blocking 4-worker helper pool so TP4 prefill gathers drive 8 parallel io_uring rings (4 rank
- * threads + 4 helpers) without ever blocking or deadlocking if all helpers are busy. */
+/* Non-blocking 8-worker helper pool so TP4 prefill gathers drive up to 12 parallel io_uring rings
+ * (4 rank threads + 8 helpers) without ever blocking or deadlocking if all helpers are busy. */
 struct PrefillIoPool {
-    static constexpr int kWorkers = 4;
+    static constexpr int kWorkers = 8;
     struct Completion {
         std::mutex              mu;
         std::condition_variable cv;
@@ -1012,6 +1013,71 @@ struct PrefillIoPool {
 
 inline PrefillIoPool& prefill_io_pool() {
     static PrefillIoPool* const p = new PrefillIoPool();
+    return *p;
+}
+
+/* Non-blocking 4-worker helper pool for parallelising large RowDecode batches (1 helper per rank
+ * alongside the 4 rank threads = 8 decode threads on 12C/24T). */
+struct DecodePool {
+    static constexpr int kWorkers = 4;
+    struct Completion {
+        std::mutex              mu;
+        std::condition_variable cv;
+        bool                    done = false;
+    };
+    struct Work {
+        avx::RowDecode         decode = nullptr;
+        const uint8_t* const*  src    = nullptr;
+        uint16_t* const*       dst    = nullptr;
+        const int64_t*         dm     = nullptr;
+        int64_t                count  = 0;
+        int64_t                ne     = 0;
+        const avx::DecodeTab*  lut    = nullptr;
+        Completion*            comp   = nullptr;
+    };
+    std::mutex              mu;
+    std::condition_variable cv;
+    std::deque<Work>        q;
+    int                     idle = 0;
+
+    DecodePool() {
+        for (int t = 0; t < kWorkers; ++t) std::thread([this] { run(); }).detach();
+    }
+    bool try_submit(const Work& w) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (idle <= 0) return false;
+        --idle;
+        q.push_back(w);
+        cv.notify_one();
+        return true;
+    }
+    void run() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            ++idle;
+        }
+        for (;;) {
+            Work w;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return !q.empty(); });
+                w = q.front();
+                q.pop_front();
+            }
+            w.decode(w.src, w.dst, w.dm, w.count, w.ne, w.lut);
+            {
+                std::lock_guard<std::mutex> clk(w.comp->mu);
+                w.comp->done = true;
+                w.comp->cv.notify_one();
+            }
+            std::lock_guard<std::mutex> lk(mu);
+            ++idle;
+        }
+    }
+};
+
+inline DecodePool& decode_pool() {
+    static DecodePool* const p = new DecodePool();
     return *p;
 }
 
@@ -1170,7 +1236,8 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
         const RowCache::Found f = rc.lookup(key, &s);
         g.slot[m] = s;
         if (f == RowCache::HIT) {
-            rc.ref[s].store(1, std::memory_order_relaxed);
+            if (!rc.ref[s].load(std::memory_order_relaxed))
+                rc.ref[s].store(1, std::memory_order_relaxed);
             hit(m, s, key);
         } else if (f == RowCache::THEIRS && theirs_waits(s)) {
             g.waits.push_back(m);
@@ -1350,8 +1417,20 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
         g.dm.push_back(m);
         g.dw.push_back(w1);
     }
-    if (!g.src.empty())
-        decode(g.src.data(), g.dst.data(), g.dm.data(), (int64_t)g.src.size(), ne, lut);
+    if (!g.src.empty()) {
+        const int64_t cnt = (int64_t)g.src.size();
+        const int64_t half = cnt / 2;
+        DecodePool::Completion comp;
+        if (cnt >= 16384 &&
+            decode_pool().try_submit({decode, g.src.data() + half, g.dst.data() + half,
+                                      g.dm.data() + half, cnt - half, ne, lut, &comp})) {
+            decode(g.src.data(), g.dst.data(), g.dm.data(), half, ne, lut);
+            std::unique_lock<std::mutex> clk(comp.mu);
+            comp.cv.wait(clk, [&] { return comp.done; });
+        } else {
+            decode(g.src.data(), g.dst.data(), g.dm.data(), cnt, ne, lut);
+        }
+    }
     std::atomic_thread_fence(std::memory_order_acquire);
     for (size_t i = 0; i < g.dm.size(); ++i)
         if (rc.word[g.slot[g.dm[i]]].load(std::memory_order_relaxed) != g.dw[i])
@@ -1396,9 +1475,9 @@ constexpr long long kAheadRows = (long long)(RowCache::kRows / 4);
  * wait on, so it stays short. */
 constexpr size_t kJobRows = 8192;
 
-/* Reads the reader has in the drive at once. A drive serves a batch in arrival order, so this is
- * the most a decode step's reads can find ahead of them; 128 still keeps an NVMe queue busy. */
-constexpr size_t kReaderBatch = 128;
+/* Reads each reader thread has in the drive at once (4 AheadReader threads => up to 1024 queued
+ * ahead of a decode step). */
+constexpr size_t kReaderBatch = 256;
 
 /* The reader's claimed rows `reads[0, total)` (each with a slot), with at most `depth` in the drive
  * at once, a new read submitted as each completes, and each row published READY as it lands:
@@ -1689,7 +1768,7 @@ void ahead_drop_file(const OpenFile* f) {
 AheadReader* ahead_reader() {
     static AheadReader* const r = [] {
         AheadReader* a = new AheadReader();
-        for (int t = 0; t < 2; ++t) std::thread([a] { a->run(); }).detach();
+        for (int t = 0; t < 4; ++t) std::thread([a] { a->run(); }).detach();
         g_reader.store(a, std::memory_order_release);
         return a;
     }();
@@ -1916,6 +1995,7 @@ extern "C" int avx_init_ngram(const RadParam* p, int n_p, int rank, int world_si
         });
     } else {
         (void)prefill_io_pool();
+        (void)decode_pool();
     }
     if (out) {
         *out = new (std::nothrow) NgramInst();

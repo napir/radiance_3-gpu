@@ -138,6 +138,9 @@ struct PleLayer {
     /* The hash, issued at the top of the step; the rest at the layer (see ids()). */
     void ids(RadCtx* c_, const RadBatch* batch) const;
     void step(RadCtx* c_, const RadBatch* batch) const;
+    void step_sp(RadCtx* c_, const RadBatch* batch, int64_t rp0, int64_t sr0,
+                 int64_t rp1, int64_t sr1, const int32_t* cu0_d, const int32_t* cu1_d,
+                 const int32_t* cuh_d, const int32_t* zero_d) const;
     /* On a draft head's pass: the ids of each sequence's newest token, first in the pass, and
      * the fetch of their rows, last in it (see hint_ids()). */
     void hint_ids(RadCtx* c_, const RadBatch* batch) const;
@@ -625,6 +628,106 @@ inline void PleLayer::step(RadCtx* c_, const RadBatch* batch) const {
 
     /* M is T rows of `n`, not the element count, matching the declared band 1..max_tok. */
     RAD_ISSUE_N(c_, op_add, T, brows(w.h, T), brows(b_out, T), brows(w.h, T));
+}
+
+inline void PleLayer::step_sp(RadCtx* c_, const RadBatch* batch, int64_t rp0, int64_t sr0,
+                              int64_t rp1, int64_t sr1, const int32_t* cu0_d,
+                              const int32_t* cu1_d, const int32_t* cuh_d,
+                              const int32_t* zero_d) const {
+    const int64_t T = batch->n_tok;
+    const int64_t H = c.hist();
+    if (batch->n_seq != 1 || batch->n_tok_decode != 0 || H <= 0 || sr0 < H || rp1 < H || T < H) {
+        step(c_, batch);
+        return;
+    }
+    const int64_t sr1v = (rp1 < T) ? (sr1 < (T - rp1) ? sr1 : (T - rp1)) : 0;
+    const int64_t ck = batch->ckpt_cut;
+    const bool has_ck = (ck > 0 && ck < T && batch->ckpt_cu != nullptr);
+    if (has_ck && ck < H) {
+        step(c_, batch);
+        return;
+    }
+
+    struct Span {
+        int64_t src_start;
+        int64_t len;
+        int64_t add_skip;
+        int64_t add_dst;
+        int64_t add_n;
+        bool use_ctx;
+        bool do_snap;
+        const int32_t* cu_d;
+        int64_t buf_off;
+    };
+    Span sp[4]{};
+    int nsp = 0;
+
+    if (g.rank == 0) {
+        sp[nsp++] = { 0, sr0, 0, 0, sr0, true, false, cu0_d, 0 };
+    } else {
+        sp[nsp++] = { rp0 - H, sr0 + H, H, rp0, sr0, false, false, cu0_d, 0 };
+    }
+    if (sr1v > 0) {
+        sp[nsp++] = { rp1 - H, sr1v + H, H, rp1, sr1v, false, false, cu1_d, 0 };
+    }
+    if (has_ck) {
+        sp[nsp++] = { ck - H, H, 0, 0, 0, false, true, cuh_d, 0 };
+    }
+    sp[nsp++] = { T - H, H, 0, 0, 0, false, false, cuh_d, 0 };
+
+    int64_t total = 0;
+    for (int i = 0; i < nsp; ++i) {
+        sp[i].buf_off = total;
+        total += sp[i].len;
+    }
+    if (total <= 0 || total > g.max_tok) {
+        step(c_, batch);
+        return;
+    }
+
+    const int64_t A = ahead_rows(batch);
+    for (int i = 0; i < nsp; ++i) {
+        RAD_ISSUE_N(c_, op_gather, sp[i].len * c.heads,
+                    brow_slice(b_ids, sp[i].src_start, sp[i].len, c.heads),
+                    RAD_W(w_table), table_bf16 ? RAD_NONE : RAD_W(w_scale),
+                    brow_slice(b_emb, sp[i].buf_off, sp[i].len, c.embed_dim),
+                    (i == 0 && A > 0) ? brow_slice(b_ids, T, A, c.heads) : RAD_NONE);
+    }
+
+    RAD_ISSUE_N(c_, op_embd, total, brows(b_emb, total), brows(b_embd, total));
+    key.step(c_, a_embd, b_k, total, 0, total);
+    value.step(c_, a_fed, b_v, total, 0, total);
+
+    const int64_t HN = hn();
+    const RadKVGroupBatch* cv = kv_batch(batch, kv_conv);
+    const int32_t* cv_idx = cv ? cv->state_index : nullptr;
+    for (int i = 0; i < nsp; ++i) {
+        RAD_ISSUE_N(c_, op_gate, sp[i].len,
+                    brow_slice(b_k, sp[i].buf_off, sp[i].len, HN),
+                    brow_slice(w.h, sp[i].src_start, sp[i].len, HN),
+                    brow_slice(b_v, sp[i].buf_off, sp[i].len, g.n_embd),
+                    RAD_W(w_nk), RAD_W(w_nq), RAD_W(w_nc),
+                    brow_slice(b_gv, sp[i].buf_off, sp[i].len, HN),
+                    brow_slice(b_gvn, sp[i].buf_off, sp[i].len, HN));
+        RAD_ISSUE_N(c_, op_conv, sp[i].len,
+                    brow_slice(b_gvn, sp[i].buf_off, sp[i].len, HN),
+                    RAD_W(w_conv), kv_cache(kv_conv, layer_),
+                    praw(sp[i].cu_d, RAD_I32, 2),
+                    brow_slice(b_gv, sp[i].buf_off, sp[i].len, HN),
+                    praw(cv_idx, RAD_I32, 1),
+                    praw(sp[i].use_ctx ? batch->ctx_lens : zero_d, RAD_I32, 1),
+                    RAD_NONE,
+                    brow_slice(b_out, sp[i].buf_off, sp[i].len, HN));
+        if (sp[i].do_snap)
+            rad_ckpt_snap(c_, kv_conv, layer_);
+    }
+    for (int i = 0; i < nsp; ++i) {
+        if (sp[i].add_n > 0)
+            RAD_ISSUE_N(c_, op_add, sp[i].add_n,
+                        brow_slice(w.h, sp[i].add_dst, sp[i].add_n, HN),
+                        brow_slice(b_out, sp[i].buf_off + sp[i].add_skip, sp[i].add_n, HN),
+                        brow_slice(w.h, sp[i].add_dst, sp[i].add_n, HN));
+    }
 }
 
 }  /* namespace arch */

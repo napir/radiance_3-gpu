@@ -140,6 +140,18 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_propose_row(const RadMtpCoupleP
             s.count = 0;
             for (int i = 0; i < 8; ++i) { s.ids[i] = -1; s.q[i] = 0; }
         }
+    } else {
+        /* Greedy row: keep idx[0] untouched and record top-8 Q at T=1 with status=2 so
+         * adaptive depth can read head confidence without enabling stochastic coupling. */
+        const float* val = c.val + row * c.ld_val;
+        if (s.draw.card == c.card[row] &&
+            rad_mtp_couple_build_q(idx, val, c.vocab, &s)) {
+            s.status = 2;
+        } else {
+            s.status = 0;
+            s.count = 0;
+            for (int i = 0; i < 8; ++i) { s.ids[i] = -1; s.q[i] = 0; }
+        }
     }
     *reinterpret_cast<RadMtpCoupleState*>(c.state + (c.round - 1) * c.st_round + row * c.st_row) = s;
     if (c.tokens) c.tokens[row * c.ld_tok] = s.x;

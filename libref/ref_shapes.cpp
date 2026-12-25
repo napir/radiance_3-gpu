@@ -2212,7 +2212,14 @@ static int moe_gemm_q_classes(const RadParam* p, int n_p, int operand, const cha
     cls(0);
     o.idx_u({ M * k }, M * k).t_idx({ ne + 1 }, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX);
     for (int q = 1; q < ncls; ++q) cls(q);
-    return o.t(D, { M * k, N }).skip().finish(op, operand, out);
+    const int64_t col_off = GD("col_off", 0);
+    const int64_t col_n = GD("col_n", 0);
+    if (col_off < 0 || col_n < 0 || (col_n == 0 && col_off != 0) ||
+        (col_n > 0 && (col_n > N || col_off > N - col_n)))
+        return RAD_E_UNSUPPORTED;
+    if (col_n > 0 && (ncls != 4 || GD("parts", 1) != 1)) return RAD_E_UNSUPPORTED;
+    const int64_t N_out = col_n > 0 ? col_n : N;
+    return o.t(D, { M * k, N_out }).skip().finish(op, operand, out);
 }
 
 SHAPE_FN(moe_gemm_q) {
@@ -2293,9 +2300,15 @@ SHAPE_FN(moe_gemm_w4a4) { return moe_gemm_w4_shape(p, n_p, operand, (uint32_t)RA
 SHAPE_FN(moe_gather) {
     const int64_t M = G("M"), n = G("n"), k = G("top_k");
     if (M <= 0 || n <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t col_off = GD("col_off", 0);
+    const int64_t col_n = GD("col_n", 0);
+    if (col_off < 0 || col_n < 0 || (col_n == 0 && col_off != 0) ||
+        (col_n > 0 && (col_n > n || col_off > n - col_n)))
+        return RAD_E_UNSUPPORTED;
+    const int64_t ye_n = col_n > 0 ? col_n : n;
     const uint32_t D = act_dt(p, n_p);
     Opd o;
-    o.t(D, { M * k, n }).t(D, { M, k });
+    o.t(D, { M * k, ye_n }).t(D, { M, k });
     /* Distinct although read-side: gather rebuilds the inverse permutation, so a repeat would let
      * two rows claim one (token, slot) with an implementation-defined winner. A full permutation of
      * [0, M*top_k), as moe_scatter produces. */
@@ -2649,6 +2662,32 @@ SHAPE_FN(all_gather) {
     if (numel <= 0 || W <= 0) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     return Opd().t(D, { numel }).t(D, { numel * W }).finish("all_gather", operand, out);
+}
+
+SHAPE_FN(ar_reduce_scatter) {
+    const int64_t numel = G("numel"), W = GD("world_size", 1);
+    if (numel <= 0 || W <= 0 || (numel % W) != 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { numel }).t(D, { numel / W }).finish("ar_reduce_scatter", operand, out);
+}
+
+SHAPE_FN(all_gather_pack) {
+    const int64_t nseg = GD("n_seg", 1), W = GD("world_size", 1), numel = G("numel");
+    if (nseg < 1 || nseg > 6 || W <= 0 || numel <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    for (int i = 0; i < 6; ++i) {
+        if (i >= nseg) { o.skip(2); continue; }
+        char nk[8] = { 'n', (char)('0' + i), 0 };
+        char dk[8] = { 'd', (char)('0' + i), 0 };
+        const int64_t ni = GD(nk, numel);
+        if (ni <= 0) return RAD_E_UNSUPPORTED;
+        const char* ds = rad_param_gets(p, n_p, dk, nullptr);
+        uint32_t dt = ds ? rad_dtype_parse(ds) : D;
+        if (dt == 0) return RAD_E_UNSUPPORTED;
+        o.t(dt, { ni }).t(dt, { ni * W });
+    }
+    return o.finish("all_gather_pack", operand, out);
 }
 
 /* ================================================================== vocabulary edges */
@@ -4448,4 +4487,94 @@ int ref_swiglu_clamped_had_quant_i8g_shape(const RadParam* p, int n_p, int opera
     o.t((uint32_t)RAD_F32, { M, ng });      /* scale (amax / 127) */
     o.t((uint32_t)RAD_BF16, { M, n });      /* out_bf16 -- what the codes were taken over */
     return o.finish("swiglu_clamped_had_quant_i8g", operand, out);
+}
+
+/* -------------------------------------------------------------------------- NemoChonk ops */
+
+SHAPE_FN(clamped_relu2) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n");
+    if (M < 1 || n < 1) return RAD_E_UNSUPPORTED;
+    return Opd().t(D, { M, n }).t(D, { M, n }).finish("clamped_relu2", operand, out);
+}
+
+SHAPE_FN(gdp_conv_step) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), C = G("channels"), W = gi(p, n_p, "width", 4),
+                  S = gi(p, n_p, "seqs", 1);
+    if (M < 1 || C < 1 || W < 2 || W > 16 || S < 1) return RAD_E_UNSUPPORTED;
+    const int64_t slots = S + 1;
+    return Opd().t(D, { M, C }).t(D, { C, W }).t(D, { slots, C, W - 1 })
+        .t_idx({ S + 1 }, M, -1, (uint32_t)RAD_OPD_F_IDX_CU)
+        .idx_u({ S }, slots).idx({ M }, M).t(D, { M, C })
+        .finish("gdp_conv_step", operand, out);
+}
+
+SHAPE_FN(gdp_recurrence) {
+    const char* form = gs(p, n_p, "state_form");
+    if (form && !std::strcmp(form, "anchor")) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), H = G("n_heads"), dk = G("k_dim"), dv = G("v_dim"),
+                  nh = gi(p, n_p, "num_householder", 3), S = gi(p, n_p, "seqs", 1);
+    if (M < 1 || H < 1 || dk < 1 || dv < 1 || nh < 1 || nh > 8 || S < 1) return RAD_E_UNSUPPORTED;
+    const int64_t slots = S + 1;
+    return Opd().t(D, { M, H * dk }).t(D, { M, H * nh * dk }).t(D, { M, H * nh * dv })
+        .t(D, { M, H }).t(D, { M, H * nh }).f32({ H }).f32({ H })
+        .f32({ slots, H, dv, dk })
+        .t_idx({ S + 1 }, M, -1, (uint32_t)RAD_OPD_F_IDX_CU)
+        .idx_u({ S }, slots).idx({ M }, M).t(D, { M, H * dv }).idx_c({ S }, 1)
+        .finish("gdp_recurrence", operand, out);
+}
+
+SHAPE_FN(gdp_rmsnorm_gated) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), H = G("n_heads"), hd = G("head_dim");
+    if (M < 1 || H < 1 || hd < 1) return RAD_E_UNSUPPORTED;
+    return Opd().t(D, { M, H * hd }).t(D, { M, H * hd }).f32({ H * hd })
+        .t(D, { M, H * hd }).finish("gdp_rmsnorm_gated", operand, out);
+}
+
+SHAPE_FN(quant_fp8_pow2) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n");
+    if (M < 1 || n < 1) return RAD_E_UNSUPPORTED;
+    return Opd().t(D, { M, n }).fp8({ M, n }).f32({ M, 1 })
+        .finish("quant_fp8_pow2", operand, out);
+}
+
+SHAPE_FN(sparse_mqa_attn) {
+    const uint32_t D = act_dt(p, n_p);
+    const char* kv_s = gs(p, n_p, "kv_dtype");
+    const uint32_t KV = (kv_s && *kv_s) ? dt_parse(kv_s) : D;
+    const int64_t M = G("M"), H = G("n_head"), hd = G("head_dim"),
+                  max_sel = G("max_sel"), bs = G("block_size");
+    if (KV == (uint32_t)RAD_DT_INVALID || M < 1 || H < 1 || hd < 1 || max_sel < 1 || bs < 1)
+        return RAD_E_UNSUPPORTED;
+    const int64_t pages = std::max<int64_t>(2, (max_sel + bs - 1) / bs + 1);
+    return Opd().t(D, { M, H * hd }).t(KV, { pages, 1, bs, 2 * hd })
+        .idx({ M, max_sel }, pages * bs).idx_c({ M }, max_sel).t(D, { M, H * hd })
+        .finish("sparse_mqa_attn", operand, out);
+}
+
+SHAPE_FN(wide_res_init) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), S = gi(p, n_p, "streams", 3);
+    if (M < 1 || n < 1 || S < 1 || S > 8) return RAD_E_UNSUPPORTED;
+    return Opd().t(D, { M, n }).f32({ M, S * n }).finish("wide_res_init", operand, out);
+}
+
+SHAPE_FN(wide_res_read_rmsnorm) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), S = gi(p, n_p, "streams", 3);
+    if (M < 1 || n < 1 || S < 1 || S > 8) return RAD_E_UNSUPPORTED;
+    return Opd().f32({ M, S * n }).f32({ S }).f32({ n }).t(D, { M, n })
+        .finish("wide_res_read_rmsnorm", operand, out);
+}
+
+SHAPE_FN(wide_res_write) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), S = gi(p, n_p, "streams", 3);
+    if (M < 1 || n < 1 || S < 1 || S > 8) return RAD_E_UNSUPPORTED;
+    return Opd().f32({ M, S * n }).t(D, { M, n }).f32({ S }).f32({ S })
+        .finish("wide_res_write", operand, out);
 }

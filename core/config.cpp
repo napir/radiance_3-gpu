@@ -902,7 +902,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::prefix_cache_mib, 0, INT32_MAX, "0 (off)"),
         opt_int_z("--vision-cache-mib", "N",
                 "reuse encoded BF16 image embeddings across requests in up to N MiB\n"
-                "                                    of additional host RAM (requires prefix caching). 0 is off",
+                "                                    of additional host RAM. 0 is off",
                 &Config::vision_cache_mib, 0, 8192, "0 (off)"),
         opt_int_s("--prefix-cache-ttl", "S",
                 "seconds a cached conversation no request uses is kept, in VRAM\n"
@@ -1172,7 +1172,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::spec_ngram, 0, 64, "0 (off)"),
         opt_int("--spec-ngram-min", "N", "shortest pattern prompt lookup matches (default 2)",
                 &Config::spec_ngram_min, 1, 15),
-        opt_int("--spec-ngram-max", "N", "longest pattern prompt lookup matches, tried first\n(default 4, at most 15)",
+        opt_int("--spec-ngram-max", "N", "longest pattern prompt lookup matches, tried first\n(default 12, at most 15)",
                 &Config::spec_ngram_max, 1, 15),
         opt_custom("--draft-window", "MODE", kDraftWindowHelp.c_str(),
                 [](const char*, const char* v, Config* c, ParseCtx*) {

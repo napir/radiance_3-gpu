@@ -546,7 +546,7 @@ extern "C" int r2d_rad_gemm_bf16_m64(const RadArgs* a, RadStream s) {
     const bool chain = r2d_geti_or(a, "chain", 0) != 0;
     if (chain && r2d_bf16_gemm_chunk_rows_lda(g.M, g.N, g.K, g.lda, c.mb * 16, c.wv * 16) < g.M)
       return R2D_NO(RAD_E_SHAPE);
-    if (g.M >= 17 && g.M <= 64 && !chain && g.N >= 128 && (g.K % 64) == 0 &&
+    if (g.M >= 17 && g.M <= 64 && !chain && g.N >= 64 && (g.K % 64) == 0 &&
         r2d_geti_or(a, "mb", 0) <= 0 && r2d_geti_or(a, "sk", 0) <= 0 &&
         r2d_geti_or(a, "wv", 0) <= 0 && r2d_geti_or(a, "npw", 0) <= 0 &&
         r2d_geti_or(a, "nt", 0) <= 0) {

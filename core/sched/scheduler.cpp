@@ -890,9 +890,16 @@ static server::Finish finish_of(ReqState st, const std::string& reason) {
  * the idle tiers hold a copy of. */
 int64_t Scheduler::reset_prefix_cache() {
     std::lock_guard<std::mutex> lk(mu_);
+    const int64_t vision_dropped = (int64_t)vision_rows_.size();
     vision_rows_.clear();
     vision_bytes_ = 0;
-    if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
+    if (!pc_ || !cfg_.prefix_cache) {
+        if (vision_cache_enabled()) {
+            RAD_INFO("vision cache: reset, %lld entries dropped", (long long)vision_dropped);
+            return vision_dropped;
+        }
+        return RAD_E_UNSUPPORTED;
+    }
     const int64_t dropped = pc_->reset();
     RAD_INFO("prefix cache: reset, %lld entries dropped", (long long)dropped);
     return dropped;
@@ -901,9 +908,11 @@ int64_t Scheduler::reset_prefix_cache() {
 int64_t Scheduler::drop_vram_prefix_cache() {
     std::lock_guard<std::mutex> lk(mu_);
     /* Parking returns the optional image cache's host budget too. */
+    const int64_t vision_dropped = (int64_t)vision_rows_.size();
     vision_rows_.clear();
     vision_bytes_ = 0;
-    if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
+    if (!pc_ || !cfg_.prefix_cache)
+        return vision_cache_enabled() ? vision_dropped : (int64_t)RAD_E_UNSUPPORTED;
     const int64_t dropped = pc_->drop_vram();
     const int64_t kept = pc_->entry_count();
     if (kept > 0)
@@ -1145,6 +1154,7 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
                                    return !ip || ip->cancelled.load(std::memory_order_acquire);
                                }),
                 enc_want_.end());
+        if (!enc_inflight_.empty()) reconcile_inflight_vision_locked();
     }
     if (st == ReqState::Finished && !s.req->embed && !running_.empty()) finished_beside_ = true;
     s.n_draft = 0;
@@ -1475,6 +1485,19 @@ void Scheduler::shutdown(const char* reason, int status) {
     for (auto& ip : enc_want_)
         if (ip) ip->cancelled.store(true, std::memory_order_release);
     enc_want_.clear();
+    for (auto& g : enc_inflight_) {
+        if (g.leader) {
+            g.leader->cancelled.store(true, std::memory_order_release);
+            g.leader->queued = false;
+        }
+        for (auto& f : g.followers) {
+            if (f) {
+                f->cancelled.store(true, std::memory_order_release);
+                f->queued = false;
+            }
+        }
+    }
+    enc_inflight_.clear();
     sweep_deferred();
 }
 
@@ -3635,7 +3658,7 @@ void Scheduler::expire_vision_locked() {
  * outside mu_. A reset or eviction during comparison turns this into a normal decode. */
 std::shared_ptr<mm::Item> Scheduler::find_image(const std::vector<uint8_t>& bytes, size_t hash,
                                                 int64_t max_pixels, int32_t image_tokens) {
-    if (cfg_.vision_cache_mib <= 0 || !cfg_.prefix_cache) return {};
+    if (!vision_cache_enabled()) return {};
     std::unique_lock<std::mutex> lock(mu_);
     expire_vision_locked();
     /* Collect every metadata match, not only the first: a hash collision with different bytes
@@ -3672,41 +3695,58 @@ std::shared_ptr<mm::Item> Scheduler::find_image(const std::vector<uint8_t>& byte
     return {};
 }
 
-/* Reuse complete single-grid BF16 image embeddings across requests (both untyped VisionTower
- * grids such as Qwen-VL / Gemma 4 / Pixtral and typed spans such as DeepSeek-V4.1). Share only
- * the immutable BF16 row buffer, never the mm::Item itself (cancellation and queue state belong
- * to each request). */
-void Scheduler::reuse_vision(mm::Item& it, bool alias_only) {
+static bool same_vision_span(const mm::Item& a, const mm::Item& b) {
+    return a.key_hi == b.key_hi && a.key_lo == b.key_lo &&
+           a.n_rows() == b.n_rows() && a.grid_h == b.grid_h && a.grid_w == b.grid_w &&
+           a.rows_h == b.rows_h && a.rows_w == b.rows_w &&
+           a.seg_rows == b.seg_rows && a.seg_prefix == b.seg_prefix &&
+           a.rope_1d == b.rope_1d && a.patch_raster == b.patch_raster &&
+           a.prefix_at_origin == b.prefix_at_origin && a.types == b.types &&
+           a.expand == b.expand && a.seg_at == b.seg_at &&
+           a.row_tokens == b.row_tokens;
+}
+
+bool Scheduler::vision_item_eligible(const mm::Item& it) const {
     const auto& enc = prog_->encoder;
-    if (it.kind != mm::Kind::Image || it.n_seg != 1 || !it.segments.empty() ||
-        (!it.types.empty() && it.types.size() != it.expand.size()) ||
-        !(it.key_hi || it.key_lo) || enc.n_aux != 0 || enc.n_embd <= 0 ||
-        it.cancelled.load(std::memory_order_acquire))
-        return;
+    return it.kind == mm::Kind::Image && it.n_seg == 1 && it.segments.empty() &&
+           (it.types.empty() || it.types.size() == it.expand.size()) &&
+           (it.key_hi || it.key_lo) && enc.n_aux == 0 && enc.n_embd > 0 &&
+           it.n_rows() > 0 && !it.cancelled.load(std::memory_order_acquire);
+}
+
+bool Scheduler::vision_item_fits_cache(const mm::Item& it, size_t* n_elems) const {
+    const auto& enc = prog_->encoder;
     const int64_t n_rows = it.n_rows();
-    if (n_rows <= 0) return;
+    if (n_rows <= 0 || enc.n_embd <= 0) return false;
     const size_t cap = (size_t)cfg_.vision_cache_mib << 20;
     const size_t meta_vecs = it.expand.size() + it.seg_at.size() + it.row_tokens.size();
     const size_t fixed = sizeof(VisionEntry) + sizeof(mm::Item);
     if (fixed >= cap || it.types.size() >= cap - fixed ||
         meta_vecs > (cap - fixed - it.types.size()) / sizeof(int32_t))
-        return;
+        return false;
     const size_t overhead = fixed + it.types.size() + meta_vecs * sizeof(int32_t);
     const size_t max_elems = (cap - overhead) / sizeof(uint16_t);
-    if ((uint64_t)n_rows > max_elems / (uint64_t)enc.n_embd) return;
-    const size_t n = (size_t)n_rows * (size_t)enc.n_embd;
+    if ((uint64_t)n_rows > max_elems / (uint64_t)enc.n_embd) return false;
+    if (n_elems) *n_elems = (size_t)n_rows * (size_t)enc.n_embd;
+    return true;
+}
+
+/* Reuse complete single-grid BF16 image embeddings across requests (both untyped VisionTower
+ * grids such as Qwen-VL / Gemma 4 / Pixtral and typed spans such as DeepSeek-V4.1). Share only
+ * the immutable BF16 row buffer, never the mm::Item itself (cancellation and queue state belong
+ * to each request). */
+void Scheduler::reuse_vision(mm::Item& it, bool alias_only, bool count_miss) {
+    if (!vision_item_eligible(it)) return;
+    size_t n = 0;
+    if (!vision_item_fits_cache(it, &n)) return;
+    const int64_t n_rows = it.n_rows();
+    const size_t cap = (size_t)cfg_.vision_cache_mib << 20;
 
     expire_vision_locked();
     const int64_t now = mono_us();
     for (auto pos = vision_rows_.begin(); pos != vision_rows_.end(); ++pos) {
         const mm::Item& span = *pos->span;
-        if (span.key_hi != it.key_hi || span.key_lo != it.key_lo ||
-            span.n_rows() != n_rows || span.grid_h != it.grid_h || span.grid_w != it.grid_w ||
-            span.rows_h != it.rows_h || span.rows_w != it.rows_w ||
-            span.seg_rows != it.seg_rows || span.seg_prefix != it.seg_prefix ||
-            span.patch_raster != it.patch_raster ||
-            span.prefix_at_origin != it.prefix_at_origin || span.types != it.types)
-            continue;
+        if (!same_vision_span(span, it)) continue;
         if (!alias_only) {
             if (!it.encoded) {
                 it.shared_rows = span.shared_rows;
@@ -3715,7 +3755,8 @@ void Scheduler::reuse_vision(mm::Item& it, bool alias_only) {
                 std::vector<uint16_t>().swap(it.pixels);
                 ++m_.vision_cache_hits;
                 RAD_DEBUG("encoder: reused %lld cached image rows", (long long)n_rows);
-            } else if (!it.shared_rows && span.shared_rows) {
+            } else if (span.shared_rows && it.shared_rows != span.shared_rows &&
+                       *span.shared_rows == it.embeddings()) {
                 it.shared_rows = span.shared_rows;
                 std::vector<uint16_t>().swap(it.embd);
             }
@@ -3734,11 +3775,15 @@ void Scheduler::reuse_vision(mm::Item& it, bool alias_only) {
     }
     if (alias_only) return;
     if (!it.encoded) {
-        ++m_.vision_cache_misses;
+        if (count_miss) ++m_.vision_cache_misses;
         return;
     }
-    if (it.seg_done != it.n_seg || it.embd.size() != n) return;
-    it.shared_rows = std::make_shared<const std::vector<uint16_t>>(std::move(it.embd));
+    if (!it.shared_rows) {
+        if (it.seg_done != it.n_seg || it.embd.size() != n) return;
+        it.shared_rows = std::make_shared<const std::vector<uint16_t>>(std::move(it.embd));
+    } else if (it.shared_rows->size() != n) {
+        return;
+    }
     VisionEntry entry{now, it.clone_span(), std::move(it.source)};
     if (entry.bytes() > cap) entry.file.reset();
     const size_t bytes = entry.bytes();
@@ -3750,6 +3795,148 @@ void Scheduler::reuse_vision(mm::Item& it, bool alias_only) {
     }
     vision_rows_.push_front(std::move(entry));
     vision_bytes_ += bytes;
+}
+
+bool Scheduler::attach_inflight_vision_locked(const std::shared_ptr<mm::Item>& item) {
+    if (!item || !vision_item_eligible(*item)) return false;
+    for (InFlightVision& g : enc_inflight_) {
+        if (!g.leader || g.leader->encoded ||
+            g.leader->cancelled.load(std::memory_order_acquire))
+            continue;
+        if (g.leader == item) return false;
+        if (std::find(g.followers.begin(), g.followers.end(), item) != g.followers.end())
+            return true;
+        if (!same_vision_span(*g.leader, *item)) continue;
+        /* Verify decoded patch bytes while the leader is still queued (before Engine::run_encodes
+         * may clear pixels on readback). */
+        if (!g.in_pass && g.leader->pixels != item->pixels) continue;
+        g.followers.push_back(item);
+        return true;
+    }
+    return false;
+}
+
+void Scheduler::register_inflight_vision_locked(const std::shared_ptr<mm::Item>& item) {
+    if (!item || !vision_item_eligible(*item)) return;
+    for (const InFlightVision& g : enc_inflight_)
+        if (g.leader == item) return;
+    enc_inflight_.push_back(InFlightVision{item, {}, false});
+}
+
+static void prune_cancelled_followers(std::vector<std::shared_ptr<mm::Item>>& followers) {
+    followers.erase(
+        std::remove_if(followers.begin(), followers.end(),
+                       [](const std::shared_ptr<mm::Item>& f) {
+                           if (!f) return true;
+                           if (f->cancelled.load(std::memory_order_acquire)) {
+                               f->queued = false;
+                               return true;
+                           }
+                           return false;
+                       }),
+        followers.end());
+}
+
+void Scheduler::reconcile_inflight_vision_locked() {
+    for (size_t i = 0; i < enc_inflight_.size(); ) {
+        InFlightVision& g = enc_inflight_[i];
+        prune_cancelled_followers(g.followers);
+        if (g.in_pass) {
+            ++i;
+            continue;
+        }
+        if (!g.leader || g.leader->cancelled.load(std::memory_order_acquire)) {
+            if (g.leader) g.leader->queued = false;
+            if (!g.followers.empty()) {
+                g.leader = std::move(g.followers.front());
+                g.followers.erase(g.followers.begin());
+                g.leader->queued = true;
+                if (std::find(enc_want_.begin(), enc_want_.end(), g.leader) == enc_want_.end())
+                    enc_want_.push_back(g.leader);
+                ++i;
+                continue;
+            }
+            enc_inflight_.erase(enc_inflight_.begin() + (ptrdiff_t)i);
+            continue;
+        }
+        ++i;
+    }
+}
+
+void Scheduler::finish_inflight_vision_locked() {
+    const auto& enc = prog_->encoder;
+    for (size_t i = 0; i < enc_inflight_.size(); ) {
+        InFlightVision& g = enc_inflight_[i];
+        prune_cancelled_followers(g.followers);
+        if (!g.in_pass && (!g.leader || !g.leader->encoded)) {
+            ++i;
+            continue;
+        }
+        if (g.leader && g.leader->encoded) {
+            const int64_t n_rows = g.leader->n_rows();
+            const bool valid_n = n_rows > 0 && enc.n_embd > 0 &&
+                                 (uint64_t)n_rows <= SIZE_MAX / (uint64_t)enc.n_embd;
+            const size_t n = valid_n ? (size_t)n_rows * (size_t)enc.n_embd : 0;
+            const bool valid_rows = valid_n &&
+                ((g.leader->shared_rows && g.leader->shared_rows->size() == n) ||
+                 (g.leader->seg_done == g.leader->n_seg && g.leader->embd.size() == n));
+            if (valid_rows) {
+                if (!g.leader->shared_rows)
+                    g.leader->shared_rows =
+                        std::make_shared<const std::vector<uint16_t>>(std::move(g.leader->embd));
+                const bool leader_live = !g.leader->cancelled.load(std::memory_order_acquire);
+                if (vision_cache_enabled() && leader_live)
+                    reuse_vision(*g.leader, /*alias_only=*/false, /*count_miss=*/false);
+                auto shared = g.leader->shared_rows;
+                if (!leader_live && !g.followers.empty()) {
+                    auto& first = g.followers.front();
+                    first->shared_rows = shared;
+                    first->seg_done = first->n_seg;
+                    first->encoded = true;
+                    first->queued = false;
+                    std::vector<uint16_t>().swap(first->pixels);
+                    if (vision_cache_enabled())
+                        reuse_vision(*first, /*alias_only=*/false, /*count_miss=*/false);
+                    shared = first->shared_rows;
+                    ++m_.vision_cache_coalesced;
+                    ++m_.vision_cache_hits;
+                }
+                const size_t start = (!leader_live && !g.followers.empty()) ? 1u : 0u;
+                for (size_t fi = start; fi < g.followers.size(); ++fi) {
+                    auto& f = g.followers[fi];
+                    f->shared_rows = shared;
+                    f->seg_done = f->n_seg;
+                    f->encoded = true;
+                    f->queued = false;
+                    std::vector<uint16_t>().swap(f->pixels);
+                    ++m_.vision_cache_coalesced;
+                    ++m_.vision_cache_hits;
+                }
+                if (vision_cache_enabled()) {
+                    for (auto& f : g.followers)
+                        if (f->source) reuse_vision(*f, /*alias_only=*/true, /*count_miss=*/false);
+                }
+            } else {
+                for (auto& f : g.followers) f->queued = false;
+            }
+            g.leader->queued = false;
+            enc_inflight_.erase(enc_inflight_.begin() + (ptrdiff_t)i);
+            continue;
+        }
+        /* Leader was in_pass and did not finish encoding (either cancelled before GPU launch, or
+         * the pass aborted without requeuing). Clear in_pass; reconcile below promotes a live
+         * follower on cancellation, while a non-cancelled aborted pass drops queued state so live
+         * items re-evaluate cleanly on the next step. */
+        g.in_pass = false;
+        if (g.leader && !g.leader->cancelled.load(std::memory_order_acquire)) {
+            g.leader->queued = false;
+            for (auto& f : g.followers) f->queued = false;
+            enc_inflight_.erase(enc_inflight_.begin() + (ptrdiff_t)i);
+            continue;
+        }
+        ++i;
+    }
+    if (!enc_inflight_.empty()) reconcile_inflight_vision_locked();
 }
 
 bool Scheduler::media_ready(SchedReq& s) {
@@ -3775,7 +3962,7 @@ bool Scheduler::media_ready(SchedReq& s) {
                                                }),
                       items.size());
     }
-    const bool vision_cache_ok = cfg_.vision_cache_mib > 0 && cfg_.prefix_cache && !s.req->embed &&
+    const bool vision_cache_ok = vision_cache_enabled() &&
                                  s.req->lora_slot < 0 && !s.req->lora_uid && !s.req->cvec_salt;
     bool ready = true;
     for (mm::Placed& p : items) {
@@ -3794,17 +3981,30 @@ bool Scheduler::media_ready(SchedReq& s) {
         /* One lookup before enqueue and one insertion after successful readback. */
         const bool lookup = !it.encoded && (!it.queued || dropped);
         const bool completed = it.encoded && it.queued;
-        if (vision_cache_ok && (lookup || completed)) {
-            reuse_vision(it);
-            if (it.encoded) it.queued = false;
+        bool coalesced = false;
+        if (vision_cache_ok && lookup) {
+            reuse_vision(it, /*alias_only=*/false, /*count_miss=*/false);
+            if (it.encoded) {
+                it.queued = false;
+            } else if (vision_item_eligible(it)) {
+                coalesced = attach_inflight_vision_locked(p.item);
+                if (!coalesced && vision_item_fits_cache(it)) ++m_.vision_cache_misses;
+            }
+        } else if (vision_cache_ok && completed) {
+            reuse_vision(it, /*alias_only=*/false, /*count_miss=*/false);
+            it.queued = false;
         } else if (completed) {
             it.queued = false;
         }
         if (it.encoded) continue;
         ready = false;
         if (!it.queued || dropped) {
-            if (std::find(enc_want_.begin(), enc_want_.end(), p.item) == enc_want_.end())
-                enc_want_.push_back(p.item);
+            if (!coalesced) {
+                if (vision_cache_ok && vision_item_eligible(it))
+                    register_inflight_vision_locked(p.item);
+                if (std::find(enc_want_.begin(), enc_want_.end(), p.item) == enc_want_.end())
+                    enc_want_.push_back(p.item);
+            }
             it.queued = true;
         }
     }
@@ -3892,8 +4092,13 @@ void Scheduler::take_encodes(std::vector<std::shared_ptr<mm::Item>>* out) {
                                return !ip || ip->cancelled.load(std::memory_order_acquire);
                            }),
             enc_want_.end());
+        if (!enc_inflight_.empty()) reconcile_inflight_vision_locked();
         out->swap(enc_want_);
         if (out->empty()) return;
+        for (InFlightVision& g : enc_inflight_) {
+            if (g.leader && std::find(out->begin(), out->end(), g.leader) != out->end())
+                g.in_pass = true;
+        }
         enc_active_ = (int64_t)out->size();
         enc_started_ns_ = (int64_t)rad_mono_ns();
     }
@@ -3905,6 +4110,16 @@ void Scheduler::requeue_encodes(std::vector<std::shared_ptr<mm::Item>>* items) {
     std::lock_guard<std::mutex> lk(mu_);
     /* Drop any item whose owning request cancelled while this encoder pass ran; live unfinished
      * items stay ahead of newly queued items so one multi-pass request completes without starving. */
+    bool any_dropped = false;
+    for (const auto& ip : *items) {
+        if (!ip) continue;
+        for (InFlightVision& g : enc_inflight_) {
+            if (g.leader != ip) continue;
+            g.in_pass = false;
+            if (ip->cancelled.load(std::memory_order_acquire)) any_dropped = true;
+            break;
+        }
+    }
     items->erase(
         std::remove_if(items->begin(), items->end(),
                        [](const std::shared_ptr<mm::Item>& ip) {
@@ -3916,6 +4131,7 @@ void Scheduler::requeue_encodes(std::vector<std::shared_ptr<mm::Item>>* items) {
                          std::make_move_iterator(items->begin()),
                          std::make_move_iterator(items->end()));
     items->clear();
+    if (any_dropped && !enc_inflight_.empty()) reconcile_inflight_vision_locked();
 }
 
 void Scheduler::encodes_done(int64_t items, int64_t patches, double wall_s) {
@@ -3929,6 +4145,7 @@ void Scheduler::encodes_done(int64_t items, int64_t patches, double wall_s) {
         m_.encode_ns += elapsed_ns;
         enc_started_ns_ = 0;
         enc_active_ = 0;
+        if (!enc_inflight_.empty()) finish_inflight_vision_locked();
         if (cfg_.prefill_interleave != 0 && has_decoding_locked()) {
             const double pass_s = wall_s >= 0.0 ? wall_s : (double)elapsed_ns * 1e-9;
             interleave_left_ = std::max(interleave_left_, interleave_steps_for(pass_s));

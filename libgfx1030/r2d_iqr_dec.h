@@ -58,6 +58,7 @@ struct Ctx {
     const int8_t* tab;      /* the form's table, staged in LDS */
     uint32_t N, nkb;
     uint32_t run_tiles;     /* a trellis run's 16-row tiles */
+    uint32_t w_row;         /* first weight row of this GEMM's output slice */
 };
 
 /* The LDS tile a unit is transposed through: 16 rows of 128 bytes and 16 of padding. gfx11's
@@ -126,13 +127,14 @@ __device__ __forceinline__ uint32_t bf16_bits(float x) {
 /* A row's own scale for 128-K block kb, as bf16 bits. */
 template <class F>
 __device__ __forceinline__ uint32_t own_scale(const Ctx& c, uint32_t r, uint32_t kb) {
-    const size_t i = ((size_t)(r / 16u) * c.nkb + kb) * 16u + r % 16u;
+    const uint32_t wr = c.w_row + r;
+    const size_t i = ((size_t)(wr / 16u) * c.nkb + kb) * 16u + wr % 16u;
     if constexpr (F::SC == kBf16) {
         return r2d_gptr<uint16_t>(c.S)[i];
     } else {
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
         const float R2D_IQR_GADDR* s2 = r2d_gptr<float>(c.S + s2_off(f, c.N, (int64_t)c.nkb * 128));
-        return bf16_bits(s2[F::SC == kE4m3Row ? r : 0u] * e4m3(r2d_gptr<uint8_t>(c.S)[i]));
+        return bf16_bits(s2[F::SC == kE4m3Row ? wr : 0u] * e4m3(r2d_gptr<uint8_t>(c.S)[i]));
     }
 }
 /* The scale the GEMM folds a row's block kb at: its own, or with LRB its block's. */
@@ -141,7 +143,7 @@ __device__ __forceinline__ uint32_t fold_scale(const Ctx& c, uint32_t r, uint32_
     if constexpr (F::LRB != 0) {
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
         const uint16_t R2D_IQR_GADDR* bp = r2d_gptr<uint16_t>(c.S + blk_off(f, c.N, (int64_t)c.nkb * 128));
-        return bp[(size_t)(r >> F::LRB) * c.nkb + kb];
+        return bp[(size_t)((c.w_row + r) >> F::LRB) * c.nkb + kb];
     } else {
         return own_scale<F>(c, r, kb);
     }
@@ -163,7 +165,7 @@ __device__ __forceinline__ float fold_f32(const Ctx& c, uint32_t r, uint32_t kb)
 /* The factor row r's sums take in the epilogue: its kRowF32 scale, else 1. */
 template <class F>
 __device__ __forceinline__ float row_scale(const Ctx& c, uint32_t r) {
-    if constexpr (F::SC == kRowF32) return r2d_gptr<float>(c.S)[r];
+    if constexpr (F::SC == kRowF32) return r2d_gptr<float>(c.S)[c.w_row + r];
     else { (void)c; (void)r; return 1.0f; }
 }
 
@@ -288,7 +290,12 @@ struct Dec {
         }
     }
 
-    __device__ static Raw fetch(const Ctx& c, uint32_t rt, uint32_t kb, uint32_t lane, bool live) {
+    __device__ static uint32_t prev_tile(const Ctx& c, uint32_t rt) {
+        return ((rt & (c.run_tiles - 1u)) == 0u) ? (rt + c.run_tiles - 1u) : (rt - 1u);
+    }
+
+    __device__ static Raw fetch_rp(const Ctx& c, uint32_t rt, uint32_t rp, uint32_t kb,
+                                   uint32_t lane, bool live) {
         Raw r;
         constexpr size_t ub = 4u * LANE_BITS;
         fetch_d(c, rt, kb, lane, live, r.d);
@@ -296,13 +303,25 @@ struct Dec {
             static_assert(!TR || (pbit(1) + F::L - B <= 32u && pbit(2) + F::L - B <= 32u &&
                                   pbit(3) + F::L - B <= 32u),
                           "a column's continuation in one dword");
-            const uint32_t rp = rt % c.run_tiles == 0u ? rt + c.run_tiles - 1u : rt - 1u;
             const uint32_t R2D_IQR_GADDR* up = r2d_gptr<uint32_t>(c.W + ((size_t)rp * c.nkb + kb) * ub +
                                                                   (size_t)lane * (LANE_BITS / 8u));
             if constexpr (B == 2u) {
                 if (live) {
                     const uint4 v = *r2d_gptr<uint4>(up);
                     r.p[0] = v.x; r.p[1] = v.y; r.p[2] = v.z; r.p[3] = v.w;
+                } else {
+                    r.p[0] = r.p[1] = r.p[2] = r.p[3] = 0u;
+                }
+            } else if constexpr (B == 4u || B == 5u) {
+                if (live) {
+                    typedef uint32_t u32x4_a4 __attribute__((ext_vector_type(4), aligned(4)));
+                    const u32x4_a4 v0 = *r2d_gptr<u32x4_a4>(up);
+                    const u32x4_a4 v1 = *r2d_gptr<u32x4_a4>(up + 4u);
+                    if constexpr (B == 4u) {
+                        r.p[0] = v0[0]; r.p[1] = v0[2]; r.p[2] = v1[0]; r.p[3] = v1[2];
+                    } else {
+                        r.p[0] = v0[0]; r.p[1] = v0[2]; r.p[2] = v1[1]; r.p[3] = v1[3];
+                    }
                 } else {
                     r.p[0] = r.p[1] = r.p[2] = r.p[3] = 0u;
                 }
@@ -316,11 +335,16 @@ struct Dec {
         return r;
     }
 
+    __device__ static Raw fetch(const Ctx& c, uint32_t rt, uint32_t kb, uint32_t lane, bool live) {
+        return fetch_rp(c, rt, TR ? prev_tile(c, rt) : 0u, kb, lane, live);
+    }
+
     /* The lane's four values of each of the tile's 16 rows, packed. `ratio` is row (lane & 15)'s
      * tcq_rb ratio for this block (rb_ratio). UNS (a computed trellis off the tcq_rb grid): each
      * value as its unsigned byte sum, the value plus 126, which the caller corrects in its sums. */
     template <bool UNS = false>
-    __device__ static void rows(const Raw& r, const Ctx& c, float ratio, uint32_t (&w)[16]) {
+    __device__ static void rows_ab(const Raw& r, const Ctx& c, uint32_t A_in, uint32_t Bc_in,
+                                   float ratio, uint32_t (&w)[16]) {
         static_assert(!UNS || (MAD && F::LRB == 0), "unsigned values: a computed trellis, one scale a row");
         if constexpr (TR) {
             /* All 64 states, then all 64 lookups, then the values: the LDS reads go out together
@@ -337,15 +361,11 @@ struct Dec {
             if constexpr (MAD) {
                 /* bytesum((st * A + B) & 0x3F3F3F3F) - 126: st < 2^16 and A < 2^24, so the
                  * 24-bit multiply is the full product mod 2^32 */
-                constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-                const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
-                const uint32_t A  = (uint32_t)__builtin_amdgcn_readfirstlane(ab[0]);
-                const uint32_t Bc = (uint32_t)__builtin_amdgcn_readfirstlane(ab[1]);
                 const uint32_t m3f = r2d_mask_3f();
 #pragma unroll
                 for (uint32_t i = 0; i < 64; ++i) {
                     /* the byte sum less the code's bias, in the dot's own accumulator */
-                    const uint32_t h = r2d_mad_u24_ss(st[i], A, Bc) & m3f;
+                    const uint32_t h = r2d_mad_u24_ss(st[i], A_in, Bc_in) & m3f;
                     t[i] = r2d_sudot4<false, false>((int)h, 0x01010101, UNS ? 0 : -126);
                 }
             } else {
@@ -411,6 +431,18 @@ struct Dec {
         }
     }
 
+    template <bool UNS = false>
+    __device__ static void rows(const Raw& r, const Ctx& c, float ratio, uint32_t (&w)[16]) {
+        uint32_t A = 0u, Bc = 0u;
+        if constexpr (TR && MAD) {
+            constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+            const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
+            A  = (uint32_t)__builtin_amdgcn_readfirstlane(ab[0]);
+            Bc = (uint32_t)__builtin_amdgcn_readfirstlane(ab[1]);
+        }
+        rows_ab<UNS>(r, c, A, Bc, ratio, w);
+    }
+
     /* A computed trellis's masked hashes, one a value: h[q][e] for the lane's column e of row q,
      * whose four bytes sum to the value plus 126. A dot of h with an activation byte repeated in
      * each byte is the value plus 126 times the activation, the sum and the product in one. */
@@ -435,7 +467,7 @@ struct Dec {
         if constexpr (F::KIND == kZero) {
             constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
             const uint8_t* zp = c.W + aux_off(f, c.N, (int64_t)c.nkb * 128) +
-                                ((size_t)rt * c.nkb + kb) * 16u;
+                                ((size_t)(rt + (c.w_row >> 4)) * c.nkb + kb) * 16u;
             const uint4 z4 = *r2d_gptr<uint4>(zp);   /* the tile's 16 rows, one byte each */
             const uint32_t zd[4] = { z4.x, z4.y, z4.z, z4.w };
 #pragma unroll

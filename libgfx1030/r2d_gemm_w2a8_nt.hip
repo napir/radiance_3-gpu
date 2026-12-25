@@ -35,11 +35,13 @@ typedef int      v4i    __attribute__((ext_vector_type(4)));
 typedef unsigned uint2v __attribute__((ext_vector_type(2)));
 
 typedef __attribute__((address_space(1))) const uint2v* r2d_ga2;
+typedef unsigned r2d_u4v __attribute__((ext_vector_type(4)));
+typedef __attribute__((address_space(4))) const r2d_u4v* r2d_c4;
 
 /* The activation fragment, as r2d_gemm_w8a8_nt_m64 reads it. */
 __device__ __forceinline__ v4i frag_step(unsigned d0, unsigned d1, int lane) {
-  const unsigned p0 = (unsigned)__shfl_xor((int)d0, 16);
-  const unsigned p1 = (unsigned)__shfl_xor((int)d1, 16);
+  const unsigned p0 = r2d_xor_lane_u32<16>(d0);
+  const unsigned p1 = r2d_xor_lane_u32<16>(d1);
   const bool hi = lane >> 4;
   v4i r;
   r[0] = (int)(hi ? p0 : d0);
@@ -84,6 +86,28 @@ __device__ __forceinline__ v4i fragW2(const uint4& lo, const uint4& hi, int u, u
   r4[1] = (int)((((w1 >> s) & M) + zb) ^ B);
   r4[2] = (int)((((w0 >> (s + 2)) & M) + zb) ^ B);
   r4[3] = (int)((((w1 >> (s + 2)) & M) + zb) ^ B);
+  return r4;
+}
+
+/* Unpack raw unsigned 2-bit codes (0..3) without zero bias subtraction; caller corrects
+ * g_acc -= zero * a_sum once per 128-K group (integer-exact, cuts unpack VALU from 128 to 56). */
+__device__ __forceinline__ v4i fragW2_raw(const uint4& lo, const uint4& hi, int u) {
+  const int dsel = u >> 1;
+  const unsigned w0 = dsel == 0 ? lo.x : dsel == 1 ? lo.y : dsel == 2 ? lo.z : lo.w;
+  const unsigned w1 = dsel == 0 ? hi.x : dsel == 1 ? hi.y : dsel == 2 ? hi.z : hi.w;
+  constexpr unsigned M = 0x03030303u;
+  v4i r4;
+  if ((u & 1) == 0) {
+    r4[0] = (int)(w0 & M);
+    r4[1] = (int)(w1 & M);
+    r4[2] = (int)((w0 >> 2) & M);
+    r4[3] = (int)((w1 >> 2) & M);
+  } else {
+    r4[0] = (int)((w0 >> 4) & M);
+    r4[1] = (int)((w1 >> 4) & M);
+    r4[2] = (int)((w0 >> 6) & M);
+    r4[3] = (int)((w1 >> 6) & M);
+  }
   return r4;
 }
 
@@ -260,6 +284,16 @@ void r2d_gemm_w2a8_gemv_kernel(
       __syncthreads();
     }
 
+    uint4 a_smem[MT == 1 ? 8 : 1];
+    if constexpr (MT == 1) {
+      const r2d_c4 ap = (r2d_c4)(uintptr_t)(A + (size_t)kb * R2D_GEMM_W2A8_GROUP);
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const r2d_u4v v = ap[u];
+        a_smem[u] = make_uint4(v[0], v[1], v[2], v[3]);
+      }
+    }
+
     uint4 nxt_wlo{}, nxt_whi{};
     unsigned nxt_d = 0;
     if (live && kb + 1 < kpb) {
@@ -270,31 +304,37 @@ void r2d_gemm_w2a8_gemv_kernel(
     if (live) {
       const float sc = __half2float(__ushort_as_half((unsigned short)(cur_d & 0xffffu)));
       const int zero = (int)(-__half2float(__ushort_as_half((unsigned short)(cur_d >> 16))) - 1024.0f);
-      const unsigned zb = 0x80808080u - (unsigned)zero * 0x01010101u;
 
       int g_acc[MT];
+      int a_sum[MT];
 #pragma unroll
-      for (int m = 0; m < MT; ++m) g_acc[m] = 0;
+      for (int m = 0; m < MT; ++m) { g_acc[m] = 0; a_sum[m] = 0; }
 
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
-        const v4i bfrag = fragW2(cur_wlo, cur_whi, u, zb);
+        const v4i bfrag = fragW2_raw(cur_wlo, cur_whi, u);
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
           if (m < M) {
             const uint4 av = USE_LDS
                 ? s_A[m][u]
-                : *(const uint4*)(A + (size_t)m * K + kb * R2D_GEMM_W2A8_GROUP + u * 16);
+                : (MT == 1
+                    ? a_smem[u]
+                    : *(const uint4*)(A + (size_t)m * K + kb * R2D_GEMM_W2A8_GROUP + u * 16));
             g_acc[m] = __builtin_amdgcn_sdot4((int)av.x, bfrag[0], g_acc[m], false);
             g_acc[m] = __builtin_amdgcn_sdot4((int)av.z, bfrag[1], g_acc[m], false);
             g_acc[m] = __builtin_amdgcn_sdot4((int)av.y, bfrag[2], g_acc[m], false);
             g_acc[m] = __builtin_amdgcn_sdot4((int)av.w, bfrag[3], g_acc[m], false);
+            a_sum[m] = __builtin_amdgcn_sdot4((int)av.x, 0x01010101, a_sum[m], false);
+            a_sum[m] = __builtin_amdgcn_sdot4((int)av.y, 0x01010101, a_sum[m], false);
+            a_sum[m] = __builtin_amdgcn_sdot4((int)av.z, 0x01010101, a_sum[m], false);
+            a_sum[m] = __builtin_amdgcn_sdot4((int)av.w, 0x01010101, a_sum[m], false);
           }
         }
       }
 #pragma unroll
       for (int m = 0; m < MT; ++m)
-        if (m < M) acc[m] = fmaf((float)g_acc[m], sc, acc[m]);
+        if (m < M) acc[m] = fmaf((float)(g_acc[m] - zero * a_sum[m]), sc, acc[m]);
     }
     if constexpr (USE_LDS) __syncthreads();
     cur_wlo = nxt_wlo;

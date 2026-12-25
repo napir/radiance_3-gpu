@@ -1501,6 +1501,16 @@ struct MuseTaps {
                 RAD_ISSUE(c, op, brows(residual, rows),
                           bcol(src, (int64_t)t * n_embd, n_embd, rows));
     }
+    /* The same over rows [r0, r0 + rows) of the residual, a slice of the prefill overlap. */
+    void step_rows(RadCtx* c, rad_buf residual, int64_t r0, int64_t rows, int64_t l,
+                   int64_t n_embd) const {
+        if (!op) return;
+        for (int t = 0; t < n; ++t)
+            if (layer[t] == l)
+                RAD_ISSUE(c, op, brow_slice(residual, r0, rows, n_embd),
+                          bcol_at(src, r0, (int64_t)n * n_embd, (int64_t)t * n_embd, n_embd,
+                                  rows));
+    }
 };
 
 using Dspark     = Dflash1;

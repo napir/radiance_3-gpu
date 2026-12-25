@@ -200,6 +200,29 @@ std::vector<Case> build_cases() {
             add("mla_attn_sparse", { HI("M", 4), HI("heads", 4), HI("latent_dim", 32),
                                      HI("rope_dim", 16), HI("block_size", 4), HF("scale", 0.125),
                                      HS("dtype", "bf16") });
+            /* Mistral 5 / NemoChonk ops. */
+            add("clamped_relu2", { HI("M", 5), HI("n", 64), HF("clamp_scale", 16.0),
+                                   HS("dtype", "bf16") });
+            add("gdp_conv_step", { HI("M", 6), HI("channels", 32), HI("width", 4),
+                                   HI("seqs", 2), HS("dtype", "bf16") });
+            for (int hlb : { 0, 1 })
+                add("gdp_recurrence", { HI("M", 4), HI("n_heads", 2), HI("k_dim", 16),
+                                        HI("v_dim", 16), HI("num_householder", 3), HI("seqs", 2),
+                                        HI("has_lower_bound", hlb), HF("lower_bound", -20.0),
+                                        HS("dtype", "bf16") });
+            add("gdp_rmsnorm_gated", { HI("M", 5), HI("n_heads", 4), HI("head_dim", 16),
+                                       HF("eps", 1e-5), HS("dtype", "bf16") });
+            add("quant_fp8_pow2", { HI("M", 5), HI("n", 64), HS("dtype", "bf16") });
+            for (const char* kvdt : { "bf16", "fp8_e4m3" })
+                add("sparse_mqa_attn", { HI("M", 4), HI("n_head", 4), HI("head_dim", 32),
+                                         HI("max_sel", 8), HI("block_size", 4), HF("scale", 0.125),
+                                         HS("dtype", "bf16"), HS("kv_dtype", kvdt) });
+            add("wide_res_init", { HI("M", 5), HI("n", 64), HI("streams", 3),
+                                   HS("dtype", "bf16") });
+            add("wide_res_read_rmsnorm", { HI("M", 5), HI("n", 64), HI("streams", 3),
+                                           HF("eps", 1e-5), HS("dtype", "bf16") });
+            add("wide_res_write", { HI("M", 5), HI("n", 64), HI("streams", 3),
+                                    HF("max_forget", 0.1), HS("dtype", "bf16") });
         }
         for (int norm : { 0, 1 })
             add("router_sigmoid_group_topk",
@@ -951,6 +974,10 @@ std::vector<Case> build_cases() {
     add("all_reduce", { HI("world_size", 1), HI("numel", 645), HS("dtype", "f32"), HI("exact", 1),
                         HI("min_bytes", 0), HI("hops", 1) });
     add("all_gather", { HI("world_size", 1), HI("numel", 645), HS("dtype", "f32"), HI("row", 0) });
+    add("ar_reduce_scatter", { HI("world_size", 1), HI("numel", 645), HS("dtype", "f32"),
+                               HI("exact", 1) });
+    add("all_gather_pack", { HI("world_size", 1), HI("numel", 645), HS("dtype", "f32"),
+                             HI("n_seg", 1) });
 
     /* Sampling. n_vocab 517 exceeds every vector width and is not a multiple of any; n_cand 12 is
      * a realistic candidate set after top-k. */

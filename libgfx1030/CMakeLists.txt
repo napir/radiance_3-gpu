@@ -159,6 +159,7 @@ set(R2D_UNITS
   "r2d_moe_iqr|"
   "r2d_moe_mxfp4|"
   "r2d_mtp_enter|"
+  "r2d_nemochonk|"
   "r2d_nemotron_bf16|"
   "r2d_ngram_ids|"
   "r2d_p2p_copy2d|"

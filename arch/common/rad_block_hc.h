@@ -63,6 +63,12 @@ struct HcEnter {
     void step(RadCtx* c_, int64_t T) const {
         RAD_ISSUE_N(c_, op, T, brows(x, T), brows(h, T));
     }
+
+    void step(RadCtx* c_, int64_t r0, int64_t rows) const {
+        RAD_ISSUE_N(c_, op, rows,
+                    brow_slice(x, r0, rows, g.n_embd),
+                    brow_slice(h, r0, rows, hc * g.n_embd));
+    }
 };
 
 struct HyperConn {
@@ -118,10 +124,14 @@ struct HyperConn {
      * `mix`), read from their encoding at declare. */
     bool       mix_e4m3 = false;
     rad_op     op_read = 0, op_write = 0;
+    /* The read's down mixing matrix prefetched beside the preceding connection's write. */
+    rad_op     op_pf_down = 0;
     /* hc_write_read: the previous connection's write folded into this read (declare_wread), over
      * rows [1, wread_rows]; 0 when not declared or not served. `inj_prev` is the previous
      * connection's gains, which must not be this connection's own `inj`. */
     rad_op     op_wread = 0;
+    rad_op     op_wread_ar = 0;
+    rad_op     op_gwread_ar = 0;
     rad_buf    inj_prev = 0;
     int64_t    wread_rows = 0;
     rad_buf    wr_[6] = { 0, 0, 0, 0, 0, 0 };
@@ -171,6 +181,7 @@ struct HyperConn {
 
     int  declare_gather(RadBuilder* b, const GatherSrc& src);
     int  declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t rows);
+    int  declare_gwread_ar(RadBuilder* b, rad_buf inj_prev_, int64_t rows, const GatherSrc& gs);
     /* Whether `prev`'s write can ride this connection's read of the whole step [0, T): one piece,
      * no checkpoint cut, and `prev` the connection whose gains and output this read consumes. */
     bool wread_takes(const HyperConn& prev, int64_t T, int64_t cut) const {
@@ -183,11 +194,33 @@ struct HyperConn {
                && prev.w.inj == inj_prev && prev.w.x.x == w.x.x && prev.w.h == w.h
                && (c.read_rows <= 0 || rows <= c.read_rows);
     }
+    /* The four-rank exact decode step's write (the previous connection's plain write, whose
+     * all-reduce was folded into this read): T = 1..16 rows, one piece, no checkpoint cut. */
+    bool wread_ar_takes(const HyperConn& prev, int64_t T, int64_t cut) const {
+        return op_wread_ar && T >= 1 && T <= 16 && T <= wread_rows && prev.op_write && prev.takes_ar(T)
+               && !prev.takes_gather(T) && prev.w.inj == inj_prev && prev.w.x.x == w.x.x
+               && prev.w.h == w.h && (c.read_rows <= 0 || T <= c.read_rows)
+               && (cut <= 0 || cut >= T);
+    }
+    bool gwread_ar_takes(const HyperConn& prev, int64_t T, int64_t cut) const {
+        return op_gwread_ar && T >= 1 && T <= 16 && T <= wread_rows && prev.op_write
+               && prev.takes_gather(T) && prev.w.inj == inj_prev
+               && (!c.inject || prev.w.x.x == w.x.x)
+               && prev.w.h == w.h && (c.read_rows <= 0 || T <= c.read_rows)
+               && (cut <= 0 || cut >= T);
+    }
     void wread(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
     void wread(RadCtx* c_, int64_t T) const { wread(c_, T, 0, T); }
+    void wread_ar(RadCtx* c_, int64_t T) const;
+    void gwread_ar(RadCtx* c_, int64_t T, const GatherSrc& gs) const;
+    void wread_sp(RadCtx* c_, int64_t r_h, int64_t rows,
+                  rad_buf x_sp, rad_buf q8_sp, rad_buf s8_sp, int64_t sp0) const;
 
     void read (RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
+    void read_sp(RadCtx* c_, int64_t r_h, int64_t rows,
+                 rad_buf x_sp, rad_buf q8_sp, rad_buf s8_sp, int64_t sp0) const;
     void write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
+    void write_sp(RadCtx* c_, int64_t r_h, int64_t rows, rad_buf x_sp, int64_t sp0) const;
     /* The read over rows [0, T), in pieces of Config::read_rows where it is set; one read
      * otherwise. The read's down product splits K by how many row tiles it is handed
      * (hc_down_kchunk in libr4d), so one read over twice the rows sums in a different order than
@@ -426,20 +459,21 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
  * it in declaration order. A connection without a write half, an undeclared op (e.g. backends
  * without hc_write_read), or an unresolved op leaves op_wread 0 and the pair runs unfused. */
 inline int HyperConn::declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t rows) {
-    if (!c.inject || !inj_prev_ || inj_prev_ == w.inj || rows < 1) return RAD_OK;
+    if (!inj_prev_ || (c.inject && inj_prev_ == w.inj) || rows < 1) return RAD_OK;
     if (!rad_op_declared(b, "hc_write_read")) return RAD_OK;
     if (rows > g.max_tok) rows = g.max_tok;
     if (c.read_rows > 0 && rows > c.read_rows) rows = c.read_rows;
     const rad_weight wts[4] = { w_norm, w_down, w_up, w_inj };
+    const int n_wts = c.inject ? 4 : 3;
     op_wread = RAD_OP_OPT(b, "hc_write_read",
                           RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
                                      RAD_INT("hc", c.hc), RAD_INT("lowrank", c.lowrank),
                                      RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
-                                     RAD_F64("wadd", g.wadd), RAD_INT("inject", 1),
+                                     RAD_F64("wadd", g.wadd), RAD_INT("inject", c.inject ? 1 : 0),
                                      RAD_INT("group", c.quant ? RAD_SCALE_GROUP : 0),
                                      RAD_INT("rotate", (c.rotate || xrot) ? 1 : 0),
                                      RAD_STR("mix", mix_e4m3 ? "e4m3" : "bf16")),
-                          wts, 4);
+                          wts, n_wts);
     if (!op_wread) return RAD_OK;
     const rad_buf rd[3] = { w.h, w.x.x, inj_prev_ };
     rad_buf wr[7];
@@ -449,6 +483,34 @@ inline int HyperConn::declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t ro
     RAD_ARCH_TRY(rad_op_writes(b, op_wread, wr, n_wr_ + 1));
     inj_prev   = inj_prev_;
     wread_rows = rows;
+    if (g.world == 4 && rows >= 1 && mix_e4m3 && c.hc == 4 &&
+        g.n_embd % 512 == 0 && g.n_embd / 8 <= 512 && c.lowrank % 64 == 0 &&
+        c.lowrank <= 512 && (c.lowrank == 320 || c.lowrank == 256) &&
+        ar_wide_write_exact(g, 1)) {
+        const int64_t nsub = (c.hc * g.n_embd) / 128;
+        int s_slices = 0;
+        for (int s = 16; s >= 1 && !s_slices; --s)
+            if (nsub % s == 0 && nsub / s <= 8) s_slices = s;
+        const int64_t sps = s_slices ? nsub / s_slices : 0;
+        if (sps == 5 || sps == 4) {
+            const int64_t ar_rows = rows > 16 ? 16 : rows;
+            op_wread_ar = RAD_OP_OPT(b, "hc_write_read_ar",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, ar_rows), RAD_INT("n", g.n_embd),
+                                                RAD_INT("hc", c.hc), RAD_INT("lowrank", c.lowrank),
+                                                RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
+                                                RAD_F64("wadd", g.wadd),
+                                                RAD_INT("inject", c.inject ? 1 : 0),
+                                                RAD_INT("group", c.quant ? RAD_SCALE_GROUP : 0),
+                                                RAD_INT("rotate", (c.rotate || xrot) ? 1 : 0),
+                                                RAD_STR("mix", "e4m3"),
+                                                RAD_INT("world_size", 4), RAD_INT("wire", 0)),
+                                     wts, n_wts);
+            if (op_wread_ar) {
+                RAD_ARCH_TRY(rad_op_reads (b, op_wread_ar, rd, 3));
+                RAD_ARCH_TRY(rad_op_writes(b, op_wread_ar, wr, n_wr_ + 1));
+            }
+        }
+    }
     return RAD_OK;
 }
 
@@ -459,9 +521,9 @@ inline void HyperConn::wread(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) co
     const int64_t HN = hn();
     RAD_ISSUE_N(c_, op_wread, rows,
                 brow_slice(w.h, r0, rows, HN), RAD_W(w_norm), RAD_W(w_down), RAD_W(w_up),
-                RAD_W(w_inj),
+                c.inject ? RAD_W(w_inj) : RAD_NONE,
                 brow_slice(w.x.x, r0, rows, g.n_embd),
-                brow_slice(w.inj, r0, rows, c.hc),
+                c.inject ? brow_slice(w.inj, r0, rows, c.hc) : RAD_NONE,
                 (c.quant && !xrot) ? brow_slice(c.codes_i8 ? w.x.q8 : w.x.q, r0, rows,
                                                 g.n_embd) : RAD_NONE,
                 (c.quant && !xrot) ? brow_slice(c.codes_i8 ? w.x.s8 : w.x.s, r0, rows,
@@ -471,6 +533,109 @@ inline void HyperConn::wread(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) co
                 (c.rotate || xrot) ? brow_slice(xrot ? w.x.s8 : w.rs, r0, rows,
                                                 scale_groups(g.n_embd)) : RAD_NONE,
                 brow_slice(inj_prev, r0, rows, c.hc));
+}
+
+inline void HyperConn::wread_ar(RadCtx* c_, int64_t T) const {
+    const int64_t HN = hn();
+    RAD_ISSUE_N(c_, op_wread_ar, T,
+                brow_slice(w.h, 0, T, HN), RAD_W(w_norm), RAD_W(w_down), RAD_W(w_up),
+                c.inject ? RAD_W(w_inj) : RAD_NONE,
+                brow_slice(w.x.x, 0, T, g.n_embd),
+                c.inject ? brow_slice(w.inj, 0, T, c.hc) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(c.codes_i8 ? w.x.q8 : w.x.q, 0, T,
+                                                g.n_embd) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(c.codes_i8 ? w.x.s8 : w.x.s, 0, T,
+                                                scale_groups(g.n_embd)) : RAD_NONE,
+                (c.rotate || xrot) ? brow_slice(xrot ? w.x.q8 : w.rq, 0, T, g.n_embd)
+                                   : RAD_NONE,
+                (c.rotate || xrot) ? brow_slice(xrot ? w.x.s8 : w.rs, 0, T,
+                                                scale_groups(g.n_embd)) : RAD_NONE,
+                brow_slice(inj_prev, 0, T, c.hc));
+}
+
+inline int HyperConn::declare_gwread_ar(RadBuilder* b, rad_buf inj_prev_, int64_t rows,
+                                        const GatherSrc& gs) {
+    if (!op_wread_ar || !inj_prev_ || inj_prev_ != inj_prev ||
+        gs.top_k <= 0 || !gs.ye || !gs.ew || !gs.sorted) return RAD_OK;
+    if (rows < 1 || g.world != 4 || !ar_wide_write_exact(g, 1)) return RAD_OK;
+    if (rows > 16) rows = 16;
+    const bool shared = gs.sh && gs.sg;
+    const rad_weight wts[4] = { w_norm, w_down, w_up, w_inj };
+    const int n_wts = c.inject ? 4 : 3;
+    op_gwread_ar = RAD_OP_OPT(b, "hc_gather_write_read_ar",
+                              RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
+                                         RAD_INT("hc", c.hc), RAD_INT("lowrank", c.lowrank),
+                                         RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
+                                         RAD_F64("wadd", g.wadd),
+                                         RAD_INT("inject", c.inject ? 1 : 0),
+                                         RAD_INT("group", c.quant ? RAD_SCALE_GROUP : 0),
+                                         RAD_INT("rotate", (c.rotate || xrot) ? 1 : 0),
+                                         RAD_STR("mix", "e4m3"),
+                                         RAD_INT("world_size", 4), RAD_INT("wire", 0),
+                                         RAD_INT("top_k", gs.top_k),
+                                         RAD_STR("act", shared ? "sigmoid" : "none")),
+                              wts, n_wts);
+    if (op_gwread_ar) {
+        const rad_buf rd[8] = { w.h, inj_prev_, w.x.x, gs.ye, gs.ew, gs.sorted, gs.sh, gs.sg };
+        rad_buf wr[7];
+        int n_wr_ = 0;
+        wr[n_wr_++] = w.x.x;
+        if (c.inject) wr[n_wr_++] = w.inj;
+        if (c.quant && !xrot) {
+            wr[n_wr_++] = c.codes_i8 ? w.x.q8 : w.x.q;
+            wr[n_wr_++] = c.codes_i8 ? w.x.s8 : w.x.s;
+        }
+        if (c.rotate || xrot) {
+            wr[n_wr_++] = xrot ? w.x.q8 : w.rq;
+            wr[n_wr_++] = xrot ? w.x.s8 : w.rs;
+        }
+        wr[n_wr_++] = w.h;
+        RAD_ARCH_TRY(rad_op_reads (b, op_gwread_ar, rd, shared ? 8 : 6));
+        RAD_ARCH_TRY(rad_op_writes(b, op_gwread_ar, wr, n_wr_));
+    }
+    return RAD_OK;
+}
+
+inline void HyperConn::gwread_ar(RadCtx* c_, int64_t T, const GatherSrc& gs) const {
+    const int64_t HN = hn();
+    const bool shared = gs.sh && gs.sg;
+    RAD_ISSUE_N(c_, op_gwread_ar, T,
+                brow_slice(w.h, 0, T, HN), RAD_W(w_norm), RAD_W(w_down), RAD_W(w_up),
+                c.inject ? RAD_W(w_inj) : RAD_NONE,
+                brow_slice(w.x.x, 0, T, g.n_embd),
+                c.inject ? brow_slice(w.inj, 0, T, c.hc) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(c.codes_i8 ? w.x.q8 : w.x.q, 0, T,
+                                                g.n_embd) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(c.codes_i8 ? w.x.s8 : w.x.s, 0, T,
+                                                scale_groups(g.n_embd)) : RAD_NONE,
+                (c.rotate || xrot) ? brow_slice(xrot ? w.x.q8 : w.rq, 0, T, g.n_embd)
+                                   : RAD_NONE,
+                (c.rotate || xrot) ? brow_slice(xrot ? w.x.s8 : w.rs, 0, T,
+                                                scale_groups(g.n_embd)) : RAD_NONE,
+                brow_slice(inj_prev, 0, T, c.hc),
+                brow_slice(gs.ye, 0, T * gs.top_k, g.n_embd),
+                brow_slice(gs.ew, 0, T, gs.top_k),
+                brow_slice(gs.sorted, 0, T * gs.top_k, 1),
+                shared ? brow_slice(gs.sh, 0, T, g.n_embd) : RAD_NONE,
+                shared ? brow_slice(gs.sg, 0, T, 1) : RAD_NONE);
+}
+
+inline void HyperConn::wread_sp(RadCtx* c_, int64_t r_h, int64_t rows,
+                                rad_buf x_sp, rad_buf q8_sp, rad_buf s8_sp,
+                                int64_t sp0) const {
+    const int64_t HN = hn();
+    RAD_ISSUE_N(c_, op_wread, rows,
+                brow_slice(w.h, r_h, rows, HN), RAD_W(w_norm), RAD_W(w_down), RAD_W(w_up),
+                c.inject ? RAD_W(w_inj) : RAD_NONE,
+                brow_slice(x_sp, sp0, rows, g.n_embd),
+                c.inject ? brow_slice(w.inj, r_h, rows, c.hc) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(q8_sp, sp0, rows, g.n_embd) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(s8_sp, sp0, rows, scale_groups(g.n_embd))
+                                   : RAD_NONE,
+                (c.rotate || xrot) ? brow_slice(q8_sp, sp0, rows, g.n_embd) : RAD_NONE,
+                (c.rotate || xrot) ? brow_slice(s8_sp, sp0, rows, scale_groups(g.n_embd))
+                                   : RAD_NONE,
+                brow_slice(inj_prev, r_h, rows, c.hc));
 }
 
 inline void HyperConn::read(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const {
@@ -489,6 +654,23 @@ inline void HyperConn::read(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) con
                                    : RAD_NONE,
                 (c.rotate || xrot) ? brow_slice(xrot ? w.x.s8 : w.rs, r0, rows,
                                                 scale_groups(g.n_embd)) : RAD_NONE);
+}
+
+inline void HyperConn::read_sp(RadCtx* c_, int64_t r_h, int64_t rows,
+                               rad_buf x_sp, rad_buf q8_sp, rad_buf s8_sp,
+                               int64_t sp0) const {
+    const int64_t HN = hn();
+    RAD_ISSUE_N(c_, op_read, rows,
+                brow_slice(w.h, r_h, rows, HN), RAD_W(w_norm), RAD_W(w_down), RAD_W(w_up),
+                c.inject ? RAD_W(w_inj) : RAD_NONE,
+                brow_slice(x_sp, sp0, rows, g.n_embd),
+                c.inject ? brow_slice(w.inj, r_h, rows, c.hc) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(q8_sp, sp0, rows, g.n_embd) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(s8_sp, sp0, rows, scale_groups(g.n_embd))
+                                   : RAD_NONE,
+                (c.rotate || xrot) ? brow_slice(q8_sp, sp0, rows, g.n_embd) : RAD_NONE,
+                (c.rotate || xrot) ? brow_slice(s8_sp, sp0, rows, scale_groups(g.n_embd))
+                                   : RAD_NONE);
 }
 
 /* ================================================================== control-vector steering
@@ -1142,6 +1324,15 @@ inline void HyperConn::write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) co
                 brow_slice(w.x.x, r0, rows, g.n_embd),
                 brow_slice(w.inj, r0, rows, c.hc),
                 brow_slice(w.h, r0, rows, hn()));
+}
+
+inline void HyperConn::write_sp(RadCtx* c_, int64_t r_h, int64_t rows,
+                                rad_buf x_sp, int64_t sp0) const {
+    if (!op_write) return;
+    RAD_ISSUE_N(c_, op_write, rows,
+                brow_slice(x_sp, sp0, rows, g.n_embd),
+                brow_slice(w.inj, r_h, rows, c.hc),
+                brow_slice(w.h, r_h, rows, hn()));
 }
 
 }  /* namespace arch */
