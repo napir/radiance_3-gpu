@@ -87,7 +87,7 @@ __device__ __forceinline__ void r2d_gemm_bf16_nt_m16_kernel_body(
 #pragma unroll
         for (int i = 0; i < MT; ++i) {
             float v = acc[i];
-            for (int off = WAVE / 2; off > 0; off >>= 1) v += __shfl_xor(v, off);
+            v = r2d_wave_sum(v);
             if (lane == 0) red[(col_local * SK + ksplit) * MT + i] = v;
         }
     }
@@ -182,7 +182,7 @@ __device__ __forceinline__ void r2d_gemv_bf16_body(
 #pragma unroll
         for (int c = 0; c < CPW; ++c) {
             float v = acc[i][c];
-            for (int off = WAVE / 2; off > 0; off >>= 1) v += __shfl_xor(v, off);
+            v = r2d_wave_sum(v);
             acc[i][c] = v;
         }
     if (SK == 1) {                                      /* uniform: no wave waits below */
@@ -248,7 +248,7 @@ static int gemv_bf16_launch(long a, long w, long c, int M, int K, int N, int sk,
     if (!kt || (M > 16 && kt > 4)) return -1;
     const int G = sk <= 8 && 8 % sk == 0 ? 8 / sk : 1;
     const bool big = G * sk > 8;
-    const int mt = M <= 2 ? 2 : M <= 4 ? 4 : M <= 8 ? 8 : M <= 16 ? 16 : 32;
+    const int mt = M <= 8 ? (M == 1 ? 2 : M) : M <= 16 ? M : 32;
     const int per = G * cpw;
     dim3 grid((unsigned)((N + per - 1) / per)), block((unsigned)(G * sk * WAVE));
     auto A = (const uint16_t*)a; auto Wp = (const uint16_t*)w; auto Cp = (__hip_bfloat16*)c;
@@ -263,8 +263,11 @@ static int gemv_bf16_launch(long a, long w, long c, int M, int K, int N, int sk,
     switch (kt) { case 1: GV(MT, 1, 1); break; case 2: GV(MT, 1, 2); break;                        \
                   case 4: GV(MT, 1, 4); break; default: GV(MT, 1, 8); break; }
     switch (mt) {
-      case 2: GV_KT(2); break;  case 4: GV_KT(4); break;
-      case 8: GV_KT(8); break;  case 16: GV_KT(16); break;
+      case 2: GV_KT(2); break;  case 3: GV_KT(3); break;  case 4: GV_KT(4); break;
+      case 5: GV_KT(5); break;  case 6: GV_KT(6); break;  case 7: GV_KT(7); break;
+      case 8: GV_KT(8); break;  case 9: GV_KT(9); break;   case 10: GV_KT(10); break;
+      case 11: GV_KT(11); break; case 12: GV_KT(12); break; case 13: GV_KT(13); break;
+      case 14: GV_KT(14); break; case 15: GV_KT(15); break; case 16: GV_KT(16); break;
       default:
         switch (kt) { case 1: GV1(32, 2, 1, 256); break; case 2: GV1(32, 2, 2, 256); break;
                       default: GV1(32, 2, 4, 256); break; }

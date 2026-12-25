@@ -97,15 +97,19 @@ int router_topk_scored(const RadArgs* a, Score score, bool has_vl = false, bool 
                     mask->rank != 1 || mask->shape[0] < lg.shape[0] || mask->dtype != RAD_I32 ||
                     !vl->data || !mask->data)))
         return RAD_E_SHAPE;
+    const int64_t bias_space = p_int(a, "bias_space", 0);
+    if (bias_space != 0 && bias_space != 1) return RAD_E_SHAPE;
+    const bool logit_bias = bias_space == 1;
     const int64_t gsz = grouped ? ne / ng : 0;
     for (int64_t r = 0; r < lg.shape[0]; ++r) {
         const RadTensor* bsel =
             (has_vl && ld_int(mask->dtype, mask->data, r * laststride(mask)) != 0) ? vl : &bias;
-        float scores[512], select[512], chosen[512];
+        float raw_l[512], scores[512], select[512], chosen[512];
         int index[512];
         float mx = -INFINITY, den = 0;
         for (int64_t e = 0; e < ne; ++e) {
             const float l = ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg));
+            raw_l[e] = l;
             scores[e] = l;
             mx = std::max(mx, l);
         }
@@ -116,7 +120,7 @@ int router_topk_scored(const RadArgs* a, Score score, bool has_vl = false, bool 
         }
         for (int64_t e = 0; e < ne; ++e) {
             if (score == Score::Softmax) scores[e] /= den;
-            select[e] = scores[e] + ldt(bsel, e * laststride(bsel));
+            select[e] = (logit_bias ? raw_l[e] : scores[e]) + ldt(bsel, e * laststride(bsel));
         }
         bool keep[512] = {};
         if (grouped) {

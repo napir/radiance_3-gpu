@@ -1970,7 +1970,7 @@ TEST(spec_ngram_sets_the_window_and_refuses_another) {
     CHECK_EQ(parse({}, &d), RAD_OK);
     CHECK_EQ(d.spec_ngram, 0);
     CHECK_EQ(d.spec_ngram_min, 2);
-    CHECK_EQ(d.spec_ngram_max, 4);
+    CHECK_EQ(d.spec_ngram_max, 12);
     Config c;
     CHECK_EQ(parse({ "--spec-ngram", "5" }, &c), RAD_OK);
     CHECK_EQ(c.spec_ngram, 5);

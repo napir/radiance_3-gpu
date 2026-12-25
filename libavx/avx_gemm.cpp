@@ -1606,15 +1606,15 @@ static void decode_e4m3_rows(const uint8_t* const* src, uint16_t* const* dst, co
                                        _mm512_mask_blend_epi16(h6, q2, q3));
     };
 #endif
+#if AVX_LEVEL >= 3
     for (int64_t r = 0; r < count; ++r) {
         if (r + kAhead < count) {
             const uintptr_t p = (uintptr_t)src[r + kAhead];
             for (uintptr_t q = p & ~(uintptr_t)63; q < p + (uintptr_t)n; q += 64)
-                __builtin_prefetch((const void*)q);
+                __builtin_prefetch((const void*)q, 0, 0);
         }
         const uint8_t* s = src[r];
         uint16_t*      d = dst[r];
-#if AVX_LEVEL >= 3
         int64_t i = 0;
         for (; i + 32 <= n; i += 32) {
             const __m512i ix = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(s + i)));
@@ -1625,10 +1625,49 @@ static void decode_e4m3_rows(const uint8_t* const* src, uint16_t* const* dst, co
             const __m512i ix = _mm512_cvtepu8_epi16(_mm256_maskz_loadu_epi8(k, s + i));
             _mm512_mask_storeu_epi16((void*)(d + i), k, pick(ix));
         }
-#else
-        for (int64_t i = 0; i < n; ++i) d[i] = lut[s[i]];
-#endif
     }
+#elif AVX_LEVEL == 2
+    const bool use_stream = (n & 15) == 0 && count >= 1024;
+    for (int64_t r = 0; r < count; ++r) {
+        if (r + kAhead < count) {
+            const uintptr_t p = (uintptr_t)src[r + kAhead];
+            for (uintptr_t q = p & ~(uintptr_t)63; q < p + (uintptr_t)n; q += 64)
+                __builtin_prefetch((const void*)q, 0, 0);
+        }
+        const uint8_t* s = src[r];
+        uint16_t*      d = dst[r];
+        int64_t i = 0;
+        auto pack16 = [&](int64_t off) {
+            const uint64_t w0 = (uint64_t)lut[s[off + 0]] | ((uint64_t)lut[s[off + 1]] << 16) |
+                                ((uint64_t)lut[s[off + 2]] << 32) | ((uint64_t)lut[s[off + 3]] << 48);
+            const uint64_t w1 = (uint64_t)lut[s[off + 4]] | ((uint64_t)lut[s[off + 5]] << 16) |
+                                ((uint64_t)lut[s[off + 6]] << 32) | ((uint64_t)lut[s[off + 7]] << 48);
+            const uint64_t w2 = (uint64_t)lut[s[off + 8]] | ((uint64_t)lut[s[off + 9]] << 16) |
+                                ((uint64_t)lut[s[off + 10]] << 32) | ((uint64_t)lut[s[off + 11]] << 48);
+            const uint64_t w3 = (uint64_t)lut[s[off + 12]] | ((uint64_t)lut[s[off + 13]] << 16) |
+                                ((uint64_t)lut[s[off + 14]] << 32) | ((uint64_t)lut[s[off + 15]] << 48);
+            return _mm256_set_epi64x((long long)w3, (long long)w2, (long long)w1, (long long)w0);
+        };
+        if (use_stream && (((uintptr_t)d & 31) == 0)) {
+            for (; i + 16 <= n; i += 16) _mm256_stream_si256((__m256i*)(d + i), pack16(i));
+        } else {
+            for (; i + 16 <= n; i += 16) _mm256_storeu_si256((__m256i*)(d + i), pack16(i));
+        }
+        for (; i < n; ++i) d[i] = lut[s[i]];
+    }
+    if (use_stream) _mm_sfence();
+#else
+    for (int64_t r = 0; r < count; ++r) {
+        if (r + kAhead < count) {
+            const uintptr_t p = (uintptr_t)src[r + kAhead];
+            for (uintptr_t q = p & ~(uintptr_t)63; q < p + (uintptr_t)n; q += 64)
+                __builtin_prefetch((const void*)q, 0, 0);
+        }
+        const uint8_t* s = src[r];
+        uint16_t*      d = dst[r];
+        for (int64_t i = 0; i < n; ++i) d[i] = lut[s[i]];
+    }
+#endif
 }
 
 /* A bf16 table's rows are the output: the decode is a copy. */

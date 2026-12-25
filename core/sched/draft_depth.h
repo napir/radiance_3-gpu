@@ -138,9 +138,10 @@ struct DraftDepthRow {
 };
 
 /* Round `round`'s statistic from its state, or a negative number when the state carries no law
- * (status != 1: a greedy row or a shortlist the proposer could not turn into Q). */
+ * (status not in {1, 2}: a shortlist the proposer could not turn into Q, or malformed row).
+ * status == 1 is a sampled row's q_temp-scaled Q; status == 2 is a greedy row's T=1 Q. */
 inline double draft_depth_stat(const RadMtpCoupleState& s, int round, int stat) {
-    if (s.status != 1 || s.round != round || s.count < 1 || s.count > 8) return -1.0;
+    if ((s.status != 1 && s.status != 2) || s.round != round || s.count < 1 || s.count > 8) return -1.0;
     double top = 0.0, own = -1.0;
     for (int i = 0; i < s.count; ++i) {
         const double q = s.q[i];

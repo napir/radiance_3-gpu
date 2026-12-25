@@ -79,7 +79,7 @@ __device__ __forceinline__ bool r2d_has_init(const void* p, int i32, int n) {
   return i32 ? ((const int*)p)[n] != 0 : ((const unsigned char*)p)[n] != 0;
 }
 
-template <int HPB, int ABF16>
+template <int HPB, int ABF16, bool SEP_GATE = false>
 __global__ __launch_bounds__(HPB * 32)
 void r2d_gdn_conv_prep_kernel(const unsigned short* __restrict__ x, long xpitch,
                               const unsigned short* __restrict__ wgt,
@@ -113,10 +113,55 @@ void r2d_gdn_conv_prep_kernel(const unsigned short* __restrict__ x, long xpitch,
     if (n < 0) return;
   }
   const bool first = (t0 == 0);
+  const int units = 2 * Hg + H;
 
-  // ---- the gating half, on one workgroup per chunk ----------------------------------------
-  // g and beta depend only on a and b; computed by the y == 0 workgroups instead of a launch.
-  if (blockIdx.y == 0) {
+  // ---- the gating half ---------------------------------------------------------------------
+  // With SEP_GATE (small T), y >= units launches one lightweight 1-wave block per (chunk, hv).
+  // Otherwise blockIdx.y == 0 runs the gating loop before its convolution work.
+  if constexpr (SEP_GATE) {
+    if ((int)blockIdx.y >= units) {
+      const int hv = (int)blockIdx.y - units;
+      const float alog = __expf(A_log[hv]), dtb = dt_bias[hv];
+      const int i0 = 2 * lane, i1 = i0 + 1;
+      float g0 = 0.0f, g1 = 0.0f;
+      if (i0 < rows)
+        g0 = -alog * cp_softplus(cp_ab<ABF16>(av, (size_t)(bos + t0 + i0) * ab_stride + hv)
+                                 + dtb, sp_thr);
+      if (i1 < rows)
+        g1 = -alog * cp_softplus(cp_ab<ABF16>(av, (size_t)(bos + t0 + i1) * ab_stride + hv)
+                                 + dtb, sp_thr);
+      float p = g0 + g1;
+#if defined(__HIP_DEVICE_COMPILE__)
+      {
+        float t;
+        asm("v_add_f32_dpp %0, %1, %1 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t) : "v"(p)); p = t;
+        asm("v_add_f32_dpp %0, %1, %1 row_shr:2 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t) : "v"(p)); p = t;
+        asm("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t) : "v"(p)); p = t;
+        asm("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t) : "v"(p)); p = t;
+        const float lo16 = __builtin_amdgcn_readlane(p, 15);
+        if (lane >= 16) p += lo16;
+      }
+#else
+#pragma unroll
+      for (int d = 1; d < 32; d <<= 1) {
+        const float o = __shfl_up(p, d, 32);
+        if (lane >= d) p += o;
+      }
+#endif
+      const float pre = p - (g0 + g1);
+      if (i0 < rows) {
+        go[(size_t)(bos + t0 + i0) * H + hv] = pre + g0;
+        beta[(size_t)(bos + t0 + i0) * H + hv] = 1.0f / (1.0f + __expf(
+            -cp_ab<ABF16>(bv, (size_t)(bos + t0 + i0) * ab_stride + hv)));
+      }
+      if (i1 < rows) {
+        go[(size_t)(bos + t0 + i1) * H + hv] = pre + g0 + g1;
+        beta[(size_t)(bos + t0 + i1) * H + hv] = 1.0f / (1.0f + __expf(
+            -cp_ab<ABF16>(bv, (size_t)(bos + t0 + i1) * ab_stride + hv)));
+      }
+      return;
+    }
+  } else if (blockIdx.y == 0) {
     for (int hv = warp; hv < H; hv += HPB) {
       const float alog = __expf(A_log[hv]), dtb = dt_bias[hv];
       const int i0 = 2 * lane, i1 = i0 + 1;
@@ -168,8 +213,9 @@ void r2d_gdn_conv_prep_kernel(const unsigned short* __restrict__ x, long xpitch,
   float wt[CP_W][CP_DPL], bs[CP_DPL];
 #pragma unroll
   for (int c = 0; c < CP_DPL; ++c) {
-#pragma unroll
-    for (int i = 0; i < CP_W; ++i) wt[i][c] = bf2f(wgt[(size_t)(d0 + c) * CP_W + i]);
+    const ushort4 wv = *(const ushort4*)(wgt + (size_t)(d0 + c) * CP_W);
+    wt[0][c] = bf2f(wv.x); wt[1][c] = bf2f(wv.y);
+    wt[2][c] = bf2f(wv.z); wt[3][c] = bf2f(wv.w);
     bs[c] = bias ? bf2f(bias[d0 + c]) : 0.0f;
   }
 
@@ -219,14 +265,13 @@ void r2d_gdn_conv_prep_kernel(const unsigned short* __restrict__ x, long xpitch,
   const int hq = unit, hk = unit - Hg, hv = unit - 2 * Hg;
   const int region = (unit < Hg) ? 0 : ((unit < 2 * Hg) ? 1 : 2);
 
+  ushort4 cur_raw = (rows > 0) ? *(const ushort4*)xp : make_ushort4(0, 0, 0, 0);
   for (int t = 0; t < rows; ++t) {
+    const ushort4 next_raw = (t + 1 < rows) ? *(const ushort4*)(xp + (size_t)(t + 1) * xpitch)
+                                            : make_ushort4(0, 0, 0, 0);
     float o[CP_DPL];
-    {
-      const unsigned short* xr = xp + (size_t)t * xpitch;
-      const ushort4 raw = *(const ushort4*)xr;
-      win[CP_W - 1][0] = bf2f(raw.x); win[CP_W - 1][1] = bf2f(raw.y);
-      win[CP_W - 1][2] = bf2f(raw.z); win[CP_W - 1][3] = bf2f(raw.w);
-    }
+    win[CP_W - 1][0] = bf2f(cur_raw.x); win[CP_W - 1][1] = bf2f(cur_raw.y);
+    win[CP_W - 1][2] = bf2f(cur_raw.z); win[CP_W - 1][3] = bf2f(cur_raw.w);
 #pragma unroll
     for (int c = 0; c < CP_DPL; ++c) {
       float acc = bs[c];
@@ -257,6 +302,7 @@ void r2d_gdn_conv_prep_kernel(const unsigned short* __restrict__ x, long xpitch,
     for (int i = 0; i < CP_W - 1; ++i)
 #pragma unroll
       for (int c = 0; c < CP_DPL; ++c) win[i][c] = win[i + 1][c];
+    cur_raw = next_raw;
   }
 }
 
@@ -273,9 +319,11 @@ extern "C" int r2d_gdn_conv_prep_w4_h128_bf16(
   int hpb = 8;
   while (hpb > 1 && (Hg % hpb || H % hpb)) hpb >>= 1;
   const int nchunk_ub = (T + CP_BT - 1) / CP_BT + N;
-  dim3 grid(nchunk_ub, units / hpb), blk(hpb * 32);
-#define CP_LAUNCH(P, AB)                                                                      \
-  hipLaunchKernelGGL((r2d_gdn_conv_prep_kernel<P, AB>), grid, blk, 0, (hipStream_t)stream,     \
+  const bool sep_gate = ((T + CP_BT - 1) / CP_BT) * (units / hpb) <= 384;
+  dim3 grid = sep_gate ? dim3(nchunk_ub, units + H) : dim3(nchunk_ub, units / hpb);
+  dim3 blk(sep_gate ? 32 : hpb * 32);
+#define CP_LAUNCH(P, AB, SG)                                                                  \
+  hipLaunchKernelGGL((r2d_gdn_conv_prep_kernel<P, AB, SG>), grid, blk, 0, (hipStream_t)stream,\
                      (const unsigned short*)x, xpitch, (const unsigned short*)wgt,            \
                      (const unsigned short*)bias, (unsigned short*)cstate,                    \
                      cs_seq, cs_dim, cs_tok, (const int*)cache_idx, ci_stride,                \
@@ -284,11 +332,15 @@ extern "C" int r2d_gdn_conv_prep_w4_h128_bf16(
                      (unsigned short*)k, (unsigned short*)v, (float*)g, (float*)beta,         \
                      (const int*)cu, N, H, Hg, softplus_thr)
 #define CP_SWITCH(AB)                                                                         \
-  switch (hpb) {                                                                              \
-    case 8: CP_LAUNCH(8, AB); break;                                                          \
-    case 4: CP_LAUNCH(4, AB); break;                                                          \
-    case 2: CP_LAUNCH(2, AB); break;                                                          \
-    default: CP_LAUNCH(1, AB); break;                                                         \
+  if (sep_gate) {                                                                             \
+    CP_LAUNCH(1, AB, true);                                                                   \
+  } else {                                                                                    \
+    switch (hpb) {                                                                            \
+      case 8: CP_LAUNCH(8, AB, false); break;                                                 \
+      case 4: CP_LAUNCH(4, AB, false); break;                                                 \
+      case 2: CP_LAUNCH(2, AB, false); break;                                                 \
+      default: CP_LAUNCH(1, AB, false); break;                                                \
+    }                                                                                         \
   }
   if (ab_is_bf16) { CP_SWITCH(1); } else { CP_SWITCH(0); }
 #undef CP_SWITCH

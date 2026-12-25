@@ -149,6 +149,8 @@ static const Tol kTol[] = {
     { "all_reduce",   "f32",      1e-6 },
     { "all_reduce",   "*",        4e-3 },
     { "all_gather",   "*",        0.0  },
+    { "ar_reduce_scatter", "*",   0.0  },
+    { "all_gather_pack", "*",     0.0  },
     { "*",            "f32",      1e-5 },
     { "*",            "bf16",     6e-3 },
     { "*",            "f16",      3e-3 },

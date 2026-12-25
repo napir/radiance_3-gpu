@@ -27,8 +27,12 @@ namespace {
 
 bool vision_metadata(std::string_view k) {
     return (k.starts_with("vision_config.") && k != "vision_config._name_or_path") ||
+           k.starts_with("vision_encoder.") ||
            k.starts_with("processor.image_processor.") ||
            k.starts_with("processor.video_processor.") ||
+           k == "processor.image_token" || k == "processor.image_break_token" ||
+           k == "processor.image_end_token" || k == "spatial_merge_size" ||
+           k == "image_token_index" ||
            k == "vision_soft_tokens_per_image" || k == "image_token_id" ||
            k == "video_token_id" || k == "boi_token_id" || k == "eoi_token_id" ||
            k == "text_config.use_bidirectional_attention" || k == "use_bidirectional_attention";
@@ -108,30 +112,33 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
     /* The families this tool extends, each with its tower's vision_config.model_type. */
     const std::string arch = base.str(h.arch_id);
     const bool inkling = arch == "inkling2";
-    const char* tower = inkling ? "inkling2_vision" : "gemma4_vision";
-    if ((arch != "gemma4" && !inkling) || *base.str(h.quant) ||
+    const bool nemochonk = arch == "nemochonk";
+    const char* tower = inkling ? "inkling2_vision" : nemochonk ? "pixtral" : "gemma4_vision";
+    if ((arch != "gemma4" && !inkling && !nemochonk) ||
+        (*base.str(h.quant) && !nemochonk) ||
         *base.get_s("radiance.encoder", "") || !base.vocab()) {
-        RAD_ERR("--add-vision requires a text-only gemma4 MoE or inkling2 container with its "
-                "original vocab");
+        RAD_ERR("--add-vision requires a text-only gemma4 MoE, inkling2, or nemochonk container "
+                "with its original vocab");
         return RAD_E_UNSUPPORTED;
     }
     Checkpoint ck;
     if (!config_dir.empty()) ck.set_meta_dir(config_dir);
     RAD_TRY(ck.open(input));
     const MetaOwn& source = ck.meta();
-    /* Inkling 2 ships its experts NVFP4 and MXFP8 (the source states a quant); its tower is bf16
-     * all the same, which `provide` below insists on, weight by weight. */
-    if (ck.is_gguf() || source.arch != arch || (!source.quant.empty() && !inkling) ||
+    /* Inkling 2 and NemoChonk ship quantised experts (the source states a quant); their vision
+     * towers are BF16 all the same, which `provide` below insists on, weight by weight. */
+    if (ck.is_gguf() || source.arch != arch || (!source.quant.empty() && !inkling && !nemochonk) ||
         source.m.n_expert <= 0 ||
         std::string_view(rad_meta_gets(&source.m, "vision_config.model_type", "")) != tower) {
         RAD_ERR("--add-vision requires a %s safetensors source with %s config",
-                inkling ? "Inkling 2" : "Gemma 4 MoE", tower);
+                inkling ? "Inkling 2" : nemochonk ? "NemoChonk" : "Gemma 4 MoE", tower);
         return RAD_E_UNSUPPORTED;
     }
 
     MetaOwn meta;
-    meta.arch = base.str(h.arch_id);
-    meta.name = base.str(h.model_name);
+    meta.arch  = base.str(h.arch_id);
+    meta.name  = base.str(h.model_name);
+    meta.quant = base.str(h.quant);
     meta.m = source.m;
     for (const auto& [key, expected] : std::initializer_list<std::pair<const char*, int64_t>>{
              {"n_layers", source.m.n_layers}, {"n_embd", source.m.n_embd},
@@ -186,12 +193,20 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
         return RAD_E_INVAL;
     }
     /* Gemma 4 numbers its media tokens in the config; Inkling 2's are vocabulary words the
-     * engine resolves at startup (mm::Processor::init). */
-    for (int32_t id : {media.tok_image, media.tok_video, media.tok_start, media.tok_end}) {
-        if (inkling) break;
-        if (id < 0 || (uint32_t)id >= base.vocab().h->n_tokens) {
-            RAD_ERR("--add-vision: media token %d is outside the base vocabulary", id);
+     * engine resolves at startup (mm::Processor::init); Pixtral (NemoChonk) numbers tok_image and
+     * resolves [IMG]/[IMG_BREAK]/[IMG_END] from the vocabulary at startup. */
+    if (nemochonk) {
+        if (media.tok_image < 0 || (uint32_t)media.tok_image >= base.vocab().h->n_tokens) {
+            RAD_ERR("--add-vision: media token %d is outside the base vocabulary", media.tok_image);
             return RAD_E_INVAL;
+        }
+    } else {
+        for (int32_t id : {media.tok_image, media.tok_video, media.tok_start, media.tok_end}) {
+            if (inkling) break;
+            if (id < 0 || (uint32_t)id >= base.vocab().h->n_tokens) {
+                RAD_ERR("--add-vision: media token %d is outside the base vocabulary", id);
+                return RAD_E_INVAL;
+            }
         }
     }
 
@@ -237,7 +252,8 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
     Program prog;
     RAD_TRY(rad_tools_declare(plugins, meta.m, ctx, &prog, {}, nullptr, provide, false));
     if (prog.encoder_name != "vision" ||
-        prog.encoder.modalities != (inkling ? RAD_MM_IMAGE : (RAD_MM_IMAGE | RAD_MM_VIDEO)) ||
+        prog.encoder.modalities !=
+            ((inkling || nemochonk) ? RAD_MM_IMAGE : (RAD_MM_IMAGE | RAD_MM_VIDEO)) ||
         prog.encoder.n_embd != meta.m.n_embd || prog.encoder.patch_dim != media.patch_dim() ||
         prog.encoder.merge != (int64_t)media.merge * media.merge ||
         (int64_t)std::max(media.image_soft_tokens, media.video_soft_tokens) * prog.encoder.merge >
@@ -284,8 +300,12 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
         }
         const auto it = vision.find(w.source);
         const CkptWeight* cw = it == vision.end() ? nullptr : &it->second;
-        if (!cw || !w.enc_known || cw->rank != w.decl.rank ||
-            !std::equal(cw->shape, cw->shape + cw->rank, w.decl.shape)) {
+        const bool same_shape = cw && cw->rank == w.decl.rank &&
+                                std::equal(cw->shape, cw->shape + cw->rank, w.decl.shape);
+        const bool flat_conv = cw && w.decl.rank == 2 && cw->rank >= 2 &&
+                               cw->shape[0] == w.decl.shape[0] &&
+                               cw->rows * cw->cols == w.decl.shape[0] * w.decl.shape[1];
+        if (!cw || !w.enc_known || (!same_shape && !flat_conv)) {
             RAD_ERR("--add-vision: missing or wrong shape for '%s'", w.source.c_str());
             return cw ? RAD_E_SHAPE : RAD_E_NOTFOUND;
         }

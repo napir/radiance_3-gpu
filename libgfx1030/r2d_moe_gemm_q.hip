@@ -1597,26 +1597,42 @@ void moe_w4nl_pf_dot4_kernel(
             for (uint32_t r = 0; r < 4u; ++r)
 #pragma unroll
                 for (uint32_t cc = 0; cc < 8u; ++cc) acc[r][cc] = 0;
+            auto dot_half = [&](const v4u& av, const v4u& bw, uint32_t coff) {
+                const uint32_t au[4] = { av[0], av[1], av[2], av[3] };
+                const uint32_t bu[4] = { bw[0], bw[1], bw[2], bw[3] };
+#pragma unroll
+                for (uint32_t r = 0u; r < 4u; ++r)
+#pragma unroll
+                    for (uint32_t cc = 0u; cc < 4u; ++cc)
+                        acc[r][coff + cc] = r2d_sdot4((int)au[r], (int)bu[cc], acc[r][coff + cc]);
+            };
+            v4u av0 = *(const v4u*)&sA[buf][0][rbase];
+            v4u b0  = *(const v4u*)&sB[buf][0][c0];
 #pragma unroll 1
-            for (uint32_t kq = 0; kq < 4u; ++kq) {
-                const uint32_t xor_ab = kq << 3;
-                const uint32_t ia  = rbase ^ xor_ab;
-                const uint32_t ib0 = c0 ^ xor_ab;
-                const uint32_t ib1 = c1 ^ xor_ab;
-#pragma unroll 2
-                for (uint32_t ki = 0; ki < 4u; ++ki) {
-                    const uint32_t kp = kq * 4u + ki;
-                    const v4u av = *(const v4u*)&sA[buf][kp][ia];
-                    const v4u b0 = *(const v4u*)&sB[buf][kp][ib0];
-                    const v4u b1 = *(const v4u*)&sB[buf][kp][ib1];
-                    const uint32_t au[4] = { av[0], av[1], av[2], av[3] };
-                    const uint32_t bu[8] = { b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3] };
-#pragma unroll
-                    for (uint32_t r = 0; r < 4u; ++r)
-#pragma unroll
-                        for (uint32_t cc = 0; cc < 8u; ++cc)
-                            acc[r][cc] = r2d_sdot4((int)au[r], (int)bu[cc], acc[r][cc]);
-                }
+            for (uint32_t kp = 0u; kp < 14u; kp += 2u) {
+                const uint32_t xor0 = (kp >> 2) << 3;
+                v4u b1 = *(const v4u*)&sB[buf][kp][c1 ^ xor0];
+                dot_half(av0, b0, 0u);
+                const uint32_t kp1 = kp + 1u, xor1 = (kp1 >> 2) << 3;
+                const v4u av1 = *(const v4u*)&sA[buf][kp1][rbase ^ xor1];
+                b0 = *(const v4u*)&sB[buf][kp1][c0 ^ xor1];
+                dot_half(av0, b1, 4u);
+                b1 = *(const v4u*)&sB[buf][kp1][c1 ^ xor1];
+                dot_half(av1, b0, 0u);
+                const uint32_t kp2 = kp + 2u, xor2 = (kp2 >> 2) << 3;
+                av0 = *(const v4u*)&sA[buf][kp2][rbase ^ xor2];
+                b0  = *(const v4u*)&sB[buf][kp2][c0 ^ xor2];
+                dot_half(av1, b1, 4u);
+            }
+            {
+                v4u b1 = *(const v4u*)&sB[buf][14u][c1 ^ 24u];
+                dot_half(av0, b0, 0u);
+                const v4u av1 = *(const v4u*)&sA[buf][15u][rbase ^ 24u];
+                b0 = *(const v4u*)&sB[buf][15u][c0 ^ 24u];
+                dot_half(av0, b1, 4u);
+                b1 = *(const v4u*)&sB[buf][15u][c1 ^ 24u];
+                dot_half(av1, b0, 0u);
+                dot_half(av1, b1, 4u);
             }
             float asv[4], wsv[8];
 #pragma unroll
@@ -1681,14 +1697,16 @@ void moe_w4nl_pf_dot4_dn_g_kernel(
     const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
     uint16_t* __restrict__ Y, const uint32_t* __restrict__ map,
     uint32_t T, uint32_t N, uint32_t n_expert, uint32_t top_k,
-    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode, const MoeTab tab) {
+    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode, const MoeTab tab,
+    uint32_t col_off) {
     (void)sorted;
     (void)top_k;
     (void)tab;
     const uint32_t mb = blockIdx.y;
     if (mb >= map[0]) return;
-    const uint32_t n0_base = blockIdx.x * (G * 128u);
-    if (n0_base >= N) return;
+    const uint32_t y_col0 = blockIdx.x * (G * 128u);
+    if (y_col0 >= N) return;
+    const uint32_t n0_base = col_off + y_col0;
     const uint32_t e  = (uint32_t)__builtin_amdgcn_readfirstlane((int)map[1 + 2 * mb]);
     const uint32_t r0 = (uint32_t)__builtin_amdgcn_readfirstlane((int)map[2 + 2 * mb]);
     const uint32_t tid = threadIdx.x;
@@ -1697,7 +1715,7 @@ void moe_w4nl_pf_dot4_dn_g_kernel(
         const uint32_t live = (uint32_t)__builtin_amdgcn_readfirstlane(off[n_expert]);
         const uint32_t ra = r0 > live ? r0 : live;
         const uint32_t rb = (r0 + 64u < T) ? (r0 + 64u) : T;
-        moeq_zero_cols(Y, y_ld, ra, rb, n0_base, G * 128u, vec_y, tid);
+        moeq_zero_cols(Y, y_ld, ra, rb, y_col0, G * 128u, vec_y, tid);
         return;
     }
 
@@ -1716,7 +1734,7 @@ void moe_w4nl_pf_dot4_dn_g_kernel(
     const MoeCls& C = cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
     const uint32_t fc = C.n;
     if (n0_base >= fc) {
-        moeq_zero_cols(Y, y_ld, rs, re, n0_base, G * 128u, vec_y, tid);
+        moeq_zero_cols(Y, y_ld, rs, re, y_col0, G * 128u, vec_y, tid);
         return;
     }
 
@@ -1800,26 +1818,42 @@ void moe_w4nl_pf_dot4_dn_g_kernel(
             for (uint32_t r = 0; r < 4u; ++r)
 #pragma unroll
                 for (uint32_t cc = 0; cc < 8u; ++cc) acc[r][cc] = 0;
+            auto dot_half = [&](const v4u& av, const v4u& bw, uint32_t coff) {
+                const uint32_t au[4] = { av[0], av[1], av[2], av[3] };
+                const uint32_t bu[4] = { bw[0], bw[1], bw[2], bw[3] };
+#pragma unroll
+                for (uint32_t r = 0u; r < 4u; ++r)
+#pragma unroll
+                    for (uint32_t cc = 0u; cc < 4u; ++cc)
+                        acc[r][coff + cc] = r2d_sdot4((int)au[r], (int)bu[cc], acc[r][coff + cc]);
+            };
+            v4u av0 = *(const v4u*)&sA[buf][0][rbase];
+            v4u b0  = *(const v4u*)&sB[buf][0][c0];
 #pragma unroll 1
-            for (uint32_t kq = 0; kq < 4u; ++kq) {
-                const uint32_t xor_ab = kq << 3;
-                const uint32_t ia  = rbase ^ xor_ab;
-                const uint32_t ib0 = c0 ^ xor_ab;
-                const uint32_t ib1 = c1 ^ xor_ab;
-#pragma unroll 2
-                for (uint32_t ki = 0; ki < 4u; ++ki) {
-                    const uint32_t kp = kq * 4u + ki;
-                    const v4u av = *(const v4u*)&sA[buf][kp][ia];
-                    const v4u b0 = *(const v4u*)&sB[buf][kp][ib0];
-                    const v4u b1 = *(const v4u*)&sB[buf][kp][ib1];
-                    const uint32_t au[4] = { av[0], av[1], av[2], av[3] };
-                    const uint32_t bu[8] = { b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3] };
-#pragma unroll
-                    for (uint32_t r = 0; r < 4u; ++r)
-#pragma unroll
-                        for (uint32_t cc = 0; cc < 8u; ++cc)
-                            acc[r][cc] = r2d_sdot4((int)au[r], (int)bu[cc], acc[r][cc]);
-                }
+            for (uint32_t kp = 0u; kp < 14u; kp += 2u) {
+                const uint32_t xor0 = (kp >> 2) << 3;
+                v4u b1 = *(const v4u*)&sB[buf][kp][c1 ^ xor0];
+                dot_half(av0, b0, 0u);
+                const uint32_t kp1 = kp + 1u, xor1 = (kp1 >> 2) << 3;
+                const v4u av1 = *(const v4u*)&sA[buf][kp1][rbase ^ xor1];
+                b0 = *(const v4u*)&sB[buf][kp1][c0 ^ xor1];
+                dot_half(av0, b1, 4u);
+                b1 = *(const v4u*)&sB[buf][kp1][c1 ^ xor1];
+                dot_half(av1, b0, 0u);
+                const uint32_t kp2 = kp + 2u, xor2 = (kp2 >> 2) << 3;
+                av0 = *(const v4u*)&sA[buf][kp2][rbase ^ xor2];
+                b0  = *(const v4u*)&sB[buf][kp2][c0 ^ xor2];
+                dot_half(av1, b1, 4u);
+            }
+            {
+                v4u b1 = *(const v4u*)&sB[buf][14u][c1 ^ 24u];
+                dot_half(av0, b0, 0u);
+                const v4u av1 = *(const v4u*)&sA[buf][15u][rbase ^ 24u];
+                b0 = *(const v4u*)&sB[buf][15u][c0 ^ 24u];
+                dot_half(av0, b1, 4u);
+                b1 = *(const v4u*)&sB[buf][15u][c1 ^ 24u];
+                dot_half(av1, b0, 0u);
+                dot_half(av1, b1, 4u);
             }
             float asv[4], wsv[8];
 #pragma unroll
@@ -1837,7 +1871,7 @@ void moe_w4nl_pf_dot4_dn_g_kernel(
                     out[r][cc] = __builtin_fmaf((float)acc[r][cc], asv[r] * wsv[cc], prev);
                 }
             if (cur_st + 1u == steps_per_g) {
-                moeq_store_8x1(Y, y_ld, rs, nrows, n0_base + cur_g * 128u, N, wm, rbase, c0, c1,
+                moeq_store_8x1(Y, y_ld, rs, nrows, y_col0 + cur_g * 128u, N, wm, rbase, c0, c1,
                                true, vec_y, out);
             }
         }
@@ -2421,13 +2455,24 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
         if (Nc[q] > N) N = Nc[q];
         if (Kc[q] > K) K = Kc[q];
     }
+    const long long col_off = r2d_geti_or(a, "col_off", 0);
+    const long long col_n   = r2d_geti_or(a, "col_n", 0);
+    if (col_off < 0 || col_n < 0) return R2D_NO(RAD_E_SHAPE);
+    const bool stripped = (col_n > 0 || col_off != 0);
+    if (stripped) {
+        if constexpr (W4 != 2) return R2D_NO(RAD_E_UNSUPPORTED);
+        if (ncls != 4 || parts != 1 || col_n <= 0 ||
+            (col_off % 128) != 0 || (col_n % 128) != 0 || col_n > N || col_off > N - col_n)
+            return R2D_NO(RAD_E_SHAPE);
+    }
     if (Aq->dtype != (ai8 ? RAD_I8 : RAD_F8E4M3) || As->dtype != RAD_F32 ||
         Y->dtype != RAD_BF16)
         return R2D_NO(RAD_E_DTYPE);
     if (sorted->dtype != RAD_I32 || off->dtype != RAD_I32) return R2D_NO(RAD_E_DTYPE);
 
     long long T = 0;
-    const long long y_ld = r2d_rows_pitch(Y, N, &T);
+    const long long N_out = stripped ? col_n : N;
+    const long long y_ld = r2d_rows_pitch(Y, N_out, &T);
     if (y_ld < 0 || T <= 0) return R2D_NO(RAD_E_STRIDE);
     long long M = 0;
     const long long a_ld = r2d_rows_pitch(Aq, K, &M);
@@ -2443,6 +2488,7 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
     const bool a_sorted = ord && !std::strcmp(ord, "sorted");
     if (ord && !a_sorted && std::strcmp(ord, "token")) return R2D_NO(RAD_E_UNSUPPORTED);
     if (M < (a_sorted ? T : (T + top_k - 1) / top_k)) return R2D_NO(RAD_E_SHAPE);
+    if (stripped && !a_sorted) return R2D_NO(RAD_E_UNSUPPORTED);
 
     /* The code table, from the dtype the layout hook accepted: w4nla8h's levels, w5nl64a8h's
      * magnitudes, or two's complement for w4a8 and w4a8h. */
@@ -2563,6 +2609,49 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
     /* The band: a decode step takes the (tile, run) form (the kernel's ES note) and runs of several
      * rows take the prefill forms; moeq_decode_band has the crossover. */
     const int form = g_moe_prefill_form;
+    if (stripped) {
+        if constexpr (W4 == 2) {
+            if (moeq_decode_band(T, n_expert) || g_moe_prefill_form == 2 || g_moe_prefill_form == 3)
+                return R2D_NO(RAD_E_UNSUPPORTED);
+            bool all_same_n = true, has_k128 = false;
+            for (int q = 0; q < ncls; ++q) {
+                all_same_n = all_same_n && (Nc[q] == N);
+                has_k128   = has_k128 || (Kc[q] == 128);
+            }
+            const unsigned gx = (unsigned)mapcap;
+            const bool mod5 = ((col_n / kPrefillCols) % 5u) == 0u;
+            const bool mod4 = ((col_n / kPrefillCols) % 4u) == 0u;
+            if (!map || !(mode & kModeNl) || !(mode & kModeAi8) || gx > 65535u ||
+                !all_same_n || !has_k128 || (!mod5 && !mod4))
+                return R2D_NO(RAD_E_UNSUPPORTED);
+            rc = R2D_EMIT(stream, moe_blockmap_kernel, dim3(1), dim3(256), 0,
+                          (const int32_t*)off->data, (uint32_t)n_expert, (uint32_t)T,
+                          (uint32_t)kAlignRows, (uint32_t)mapcap, (uint32_t*)a->scratch, 0u);
+            if (rc == RAD_OK) {
+                if (mod5) {
+                    rc = R2D_EMIT(stream, (&moe_w4nl_pf_dot4_dn_g_kernel<5u>),
+                                  dim3((unsigned)(col_n / (5 * kPrefillCols)), gx), dim3(256), 0,
+                                  (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
+                                  (const int32_t*)sorted->data, (const int32_t*)off->data,
+                                  (uint16_t*)Y->data, map, (uint32_t)T, (uint32_t)col_n,
+                                  (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)a_ld,
+                                  (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv, (uint32_t)col_off);
+                } else {
+                    rc = R2D_EMIT(stream, (&moe_w4nl_pf_dot4_dn_g_kernel<4u>),
+                                  dim3((unsigned)(col_n / (4 * kPrefillCols)), gx), dim3(256), 0,
+                                  (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
+                                  (const int32_t*)sorted->data, (const int32_t*)off->data,
+                                  (uint16_t*)Y->data, map, (uint32_t)T, (uint32_t)col_n,
+                                  (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)a_ld,
+                                  (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv, (uint32_t)col_off);
+                }
+            }
+            if (rc != RAD_OK) return rc;
+            return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
+        }
+        return R2D_NO(RAD_E_UNSUPPORTED);
+    }
+
     if ((form == 0 && moeq_decode_band(T, n_expert)) || form == 2) {
         /* The decode band's launches have chained forms (r2d_chain.h); the prefill forms have
          * none, as libr4d's. */
@@ -2712,8 +2801,13 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                     }
                     if (map && (mode & kModeNl) && (mode & kModeAi8) && gx <= 65535u) {
                         if (all_same_n && has_k128 && T >= 15360 && (nyw % 4u) == 0u)
-                            rc = go(&moe_w4nl_pf_dot4_dn_g_kernel<4u>, dim3(nyw / 4u, gx),
-                                    dim3(256), map);
+                            rc = R2D_EMIT(stream, (&moe_w4nl_pf_dot4_dn_g_kernel<4u>),
+                                          dim3(nyw / 4u, gx), dim3(256), 0,
+                                          (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
+                                          (const int32_t*)sorted->data, (const int32_t*)off->data,
+                                          (uint16_t*)Y->data, map, (uint32_t)T, (uint32_t)N,
+                                          (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)a_ld,
+                                          (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv, 0u);
                         else
                             rc = go(&moe_w4nl_pf_dot4_kernel<true>, dim3(nyw, gx), dim3(256), map);
                     } else if (map && (mode & kModeNl) && gx <= 65535u)

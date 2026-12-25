@@ -11,11 +11,13 @@
 #include "text/tokenizer.h"
 #include "text/tokenizer_grapheme.h"
 #include "text/tokenizer_regex.h"
+#include "text/tokenizer_util.h"
 #include "text/gguf.h"
 
 #include "util/json.h"
 #include "rad_internal.h"
 
+#include <algorithm>
 #include <cstring>
 #include <new>
 
@@ -189,6 +191,10 @@ bool strip_digit_groups3(const std::string& pat, std::string* rest) {
     size_t found = 0;
     for (const std::string& a : alts) {
         if (a == kDigitGroups3Pn || a == kDigitGroups3D) { ++found; continue; }
+        /* Tekken v15 carries an unreachable `\p{N}{1,2}` fallback immediately after
+         * `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))`. Keeping it in the non-digit split would let the
+         * DFA consume digit runs in pairs before apply_digit_groups3 sees them. */
+        if (found && (a == "\\p{N}{1,2}" || a == "\\d{1,2}")) continue;
         if (!out.empty()) out += '|';
         out += a;
     }
@@ -722,7 +728,8 @@ void read_config_json(const std::string& dir, VocabBuild& out, bool use_post_pro
     const int32_t bos = token_id("bos_token"), eos = token_id("eos_token");
     if (out.bos < 0 || (!use_post_processor_ids && bos >= 0)) out.bos = bos;
     if (out.eos < 0 || (!use_post_processor_ids && eos >= 0)) out.eos = eos;
-    out.pad = token_id("pad_token");
+    const int32_t pad = token_id("pad_token");
+    if (pad >= 0 || out.pad < 0) out.pad = pad;
     out.unk = out.unk >= 0 ? out.unk : token_id("unk_token");
     out.sep = token_id("sep_token");
     out.eot = eos >= 0 ? eos : out.eos;
@@ -929,7 +936,310 @@ int interpret_tokenizer_json(const json& j, uint64_t id_limit, const char* origi
     return RAD_OK;
 }
 
+/* --- Mistral Tekken (v3..v15) tekken.json ------------------------------------------------- */
+
+bool decode_base64_str(std::string_view in, std::string* out) {
+    static const int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    };
+    out->clear();
+    out->reserve((in.size() * 3) / 4);
+    uint32_t acc = 0;
+    int bits = 0;
+    bool pad = false;
+    for (unsigned char c : in) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        const int8_t v = kDec[c];
+        if (v == -2) { pad = true; continue; }
+        if (v < 0 || pad) return false;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out->push_back((char)((acc >> bits) & 0xFFu));
+        }
+    }
+    return true;
+}
+
+bool is_tekken_json(const json& j) {
+    return j.is_object() && !get(j, "model") && get(j, "config") && get(j, "vocab") &&
+           get(j, "special_tokens");
+}
+
+int interpret_tekken_json(const json& j, uint64_t id_limit, const char* origin, VocabBuild& out) {
+    const json* cfg = get(j, "config");
+    const json* vocab = get(j, "vocab");
+    const json* specials = get(j, "special_tokens");
+    if (!cfg || !cfg->is_object() || !vocab || !vocab->is_array() ||
+        !specials || !specials->is_array()) {
+        RAD_ERR("%s: tekken.json requires config object, vocab array and special_tokens array",
+                origin);
+        return RAD_E_FORMAT;
+    }
+
+    const std::string pat = str_or(*cfg, "pattern", "");
+    if (pat.empty()) {
+        RAD_ERR("%s: tekken.json config.pattern is missing or empty", origin);
+        return RAD_E_FORMAT;
+    }
+
+    int64_t num_special = (int64_t)specials->size();
+    if (const json* ns = get(*cfg, "default_num_special_tokens"); ns && ns->is_number_integer()) {
+        const int64_t v = ns->get<int64_t>();
+        if (v < 0 || (uint64_t)v > id_limit) {
+            RAD_ERR("%s: tekken.json default_num_special_tokens=%lld out of range",
+                    origin, (long long)v);
+            return RAD_E_FORMAT;
+        }
+        if (v > num_special) num_special = v;
+    }
+
+    int64_t max_vocab_rank = -1;
+    for (const json& e : *vocab) {
+        if (!e.is_object()) continue;
+        const json* rv = get(e, "rank");
+        int32_t r = -1;
+        if (!rv || !read_id(*rv, id_limit, &r)) {
+            RAD_ERR("%s: tekken.json vocab entry has missing or out-of-range rank", origin);
+            return RAD_E_FORMAT;
+        }
+        if (r > max_vocab_rank) max_vocab_rank = r;
+    }
+    const int64_t vocab_count = max_vocab_rank + 1;
+    if (vocab_count <= 0 || (uint64_t)(num_special + vocab_count) > id_limit) {
+        RAD_ERR("%s: tekken.json has invalid vocab size (%lld special + %lld vocab)",
+                origin, (long long)num_special, (long long)vocab_count);
+        return RAD_E_FORMAT;
+    }
+
+    const size_t total = (size_t)(num_special + vocab_count);
+    out.kind = RAD_TOK_BPE;
+    out.ignore_merges = true;
+    out.add_bos = true;
+    out.add_eos = false;
+    out.tokens.resize(total);
+    out.types.assign(total, (uint8_t)RAD_TT_NORMAL);
+
+    for (int64_t i = 0; i < num_special; ++i) {
+        out.tokens[(size_t)i] = "<SPECIAL_" + std::to_string(i) + ">";
+        out.types[(size_t)i]  = (uint8_t)RAD_TT_CONTROL;
+    }
+
+    for (const json& e : *specials) {
+        if (!e.is_object()) continue;
+        const json* rv = get(e, "rank");
+        int32_t r = -1;
+        if (!rv || !read_id(*rv, (uint64_t)num_special, &r)) {
+            RAD_ERR("%s: tekken.json special_tokens rank out of range [0, %lld)",
+                    origin, (long long)num_special);
+            return RAD_E_FORMAT;
+        }
+        const std::string tok = str_or(e, "token_str", "");
+        if (tok.empty()) continue;
+        const bool is_ctrl = bool_or(e, "is_control", true);
+        out.tokens[(size_t)r] = tok;
+        if (tok == "<unk>") {
+            out.types[(size_t)r] = (uint8_t)RAD_TT_UNKNOWN;
+            out.unk = r;
+        } else {
+            out.types[(size_t)r] = is_ctrl ? (uint8_t)RAD_TT_CONTROL : (uint8_t)RAD_TT_USER_DEFINED;
+        }
+        if (tok == "<s>")       out.bos = r;
+        else if (tok == "</s>") { out.eos = r; out.eot = r; }
+        else if (tok == "<pad>") out.pad = r;
+    }
+
+    std::vector<std::string> raw_by_rank((size_t)vocab_count);
+    std::vector<uint8_t> have_rank((size_t)vocab_count, 0);
+    for (const json& e : *vocab) {
+        if (!e.is_object()) continue;
+        const int32_t r = get(e, "rank")->get<int32_t>();
+        const json* tb = get(e, "token_bytes");
+        if (!tb || !tb->is_string()) {
+            RAD_ERR("%s: tekken.json vocab rank %d missing base64 token_bytes", origin, r);
+            return RAD_E_FORMAT;
+        }
+        std::string raw;
+        if (!decode_base64_str(tb->get_ref<const std::string&>(), &raw)) {
+            RAD_ERR("%s: tekken.json vocab rank %d has invalid base64 token_bytes", origin, r);
+            return RAD_E_FORMAT;
+        }
+        raw_by_rank[(size_t)r] = raw;
+        have_rank[(size_t)r] = 1;
+        out.tokens[(size_t)(num_special + r)] = tokutil::byte_encode(raw);
+        out.types[(size_t)(num_special + r)]  = (uint8_t)RAD_TT_NORMAL;
+    }
+
+    /* Reconstruct exact tiktoken BPE merges in rank order: for each multi-byte token of rank r,
+     * run tiktoken's lowest-rank-first merge over its raw bytes restricted to ranks < r. On Tekken
+     * v15, 100% of multi-byte tokens (260,888 / 260,888) split into an exact pair (l, r_part). */
+    std::unordered_map<std::string_view, uint32_t> rank_of;
+    rank_of.reserve((size_t)vocab_count * 2);
+    for (int64_t r = 0; r < vocab_count; ++r) {
+        if (have_rank[(size_t)r]) rank_of.emplace(raw_by_rank[(size_t)r], (uint32_t)r);
+    }
+
+    out.merges.reserve((size_t)vocab_count);
+    std::vector<std::pair<size_t, size_t>> parts;
+    parts.reserve(64);
+    for (int64_t r = 0; r < vocab_count; ++r) {
+        if (!have_rank[(size_t)r]) continue;
+        const std::string& raw = raw_by_rank[(size_t)r];
+        if (raw.size() <= 1) continue;
+        parts.clear();
+        for (size_t i = 0; i < raw.size(); ++i) parts.emplace_back(i, 1);
+        const std::string_view sv(raw);
+        while (parts.size() > 2) {
+            uint32_t best_rank = (uint32_t)r;
+            size_t best_i = SIZE_MAX;
+            for (size_t i = 0; i + 1 < parts.size(); ++i) {
+                const std::string_view cat = sv.substr(parts[i].first,
+                                                       parts[i].second + parts[i + 1].second);
+                auto it = rank_of.find(cat);
+                if (it != rank_of.end() && it->second < best_rank) {
+                    best_rank = it->second;
+                    best_i = i;
+                }
+            }
+            if (best_i == SIZE_MAX) break;
+            parts[best_i].second += parts[best_i + 1].second;
+            parts.erase(parts.begin() + (ptrdiff_t)(best_i + 1));
+        }
+        if (parts.size() == 2) {
+            auto li = rank_of.find(sv.substr(parts[0].first, parts[0].second));
+            auto ri = rank_of.find(sv.substr(parts[1].first, parts[1].second));
+            if (li != rank_of.end() && ri != rank_of.end() &&
+                li->second < (uint32_t)r && ri->second < (uint32_t)r) {
+                out.merges.emplace_back((uint32_t)(num_special + li->second),
+                                        (uint32_t)(num_special + ri->second));
+                continue;
+            }
+        }
+        /* Fallback for any synthetic/non-canonical token: find a valid 2-split with both ranks < r. */
+        uint32_t best_max = (uint32_t)r;
+        uint32_t best_l = 0, best_rr = 0;
+        bool found_split = false;
+        for (size_t mid = 1; mid < raw.size(); ++mid) {
+            auto li = rank_of.find(sv.substr(0, mid));
+            auto ri = rank_of.find(sv.substr(mid));
+            if (li != rank_of.end() && ri != rank_of.end() &&
+                li->second < (uint32_t)r && ri->second < (uint32_t)r) {
+                const uint32_t mx = std::max(li->second, ri->second);
+                if (!found_split || mx < best_max) {
+                    best_max = mx;
+                    best_l = li->second;
+                    best_rr = ri->second;
+                    found_split = true;
+                }
+            }
+        }
+        if (found_split) {
+            out.merges.emplace_back((uint32_t)(num_special + best_l),
+                                    (uint32_t)(num_special + best_rr));
+        }
+    }
+
+    /* Pre-tokenizer & decoder chain: pattern (with right-aligned 3-digit grouping when present),
+     * followed by ByteLevel encoding and decoding. */
+    VocabStep sp;
+    std::string rest;
+    if (strip_digit_groups3(pat, &rest)) {
+        RAD_TRY(check_regex(rest, "Tekken DigitGroups3 split", origin));
+        sp.kind = RAD_PRE_DIGIT_GROUPS3;
+        sp.arg0 = std::move(rest);
+        sp.iarg = 1;
+    } else {
+        RAD_TRY(check_regex(pat, "Tekken split", origin));
+        sp.kind = RAD_PRE_SPLIT;
+        sp.arg0 = pat;
+        sp.iarg = 1;  /* Isolated */
+    }
+    out.steps.push_back(std::move(sp));
+
+    VocabStep bl_pre;
+    bl_pre.kind = RAD_PRE_BYTELEVEL;
+    bl_pre.flags = 0;
+    out.steps.push_back(bl_pre);
+
+    VocabStep bl_dec;
+    bl_dec.kind = RAD_DEC_BYTELEVEL;
+    bl_dec.flags = 0;
+    out.steps.push_back(bl_dec);
+
+    return RAD_OK;
+}
+
 }  /* namespace */
+
+int parse_tekken_json_buf(std::string_view text, const char* origin, VocabBuild& out) {
+    bool over = false, deep = false;
+    json j = json::parse_container(text, &over, &deep);
+    if (over || deep) {
+        RAD_ERR("%s: %s; a tokenizer file may not carry more than %lld values or nest more "
+                "than %d levels",
+                origin, json::bound_why(over, deep),
+                (long long)json::kContainerBudget, json::kContainerDepth);
+        return RAD_E_FORMAT;
+    }
+    if (j.is_discarded()) {
+        RAD_ERR("%s: not valid JSON", origin);
+        return RAD_E_FORMAT;
+    }
+    out = VocabBuild{};
+    out.source = origin;
+    const uint64_t id_limit = text.size();
+    try {
+        return interpret_tekken_json(j, id_limit, origin, out);
+    } catch (const json::exception& e) {
+        RAD_ERR("%s: a value has the wrong type: %s", origin, e.what());
+        return RAD_E_FORMAT;
+    } catch (const std::bad_alloc&) {
+        RAD_ERR("%s: out of memory reading the vocabulary", origin);
+        return RAD_E_NOMEM;
+    }
+}
+
+int parse_tekken_json(const char* path, VocabBuild& out) {
+    if (!path) return RAD_E_INVAL;
+    std::string text;
+    const int rst = read_text_file(path, text, kMaxContainerFile);
+    if (rst == RAD_E_IO) {
+        RAD_ERR("tokenizer: cannot open %s", path);
+        return RAD_E_IO;
+    }
+    if (rst != RAD_OK) {
+        RAD_ERR("tokenizer: %s is larger than the 256 MiB a container file may be", path);
+        return RAD_E_FORMAT;
+    }
+    RAD_TRY(parse_tekken_json_buf(text, path, out));
+
+    /* Load sibling tokenizer_config.json / chat_template.jinja when present. */
+    const std::string p(path);
+    const size_t slash = p.find_last_of('/');
+    read_config(slash == std::string::npos ? std::string() : p.substr(0, slash + 1),
+                out, /*use_post_processor_ids=*/false);
+
+    RAD_INFO("tokenizer: %s (tekken) -> %zu tokens, %zu merges, %zu chain steps",
+             path, out.tokens.size(), out.merges.size(), out.steps.size());
+    for (const VocabStep& s : out.steps) RAD_INFO("tokenizer:   %s", step_describe(s).c_str());
+    return RAD_OK;
+}
 
 int parse_tokenizer_json_buf(std::string_view text, const char* origin, VocabBuild& out,
                              bool use_post_processor_ids) {
@@ -961,6 +1271,7 @@ int parse_tokenizer_json_buf(std::string_view text, const char* origin, VocabBui
      * the shapes that decide where things are written; this turns any other mismatch into a
      * format error instead of std::terminate. */
     try {
+        if (is_tekken_json(j)) return interpret_tekken_json(j, id_limit, origin, out);
         return interpret_tokenizer_json(j, id_limit, origin, out, use_post_processor_ids);
     } catch (const json::exception& e) {
         RAD_ERR("%s: a value has the wrong type: %s", origin, e.what());

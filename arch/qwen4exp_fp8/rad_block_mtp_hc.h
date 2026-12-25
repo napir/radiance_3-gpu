@@ -100,7 +100,8 @@ struct MtpHcBlock {
         rad_buf hin  = 0;   /* [max_tok, hc * n_embd]  what this round continues from */
         rad_buf hw   = 0;   /* [max_tok, hc * n_embd]  the head's own wide stream */
         rad_buf e    = 0;   /* [max_tok, n_embd]       the input token's embedding */
-        rad_buf inj  = 0;   /* [max_tok, hc]           both connections' write gains */
+        rad_buf inj  = 0;   /* [max_tok, hc]           attn connection's write gains */
+        rad_buf inj2 = 0;   /* [max_tok, hc]           mlp connection's write gains (for AR fusion) */
         rad_buf hout = 0;   /* [max_logit_rows, n_embd]  the mixer's output, the lm_head's input */
         rad_buf logits = 0; /* [max_logit_rows, n_vocab] the trunk's, shared */
         ActQ  x{};        /* the narrow block input, the trunk's */
@@ -137,6 +138,8 @@ struct MtpHcBlock {
     int     depth  = 0;    /* rounds this deployment runs; decides whether the carry is needed */
     int64_t ngroup = 0;    /* the pre-fc norm's groups: hc, one rsqrt per sub-stream */
     bool    q2     = false;
+    bool    pf_dhead = false;
+    rad_op  op_pf_dhead = 0;
     /* The 2-bit draft head's name. The plugin passes it to mtp_draft_head_q2 (which declares the
      * map) and declares the head's buffers if that returns true. */
     static const char* head_name(Names& nm) { return nm.f("mtp.draft_head.weight"); }
@@ -150,9 +153,19 @@ struct MtpHcBlock {
     /* The indexer's window bounds for a pass wider than its score plane (QsaIndexer::step), set by
      * the caller before step(); null where no pass is. */
     const int32_t* qsa_win_cu = nullptr;
+    const int32_t* qsa_rem_cu = nullptr;
     MoeQ       mlp{};
 
     rad_op op_gather = 0, op_embed = 0, op_embed_ar = 0, op_enter = 0, op_carry = 0;
+    rad_op  op_ag_hist = 0, op_ag_hist_ov = 0, op_embed_rs = 0, op_embed_rs_ov = 0;
+    rad_buf sp_x = 0, sp_q8 = 0, sp_s8 = 0;
+    int64_t sp_rows_cap = 0, sp_piece_cap = 0;
+    /* Set transiently by qwen4exp_fp8::step() when the preceding trunk step left `w.src` (`m.b_h`)
+     * SP-sharded across 2 pieces instead of running `op_ag_h`. */
+    mutable bool    sp_h_direct = false;
+    mutable int64_t sp_h_r0[2] = { 0, 0 };
+    mutable int64_t sp_h_rn_pad[2] = { 0, 0 };
+    mutable int64_t sp_h_sr[2] = { 0, 0 };
     /* The selected draft calibration also records the bf16 attention input shared by
      * qg/k/v, independently of the expert gate's later input. */
     rad_buf b_attn_gram = 0;
@@ -306,7 +319,7 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
 
     /* The connection's read also writes the rotated expert input, as on the trunk. */
     HyperConn::Config mcfg = hc;
-    HyperConn::Wire   mwire{w.hw, w.x, w.inj};
+    HyperConn::Wire   mwire{w.hw, w.x, w.inj2 ? w.inj2 : w.inj};
     if (src.mlp.cfg.expert_rot && !w.x.q8_rot) {
         mcfg.rotate = 1;
         mwire.rq = w.mlp.hr.cq();
@@ -343,6 +356,12 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         HyperConn::Wire mixw{};
         mixw.h = w.hw; mixw.x.x = w.hout;      /* q/s deliberately absent */
         RAD_ARCH_TRY(mixer.declare(b, nm, g, nm.f("mtp.output_hc"), mc, mixw, src.hc_mix));
+        if (w.inj2) {
+            RAD_ARCH_TRY(mixer.declare_wread(b, w.inj2, std::min<int64_t>(16, rows)));
+            if (hc_mlp.op_ar_gather_write)
+                RAD_ARCH_TRY(mixer.declare_gwread_ar(b, w.inj2, std::min<int64_t>(16, rows),
+                                                     hc_mlp.gsrc));
+        }
     }
 
     /* The trunk's lm_head over the head's hidden state, banded at the logits buffer's extent (one
@@ -374,6 +393,8 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         const char* dhn = head_name(nm);
         RAD_ARCH_TRY(dhead.declare_weights(b, dhn, nm.f("mtp.draft_head.scale"),
                                            hrows, g.n_embd, dh_split, grp_layer(l)));
+        if (pf_dhead && g.world > 1 && rad_op_declared(b, "prefetch"))
+            op_pf_dhead = decl_prefetch(b, dhead.w_dh, (int64_t)16 << 20, 32);
         if (dh_shard && g.world == 6) {
             /* TP6's ragged vocabulary shards: this rank's rows of the draft head. */
             RAD_ARCH_TRY(rad_weight_shard_span(b, dhead.w_dh, g.vocab_off, g.vocab_off + g.n_vocab));
@@ -448,51 +469,210 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
                          "the history pass (RadBatch::draft_out_ids) and has no pass of its own");
         return;
     }
-    if (r < 0 && batch->n_out > 0)
-        RAD_ISSUE_N(c, op_gather, batch->n_out,
-                    RAD_B(w.src), praw(batch->out_ids, RAD_I32, batch->n_out),
-                    brows(w.hin, batch->n_out));
+    const bool hist_only = (batch->n_draft_out <= 0);
+    const bool last_draft1 = (batch->n_seq == 1 && batch->n_draft_out == 1 && op_embed_ar != 0);
+    const bool can_sp_hist =
+        r < 0 && (hist_only || last_draft1) && !tap_history && g.world == 4 &&
+        op_ag_hist && op_ag_hist_ov && op_embed_rs && op_embed_rs_ov &&
+        sp_x && sp_q8 && sp_s8 && sp_piece_cap >= 8 && T >= 256;
+    int n_p = 0;
+    int64_t p_r0[2] = { 0, 0 }, p_rn[2] = { 0, 0 }, p_rn_pad[2] = { 0, 0 }, p_sr[2] = { 0, 0 };
+    bool sp_hist_ok = can_sp_hist;
+    if (sp_hist_ok) {
+        if (sp_h_direct) {
+            n_p = 2;
+            for (int p = 0; p < 2; ++p) {
+                p_r0[p] = sp_h_r0[p];
+                p_rn_pad[p] = sp_h_rn_pad[p];
+                p_sr[p] = sp_h_sr[p];
+            }
+            p_rn[0] = p_r0[1];
+            p_rn[1] = T - p_r0[1];
+        } else {
+            const int64_t Rmax = sp_piece_cap * 4;
+            const int64_t split = (T > Rmax) ? Rmax : (((T / 2) + 31) & ~31LL);
+            if (split >= 32 && split < T) {
+                n_p = 2;
+                p_r0[0] = 0;     p_rn[0] = split;
+                p_r0[1] = split; p_rn[1] = T - split;
+            } else {
+                n_p = 1;
+                p_r0[0] = 0;     p_rn[0] = T;
+            }
+            for (int p = 0; p < n_p; ++p) {
+                p_rn_pad[p] = (p_rn[p] + 31) & ~31LL;
+                p_sr[p] = p_rn_pad[p] / 4;
+            }
+        }
+        for (int p = 0; p < n_p; ++p) {
+            if (p_sr[p] <= 0 || p_sr[p] > sp_piece_cap || (p_r0[p] + p_rn_pad[p]) > rows) {
+                sp_hist_ok = false;
+                break;
+            }
+        }
+        if (n_p == 2 && p_rn_pad[0] != p_rn[0]) sp_hist_ok = false;
+    }
 
-    RAD_ISSUE(c, op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.e, T));
-    mrows.step(c, batch, w.e, T);
-    if (op_embed_ar)
-        RAD_ISSUE_N(c, op_embed_ar, (int64_t)T * g.n_embd, brows(w.e, T), RAD_NONE);
+    bool sp_attn_done = false;
+    if (sp_hist_ok) {
+        if (!sp_h_direct && batch->n_out > 0)
+            RAD_ISSUE_N(c, op_gather, batch->n_out,
+                        RAD_B(w.src), praw(batch->out_ids, RAD_I32, batch->n_out),
+                        brows(w.hin, batch->n_out));
+        RAD_ISSUE(c, op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.e, T));
+        mrows.step(c, batch, w.e, T);
 
-    RAD_ISSUE(c, op_enter, brows(w.hin, T), brows(w.e, T), RAD_W(w_pre_h), RAD_W(w_pre_e),
-              RAD_W(w_fc_h), RAD_W(w_fc_e), brows(w.hw, T));
-
-    hc_attn.read_pieces(c, T);
-    if (tap_history && op_attn_gram && !attn_gram_done) {
-        if (attn_gram_rows == 0)
-            rad_memset_async(rad_buf_ptr(c, b_attn_gram), 0,
-                             g.n_embd * g.n_embd * 4, rad_stream(c));
-        RAD_ISSUE_N(c, op_attn_gram, T, brows(w.attn.h.x, T), RAD_NONE,
-                    brows(b_attn_gram, g.n_embd));
-        attn_gram_rows += T;
-        if (attn_gram_rows >= calib_target()) {
-            if (!calib_write(c, b_attn_gram, g.n_embd, attn_gram_rows, attn_gram_stem, 0)) {
-                rad_step_fail(c, "MTP calibration could not write its attention input Gram");
+        const int64_t HN = hc_attn.hn();
+        const int64_t ng = scale_groups(g.n_embd);
+        const int64_t end_pad = p_r0[n_p - 1] + p_rn_pad[n_p - 1];
+        if (end_pad > T) {
+            void* pe = rad_buf_ptr(c, w.e);
+            if (!pe || rad_memset_async((char*)pe + (size_t)T * (size_t)g.n_embd * 2,
+                                        0, (size_t)(end_pad - T) * (size_t)g.n_embd * 2,
+                                        rad_stream(c)) != RAD_OK) {
+                rad_step_fail(c, "MTP SP-HC tail-pad memset failed on w.e");
                 return;
             }
-            attn_gram_done = true;
+            if (!sp_h_direct) {
+                void* ph = rad_buf_ptr(c, w.hin);
+                if (!ph || rad_memset_async((char*)ph + (size_t)T * (size_t)HN * 2,
+                                            0, (size_t)(end_pad - T) * (size_t)HN * 2,
+                                            rad_stream(c)) != RAD_OK) {
+                    rad_step_fail(c, "MTP SP-HC tail-pad memset failed on w.hin");
+                    return;
+                }
+            }
         }
+
+        auto on1 = [&](bool behind0, auto&& issue) {
+            rad_lane(c, 1);
+            if (behind0) rad_lane_join(c, 0, 1);
+            issue();
+            rad_lane(c, 0);
+        };
+        auto wait1 = [&] { rad_lane_join(c, 1, 0); };
+        const rad_buf hin_buf = sp_h_direct ? w.src : w.hin;
+        auto sp0 = [&](int p) { return p == 0 ? 0LL : p_sr[0]; };
+        auto rp  = [&](int p) { return p_r0[p] + (int64_t)g.rank * p_sr[p]; };
+        auto issue_embed_rs = [&](int p, bool ov) {
+            RAD_ISSUE_N(c, ov ? op_embed_rs_ov : op_embed_rs, p_rn_pad[p] * g.n_embd,
+                        brow_slice(w.e, p_r0[p], p_rn_pad[p], g.n_embd),
+                        brow_slice(sp_x, sp0(p), p_sr[p], g.n_embd));
+        };
+        auto run_enter_read = [&](int p) {
+            const int64_t r_h = rp(p), sr = p_sr[p], q0 = sp0(p);
+            RAD_ISSUE_N(c, op_enter, sr,
+                        brow_slice(hin_buf, r_h, sr, HN),
+                        brow_slice(sp_x, q0, sr, g.n_embd),
+                        RAD_W(w_pre_h), RAD_W(w_pre_e), RAD_W(w_fc_h), RAD_W(w_fc_e),
+                        brow_slice(w.hw, r_h, sr, HN));
+            const int64_t piece = hc_attn.c.read_rows;
+            if (piece <= 0 || sr <= piece) {
+                hc_attn.read_sp(c, r_h, sr, sp_x, sp_q8, sp_s8, q0);
+            } else {
+                for (int64_t off = 0; off < sr; off += piece) {
+                    const int64_t n = sr - off < piece ? sr - off : piece;
+                    hc_attn.read_sp(c, r_h + off, n, sp_x, sp_q8, sp_s8, q0 + off);
+                }
+            }
+        };
+        auto issue_ag_hist = [&](int p, bool ov) {
+            const int64_t s = p_sr[p], q0 = sp0(p), r = p_r0[p], nn = p_rn_pad[p];
+            const int64_t tot_bf16 = (s * (g.n_embd * 1 + ng * 4 + g.n_embd * 2) + 1) / 2;
+            RAD_ISSUE_N(c, ov ? op_ag_hist_ov : op_ag_hist, tot_bf16,
+                        brow_slice(sp_q8, q0, s, g.n_embd), brow_slice(attn.w.h.q8, r, nn, g.n_embd),
+                        brow_slice(sp_s8, q0, s, ng),       brow_slice(attn.w.h.s8, r, nn, ng),
+                        brow_slice(sp_x,  q0, s, g.n_embd), brow_slice(attn.w.h.x,  r, nn, g.n_embd));
+        };
+
+        if (n_p == 2) {
+            on1(true, [&] { issue_embed_rs(0, /*ov=*/false); });
+            wait1();
+            on1(false, [&] { issue_embed_rs(1, /*ov=*/true); });
+            run_enter_read(0);
+            wait1();
+            on1(true, [&] { issue_ag_hist(0, /*ov=*/true); });
+            run_enter_read(1);
+            wait1();
+            on1(true, [&] { issue_ag_hist(1, /*ov=*/false); });
+            wait1();
+        } else {
+            on1(true, [&] { issue_embed_rs(0, /*ov=*/false); });
+            wait1();
+            run_enter_read(0);
+            on1(true, [&] { issue_ag_hist(0, /*ov=*/false); });
+            wait1();
+        }
+        if (hist_only) {
+            qsa.store(c, attn.w.h, batch);
+            attn.store_kv(c, batch);
+            return;
+        }
+        /* Final prefill chunk with n_seq == 1 and n_draft_out == 1 (draft_out_ids[0] == T - 1):
+         * attn.w.h is already gathered across all T rows; materialize w.hw[T - 1] and w.inj[T - 1]
+         * on all ranks (writing scratch sp_x/q8/s8 so attn.w.h[T - 1] is untouched), run qsa+attn,
+         * and apply hc_attn.write to row T - 1 only. */
+        RAD_ISSUE_N(c, op_embed_ar, (int64_t)g.n_embd,
+                    brow_slice(w.e, T - 1, 1, g.n_embd), RAD_NONE);
+        RAD_ISSUE_N(c, op_enter, 1,
+                    brow_slice(hin_buf, T - 1, 1, HN),
+                    brow_slice(w.e, T - 1, 1, g.n_embd),
+                    RAD_W(w_pre_h), RAD_W(w_pre_e), RAD_W(w_fc_h), RAD_W(w_fc_e),
+                    brow_slice(w.hw, T - 1, 1, HN));
+        hc_attn.read_sp(c, T - 1, 1, sp_x, sp_q8, sp_s8, 0);
+        qsa.step(c, attn.w.h, batch, qsa_win_cu, attn.qsa_use(batch), true, 0, qsa_rem_cu);
+        attn.step(c, batch);
+        hc_attn.write(c, T, T - 1, 1);
+        sp_attn_done = true;
     }
 
-    /* A history pass with no drafting rows (every prefill chunk but a prompt's last) only stores
-     * the head's state: K and V, and the indexer's block keys and tail. `n_draft_out` is the same
-     * on every rank, so skipped collectives match. */
-    if (r < 0 && batch->n_draft_out <= 0 && !tap_history) {
-        qsa.store(c, attn.w.h, batch);
-        attn.store_kv(c, batch);
-        return;
+    if (!sp_attn_done) {
+        if (r < 0 && batch->n_out > 0)
+            RAD_ISSUE_N(c, op_gather, batch->n_out,
+                        RAD_B(w.src), praw(batch->out_ids, RAD_I32, batch->n_out),
+                        brows(w.hin, batch->n_out));
+
+        RAD_ISSUE(c, op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.e, T));
+        mrows.step(c, batch, w.e, T);
+        if (op_embed_ar)
+            RAD_ISSUE_N(c, op_embed_ar, (int64_t)T * g.n_embd, brows(w.e, T), RAD_NONE);
+
+        RAD_ISSUE(c, op_enter, brows(w.hin, T), brows(w.e, T), RAD_W(w_pre_h), RAD_W(w_pre_e),
+                  RAD_W(w_fc_h), RAD_W(w_fc_e), brows(w.hw, T));
+
+        hc_attn.read_pieces(c, T);
+        if (tap_history && op_attn_gram && !attn_gram_done) {
+            if (attn_gram_rows == 0)
+                rad_memset_async(rad_buf_ptr(c, b_attn_gram), 0,
+                                 g.n_embd * g.n_embd * 4, rad_stream(c));
+            RAD_ISSUE_N(c, op_attn_gram, T, brows(w.attn.h.x, T), RAD_NONE,
+                        brows(b_attn_gram, g.n_embd));
+            attn_gram_rows += T;
+            if (attn_gram_rows >= calib_target()) {
+                if (!calib_write(c, b_attn_gram, g.n_embd, attn_gram_rows, attn_gram_stem, 0)) {
+                    rad_step_fail(c, "MTP calibration could not write its attention input Gram");
+                    return;
+                }
+                attn_gram_done = true;
+            }
+        }
+
+        /* A history pass with no drafting rows (every prefill chunk but a prompt's last) only stores
+         * the head's state: K and V, and the indexer's block keys and tail. `n_draft_out` is the same
+         * on every rank, so skipped collectives match. */
+        if (r < 0 && batch->n_draft_out <= 0 && !tap_history) {
+            qsa.store(c, attn.w.h, batch);
+            attn.store_kv(c, batch);
+            return;
+        }
+
+        /* The indexer runs first because the attention reads its selection; `w.h` is already final,
+         * written by the connection above. */
+        qsa.step(c, attn.w.h, batch, qsa_win_cu, attn.qsa_use(batch), true, 0, qsa_rem_cu);
+        attn.step(c, batch);
+
+        hc_attn.write(c, T, 0, T);
     }
-
-    /* The indexer runs first because the attention reads its selection; `w.h` is already final,
-     * written by the connection above. */
-    qsa.step(c, attn.w.h, batch, qsa_win_cu, attn.qsa_use(batch));
-    attn.step(c, batch);
-
-    hc_attn.write(c, T, 0, T);
 
     /* A history pass with drafting rows continues on those rows alone (round 1): they are moved
      * to the front of `hw` and the rest of the head runs over them. */
@@ -506,7 +686,10 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
 
     hc_mlp.read_pieces(c, L);
     mlp.step_rows(c, L);
-    hc_mlp.write(c, L, 0, L);
+    const bool fuse_mlp_mix = (!tap_history && mixer.gwread_ar_takes(hc_mlp, L, 0));
+    if (r < 0 && !tap_history && !hist_only && L > 0 && q2 && op_pf_dhead)
+        prefetch_beside(c, op_pf_dhead, dhead.w_dh, 1);
+    if (!fuse_mlp_mix) hc_mlp.write(c, L, 0, L);
 
     if (tap_history) {
         /* History-only chunks have no proposal. For the last chunk, select the same
@@ -519,11 +702,16 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
     }
 
     /* The carry, only if a later round reads it: a history pass is round 1, followed by round 2
-     * when depth > 1; the last round is followed by a trunk step. */
-    if (r < 0 ? depth > 1 : r < depth)
-        RAD_ISSUE_N(c, op_carry, L, brows(w.hw, L), brows(w.hin, L));
-
-    mixer.read(c, L, 0, L);
+     * when depth > 1; the last round is followed by a trunk step. When mlp.write is fused into
+     * mixer.gwread_ar, issue carry AFTER mixer.gwread_ar so it overlaps with draft logits! */
+    const bool need_carry = (r < 0 ? depth > 1 : r < depth);
+    if (fuse_mlp_mix) {
+        mixer.gwread_ar(c, L, hc_mlp.gsrc);
+        if (need_carry) RAD_ISSUE_N(c, op_carry, L, brows(w.hw, L), brows(w.hin, L));
+    } else {
+        if (need_carry) RAD_ISSUE_N(c, op_carry, L, brows(w.hw, L), brows(w.hin, L));
+        mixer.read(c, L, 0, L);
+    }
     if (q2) {
         dhead.step_logits(c, L, w.hout, w.dq, w.ds, w.dsum, w.dlog);
         dhead.step_topk_rerank_merge(c, L, w.hout, w.dlog, w.didx, w.dval, w.dpair, w.dgath, w_lm);

@@ -132,7 +132,9 @@ struct AttnGatedQ {
     /* The same read as a second op for steps of at least pf_o_v_rows rows, where the
      * architecture measured another workgroup count for them (decl_prefetch's `blocks`); 0 where
      * every step takes op_pf_o. */
+    rad_op     op_pf_o_s = 0;
     rad_op     op_pf_o_v = 0;
+    int64_t    pf_o_s_rows = 0;
     int64_t    pf_o_v_rows = 0;
     /* The most rows of a decode step whose k and v projections are issued in front of the q|gate
      * projection (step()); 0, the default, keeps the declared order on every step. */
@@ -204,8 +206,18 @@ struct AttnGatedQ {
      * rad_arch.h): one behind the prologue and the store, one behind the attention, one behind
      * the gate where the gate is a launch of its own. Null, and on the paths that return early,
      * nothing is asked of it. */
+    bool can_proj_piece(int64_t T) const {
+        return !bf16_pack && !op_fill && !(op_qkv_multi && T <= kMultiMaxM);
+    }
+    void proj_piece(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
+        qg.step(c, w.h, w.qg, T, r0, rows);
+        kp.step(c, w.h, w.k,  T, r0, rows);
+        vp.step(c, w.h, w.v,  T, r0, rows);
+    }
     void step(RadCtx* c, const RadBatch* batch, bool own_ar = true,
-              ArPieces* pieces = nullptr, const SideOps* side = nullptr) const;
+              ArPieces* pieces = nullptr, const SideOps* side = nullptr,
+              bool qkv_done = false, void (*before_attn)(void*) = nullptr,
+              void* before_attn_u = nullptr) const;
     bool issues_ar(int64_t T) const { return op_ar && !ar_taken(g, T, ar_out, ar_out_take); }
     void issue_ar(RadCtx* c, int64_t r0, int64_t rows) const {
         RAD_ISSUE_N(c, op_ar_ov ? op_ar_ov : op_ar, rows * g.n_embd,
@@ -873,7 +885,9 @@ inline void AttnGatedQ::store_kv(RadCtx* c, const RadBatch* batch) const {
 }
 
 inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
-                               ArPieces* pieces, const SideOps* side) const {
+                               ArPieces* pieces, const SideOps* side,
+                               bool qkv_done, void (*before_attn)(void*),
+                               void* before_attn_u) const {
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
     const int32_t* table = kvb ? kvb->block_table  : nullptr;
@@ -956,31 +970,36 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * go first: behind the wide q|gate projection their launches wait until its blocks are all
      * on the card, and the prologue then waits for them. Qwen3.8-Flash-Next at tp 2, chain 3
      * with coupling (twelve trunk layers and the head's): -0.66% a step. */
-    if (bf16_pack) {
-        RAD_ISSUE(c, qg.op, brows(w.h.x, T), RAD_W(qg.w), brows(w.qg, T));
-        RAD_ISSUE(c, kp.op, brows(w.h.x, T), RAD_W(kp.w), brows(w.k,  T));
-        RAD_ISSUE(c, vp.op, brows(w.h.x, T), RAD_W(vp.w), brows(w.v,  T));
-    } else if (op_qkv_multi && T <= kMultiMaxM) {
-        RAD_ISSUE_N(c, op_qkv_multi, T,
-                    brows(w.h.q8, T), brows(w.h.s8, T),
-                    RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
-                    RAD_W(qg.w), RAD_W(qg.ws),
-                    RAD_W(kp.w), RAD_W(kp.ws),
-                    RAD_W(vp.w), RAD_W(vp.ws),
-                    RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
-                    brows(w.qg, T), brows(w.k, T), brows(w.v, T),
-                    RAD_NONE, RAD_NONE);
-    } else if (T <= kv_first_rows && batch->phase == RAD_PHASE_DECODE) {
-        kp.step(c, w.h, w.k,  T);
-        vp.step(c, w.h, w.v,  T);
-        qg.step(c, w.h, w.qg, T);
-    } else {
-        qg.step(c, w.h, w.qg, T);
-        kp.step(c, w.h, w.k,  T);
-        vp.step(c, w.h, w.v,  T);
+    if (!qkv_done) {
+        if (bf16_pack) {
+            RAD_ISSUE(c, qg.op, brows(w.h.x, T), RAD_W(qg.w), brows(w.qg, T));
+            RAD_ISSUE(c, kp.op, brows(w.h.x, T), RAD_W(kp.w), brows(w.k,  T));
+            RAD_ISSUE(c, vp.op, brows(w.h.x, T), RAD_W(vp.w), brows(w.v,  T));
+        } else if (op_qkv_multi && T <= kMultiMaxM) {
+            RAD_ISSUE_N(c, op_qkv_multi, T,
+                        brows(w.h.q8, T), brows(w.h.s8, T),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        RAD_W(qg.w), RAD_W(qg.ws),
+                        RAD_W(kp.w), RAD_W(kp.ws),
+                        RAD_W(vp.w), RAD_W(vp.ws),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        brows(w.qg, T), brows(w.k, T), brows(w.v, T),
+                        RAD_NONE, RAD_NONE);
+        } else if (T <= kv_first_rows && batch->phase == RAD_PHASE_DECODE) {
+            kp.step(c, w.h, w.k,  T);
+            vp.step(c, w.h, w.v,  T);
+            qg.step(c, w.h, w.qg, T);
+        } else {
+            qg.step(c, w.h, w.qg, T);
+            kp.step(c, w.h, w.k,  T);
+            vp.step(c, w.h, w.v,  T);
+        }
     }
     /* The out projection's weight, read beside the prologue and the attention (op_pf_o). */
-    prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o, o.w, T);
+    const rad_op pf_o = (op_pf_o_v && T >= pf_o_v_rows) ? op_pf_o_v
+                      : (op_pf_o_s && T >= pf_o_s_rows) ? op_pf_o_s
+                                                        : op_pf_o;
+    prefetch_beside(c, pf_o, o.w, T);
 
     /* Fused or unfused prologue. The fused kernel takes the whole [q|gate] projection and splits it
      * itself, and rotates k in place like the unfused ops. It reads one rotary component per
@@ -1086,6 +1105,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * attention and out projection can finish a piece's rows and hand off its reduction while the
      * next piece's attention runs. Each piece is launched as a step of the piece's width would
      * launch it. */
+    if (before_attn) before_attn(before_attn_u);
     if (gated && !own_ar && pieces && pieces->cuts(T) && !op_add) {
         const int64_t chunk = qsa_gq_rows();
         const int64_t qw = g.q_dim(), hd = g.head_dim;

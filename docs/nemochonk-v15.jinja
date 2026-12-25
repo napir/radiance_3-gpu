@@ -1,0 +1,75 @@
+{{- bos_token -}}
+{%- set ns = namespace(tools_inserted=false) -%}
+{%- for message in messages -%}
+  {%- if message["role"] == "system" -%}
+    {{- "[SYSTEM_PROMPT]" -}}
+    {%- if message["reasoning_content"] is defined and message["reasoning_content"] -%}
+      {{- "[THINK]" + message["reasoning_content"] + "[/THINK]" -}}
+    {%- endif -%}
+    {%- if message["content"] is string -%}
+      {{- message["content"] -}}
+    {%- elif message["content"] is iterable -%}
+      {%- for part in message["content"] -%}
+        {%- if part["type"] == "thinking" -%}
+          {%- set think = part["thinking"] if (part["thinking"] is defined and part["thinking"]) else (part["text"] if (part["text"] is defined and part["text"]) else "") -%}
+          {%- if think -%}{{- "[THINK]" + think + "[/THINK]" -}}{%- endif -%}
+        {%- elif part["type"] == "text" -%}{{- part["text"] -}}{%- endif -%}
+      {%- endfor -%}
+    {%- endif -%}
+    {{- "[/SYSTEM_PROMPT]" -}}
+  {%- elif message["role"] == "user" -%}
+    {%- if tools is defined and tools and not ns.tools_inserted -%}
+      {{- "[AVAILABLE_TOOLS]" + (tools | tojson) + "[/AVAILABLE_TOOLS]" -}}
+      {%- set ns.tools_inserted = true -%}
+    {%- endif -%}
+    {{- "[INST]" -}}
+    {%- if message["content"] is string -%}
+      {{- message["content"] -}}
+    {%- elif message["content"] is iterable -%}
+      {%- for part in message["content"] -%}
+        {%- if part["type"] == "text" or part["type"] == "media_marker" -%}{{- part["text"] -}}{%- endif -%}
+      {%- endfor -%}
+    {%- endif -%}
+    {{- "[/INST]" -}}
+  {%- elif message["role"] == "assistant" -%}
+    {%- if message["reasoning_content"] is defined and message["reasoning_content"] -%}
+      {{- "[THINK]" + message["reasoning_content"] + "[/THINK]" -}}
+    {%- endif -%}
+    {%- if message["content"] is defined and message["content"] -%}
+      {%- if message["content"] is string -%}
+        {{- message["content"] -}}
+      {%- elif message["content"] is iterable -%}
+        {%- for part in message["content"] -%}
+          {%- if part["type"] == "thinking" -%}
+            {%- set think = part["thinking"] if (part["thinking"] is defined and part["thinking"]) else (part["text"] if (part["text"] is defined and part["text"]) else "") -%}
+            {%- if think -%}{{- "[THINK]" + think + "[/THINK]" -}}{%- endif -%}
+          {%- elif part["type"] == "text" -%}{{- part["text"] -}}{%- endif -%}
+        {%- endfor -%}
+      {%- endif -%}
+    {%- endif -%}
+    {%- if message["tool_calls"] is defined and message["tool_calls"] -%}
+      {%- for tc in message["tool_calls"] -%}
+        {%- set fn = tc["function"] -%}
+        {{- "[TOOL_CALLS]" + fn["name"] + "[ARGS]" -}}
+        {%- if fn["arguments"] is string -%}
+          {{- fn["arguments"] -}}
+        {%- else -%}
+          {{- fn["arguments"] | tojson -}}
+        {%- endif -%}
+      {%- endfor -%}
+    {%- endif -%}
+    {{- eos_token -}}
+  {%- elif message["role"] == "tool" -%}
+    {{- "[TOOL_RESULTS]" -}}
+    {%- if message["content"] is string -%}
+      {{- message["content"] -}}
+    {%- elif message["content"] is iterable -%}
+      {%- for part in message["content"] -%}
+        {%- if part["type"] == "text" -%}{{- part["text"] -}}{%- endif -%}
+      {%- endfor -%}
+    {%- elif message["content"] is not none -%}
+      {{- message["content"] | tojson -}}
+    {%- endif -%}
+    {{- "[/TOOL_RESULTS]" -}}
+  {%- endif -%}
+{%- endfor -%}

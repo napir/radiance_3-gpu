@@ -88,12 +88,23 @@ __device__ __forceinline__ int4 r2d_ar_gather_word(const R2dArGather& G,
     } else {
       gate = s_g[r];
     }
-    const unsigned short* shp = G.sh + (long)row * G.sh_ld + i0;
+    const unsigned short* sh_ptr = G.sh + (long)row * G.sh_ld + i0;
+    if ((((uintptr_t)sh_ptr) & 15u) == 0u) {
+      const int4 sh_v = *reinterpret_cast<const int4*>(sh_ptr);
+      const unsigned short* shp = reinterpret_cast<const unsigned short*>(&sh_v);
 #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-      const unsigned short g = arg_bf16_rne(acc[e]);
-      const unsigned short pr = arg_bf16_rne(bf2f(shp[e]) * gate);
-      oe[e] = arg_bf16_rne(bf2f(pr) + bf2f(g));
+      for (int e = 0; e < 8; ++e) {
+        const unsigned short g = arg_bf16_rne(acc[e]);
+        const unsigned short pr = arg_bf16_rne(bf2f(shp[e]) * gate);
+        oe[e] = arg_bf16_rne(bf2f(pr) + bf2f(g));
+      }
+    } else {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const unsigned short g = arg_bf16_rne(acc[e]);
+        const unsigned short pr = arg_bf16_rne(bf2f(sh_ptr[e]) * gate);
+        oe[e] = arg_bf16_rne(bf2f(pr) + bf2f(g));
+      }
     }
   }
   return out;

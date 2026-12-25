@@ -154,46 +154,45 @@ __global__ __launch_bounds__(NTHR) void r2d_gdn_chunk_scan_kernel(
       }
       lds_barrier();
 
-      for (int k4 = 0; k4 < 8; ++k4) {
-        uint4 kf[4], qf[4], sf[4];
+#pragma unroll 1
+      for (int k1 = 0; k1 < 32; ++k1) {
+        uint32_t sf[4];
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-          kf[r] = *(const uint4*)&s.slot[0][ty * 4 + r][k4 * 4];
-          qf[r] = *(const uint4*)&s.slot[1][ty * 4 + r][k4 * 4];
-        }
+        for (int c = 0; c < 4; ++c) sf[c] = s.slot[2][tx * 4 + c][k1];
+        {
+          uint32_t kf[4];
 #pragma unroll
-        for (int c = 0; c < 4; ++c) sf[c] = *(const uint4*)&s.slot[2][tx * 4 + c][k4 * 4];
-#pragma unroll
-        for (int r = 0; r < 4; ++r)
-#pragma unroll
-          for (int c = 0; c < 4; ++c) {
-            U[r][c] = cs_fdot2(cs_fdot2(cs_fdot2(cs_fdot2(U[r][c], kf[r].x, sf[c].x),
-                                                 kf[r].y, sf[c].y),
-                                        kf[r].z, sf[c].z),
-                               kf[r].w, sf[c].w);
-            O[r][c] = cs_fdot2(cs_fdot2(cs_fdot2(cs_fdot2(O[r][c], qf[r].x, sf[c].x),
-                                                 qf[r].y, sf[c].y),
-                                        qf[r].z, sf[c].z),
-                               qf[r].w, sf[c].w);
-          }
-        if (ty >= tx) {
-          uint4 kt_f[4];
-#pragma unroll
-          for (int c = 0; c < 4; ++c) kt_f[c] = *(const uint4*)&s.slot[0][tx * 4 + c][k4 * 4];
+          for (int r = 0; r < 4; ++r) kf[r] = s.slot[0][ty * 4 + r][k1];
 #pragma unroll
           for (int r = 0; r < 4; ++r)
 #pragma unroll
             for (int c = 0; c < 4; ++c)
-              P[r][c] = cs_fdot2(cs_fdot2(cs_fdot2(cs_fdot2(P[r][c], qf[r].x, kt_f[c].x),
-                                                   qf[r].y, kt_f[c].y),
-                                          qf[r].z, kt_f[c].z),
-                                 qf[r].w, kt_f[c].w);
+              U[r][c] = cs_fdot2(U[r][c], kf[r], sf[c]);
+        }
+        {
+          uint32_t qf[4];
+#pragma unroll
+          for (int r = 0; r < 4; ++r) qf[r] = s.slot[1][ty * 4 + r][k1];
+#pragma unroll
+          for (int r = 0; r < 4; ++r)
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+              O[r][c] = cs_fdot2(O[r][c], qf[r], sf[c]);
+          if (ty >= tx) {
+            uint32_t kt_f[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) kt_f[c] = s.slot[0][tx * 4 + c][k1];
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+#pragma unroll
+              for (int c = 0; c < 4; ++c)
+                P[r][c] = cs_fdot2(P[r][c], qf[r], kt_f[c]);
+          }
         }
       }
       lds_barrier();
     }
 
-    float w_loc[4][4];
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
       const int rr = ty * 4 + r;
@@ -208,28 +207,33 @@ __global__ __launch_bounds__(NTHR) void r2d_gdn_chunk_scan_kernel(
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
         O[r][c] *= sc_g;
-        w_loc[r][c] = bt_r * (vf[c] - ge_r * U[r][c]);
+        U[r][c] = bt_r * (vf[c] - ge_r * U[r][c]);
       }
     }
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
       *(uint2*)&s.slot[1][tx * 4 + c][ty * 2] = make_uint2(
-          cs_pk_f16x2(w_loc[0][c], w_loc[1][c]),
-          cs_pk_f16x2(w_loc[2][c], w_loc[3][c]));
+          cs_pk_f16x2(U[0][c], U[1][c]),
+          cs_pk_f16x2(U[2][c], U[3][c]));
     }
+    if (ty < tx) {
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-      const int ii = ty * 4 + r;
-      const float gis = s.gg[ii] + lgs;
-      float av[4];
+      for (int r = 0; r < 4; ++r)
+        *(uint2*)&s.slot[0][ty * 4 + r][tx * 2] = make_uint2(0u, 0u);
+    } else {
 #pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        const int jj = tx * 4 + c;
-        const float ex = P[r][c] * __expf(gis - s.gg[jj]);
-        av[c] = (jj <= ii) ? ex : 0.f;
+      for (int r = 0; r < 4; ++r) {
+        const int ii = ty * 4 + r;
+        const float gis = s.gg[ii] + lgs;
+        float av[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const int jj = tx * 4 + c;
+          av[c] = (jj <= ii) ? (P[r][c] * __expf(gis - s.gg[jj])) : 0.f;
+        }
+        *(uint2*)&s.slot[0][ii][tx * 2] = make_uint2(
+            cs_pk_f16x2(av[0], av[1]), cs_pk_f16x2(av[2], av[3]));
       }
-      *(uint2*)&s.slot[0][ii][tx * 2] = make_uint2(
-          cs_pk_f16x2(av[0], av[1]), cs_pk_f16x2(av[2], av[3]));
     }
 #pragma unroll
     for (int u = 0; u < 2; ++u) {
@@ -324,24 +328,21 @@ __global__ __launch_bounds__(NTHR) void r2d_gdn_chunk_scan_kernel(
         for (int c = 0; c < 8; ++c) St[r][c] *= ec;
       uint32_t (*kt_slot)[36] = (tx < 8) ? s.slot[0] : s.slot[2];
       const int k_loc = (tx & 7) * 8;
-      for (int t4 = 0; t4 < 8; ++t4) {
-        uint4 df[4];
+#pragma unroll 1
+      for (int t1 = 0; t1 < 32; ++t1) {
+        uint32_t df[4];
 #pragma unroll
-        for (int r = 0; r < 4; ++r) df[r] = *(const uint4*)&s.slot[1][ty * 4 + r][t4 * 4];
+        for (int r = 0; r < 4; ++r) df[r] = s.slot[1][ty * 4 + r][t1];
 #pragma unroll
         for (int ch = 0; ch < 2; ++ch) {
-          uint4 ktf[4];
+          uint32_t ktf[4];
 #pragma unroll
-          for (int c = 0; c < 4; ++c) ktf[c] = *(const uint4*)&kt_slot[k_loc + ch * 4 + c][t4 * 4];
+          for (int c = 0; c < 4; ++c) ktf[c] = kt_slot[k_loc + ch * 4 + c][t1];
 #pragma unroll
           for (int r = 0; r < 4; ++r)
 #pragma unroll
             for (int c = 0; c < 4; ++c)
-              St[r][ch * 4 + c] = cs_fdot2(
-                  cs_fdot2(cs_fdot2(cs_fdot2(St[r][ch * 4 + c], df[r].x, ktf[c].x),
-                                    df[r].y, ktf[c].y),
-                           df[r].z, ktf[c].z),
-                  df[r].w, ktf[c].w);
+              St[r][ch * 4 + c] = cs_fdot2(St[r][ch * 4 + c], df[r], ktf[c]);
         }
       }
     }

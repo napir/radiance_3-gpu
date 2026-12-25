@@ -140,7 +140,7 @@ struct QsaIndexer {
      * makes it at every layer. */
     void step(RadCtx* c, const ActQ& in, const RadBatch* batch,
               const int32_t* win_cu = nullptr, int use = kQsaSelect, bool first = true,
-              int64_t proj_done_rows = 0) const;
+              int64_t proj_done_rows = 0, const int32_t* rem_cu = nullptr) const;
     /* Stores the pass's block keys and tail exactly as step() does, with no query, score or
      * selection (see AttnGatedQ::store_kv). */
     void store(RadCtx* c, const ActQ& in, const RadBatch* batch) const;
@@ -192,6 +192,12 @@ struct QsaIndexer {
     void step_part(RadCtx* c, const RadBatch* batch, int part) const {
         (void)store_keys(c, batch, part);
     }
+    void proj_sp(RadCtx* c_, const ActQ& sp_in, const RadBatch* batch,
+                 int64_t sp0, int64_t rp, int64_t sr, rad_buf k_sp, bool want_q) const;
+    void score_sp(RadCtx* c_, const RadBatch* batch, int64_t rp, int64_t sr,
+                  const int32_t* wcu) const;
+    void select_sp(RadCtx* c_, const RadBatch* batch, int64_t rp, int64_t sr,
+                   const int32_t* wcu) const;
 };
 
 inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
@@ -517,9 +523,68 @@ inline void QsaIndexer::store(RadCtx* c_, const ActQ& in, const RadBatch* batch)
     (void)store_keys(c_, batch);
 }
 
+inline void QsaIndexer::proj_sp(RadCtx* c_, const ActQ& sp_in, const RadBatch* batch,
+                                int64_t sp0, int64_t rp, int64_t sr, rad_buf k_sp,
+                                bool want_q) const {
+    const int64_t qw = c.heads * c.head_dim;
+    const int64_t nw = (c.heads + 1) * c.head_dim;
+    const int64_t koff = c.heads * c.head_dim;
+    proj.step(c_, sp_in, w.qk, batch->n_tok, sp0, sr, rp);
+    RAD_ISSUE_N(c_, op_pack_k, sr, bcol_at(w.qk, rp, nw, koff, c.head_dim, sr),
+                brow_slice(k_sp, sp0, sr, c.head_dim));
+    const int64_t T = batch->n_tok;
+    const int64_t srv = rp < T ? std::min(sr, T - rp) : 0;
+    if (want_q && srv > 0) {
+        for (int64_t h = 0; h < c.heads; ++h)
+            RAD_ISSUE_N(c_, op_norm, srv,
+                        bcol_at(w.qk, rp, nw, h * c.head_dim, c.head_dim, srv), RAD_W(w_qn),
+                        bcol_at(w.q, rp, qw, h * c.head_dim, c.head_dim, srv));
+        const int32_t* pos1 = batch->rope_pos ? batch->rope_pos : batch->positions;
+        RAD_ISSUE_N(c_, op_rope, srv, brow_slice(w.q, rp, srv, qw),
+                    praw(pos1 + rp, RAD_I32, srv));
+    }
+}
+
+inline void QsaIndexer::score_sp(RadCtx* c_, const RadBatch* batch, int64_t rp, int64_t sr,
+                                 const int32_t* wcu) const {
+    const int64_t T = batch->n_tok, S = batch->n_seq;
+    const int64_t srv = rp < T ? std::min(sr, T - rp) : 0;
+    if (srv <= 0) return;
+    const int64_t qw = c.heads * c.head_dim;
+    const int64_t reach = (int64_t)batch->max_ctx_len + T + batch->n_spec + c.ratio;
+    int64_t live = reach / c.ratio + 1;
+    if (live > c.max_blocks) live = c.max_blocks;
+    if (live < 1) live = 1;
+    const RadKVGroupBatch* bkb = kv_batch(batch, kv_bk);
+    RAD_ISSUE_N(c_, op_score, srv,
+                brow_slice(w.q, rp, srv, qw), kv_cache(kv_bk, layer),
+                praw2(bkb->block_table, RAD_I32, S, bkb->block_table_pitch),
+                praw(wcu, RAD_I32, 2), brows(w.nc, S),
+                bcol_at(w.score, 0, c.max_blocks, 0, live, srv),
+                praw(batch->positions + rp, RAD_I32, srv));
+}
+
+inline void QsaIndexer::select_sp(RadCtx* c_, const RadBatch* batch, int64_t rp, int64_t sr,
+                                  const int32_t* wcu) const {
+    const int64_t T = batch->n_tok, S = batch->n_seq;
+    const int64_t srv = rp < T ? std::min(sr, T - rp) : 0;
+    if (srv <= 0) return;
+    const int64_t reach = (int64_t)batch->max_ctx_len + T + batch->n_spec + c.ratio;
+    int64_t live = reach / c.ratio + 1;
+    if (live > c.max_blocks) live = c.max_blocks;
+    if (live < 1) live = 1;
+    const RadKVGroupBatch* atb = kv_batch(batch, c.kv_attn);
+    RAD_ISSUE_N(c_, op_select_part, srv,
+                bcol_at(w.score, 0, c.max_blocks, 0, live, srv),
+                praw2(atb->block_table, RAD_I32, S, atb->block_table_pitch),
+                brows(w.nc, S), praw(batch->positions + rp, RAD_I32, srv),
+                praw(wcu, RAD_I32, 2),
+                brows(w.sel_part, srv), brows(w.nsel_part, srv), brows(w.sequ_part, srv));
+}
+
 inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
                              const int32_t* win_cu, int use, bool first,
-                             int64_t proj_done_rows) const {
+                             int64_t proj_done_rows, const int32_t* rem_cu) const {
     if (!on()) return;
     const int64_t T = batch->n_tok, S = batch->n_seq;
     const int64_t qw = c.heads * c.head_dim;
@@ -641,7 +706,7 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
         }
         for (int64_t w0 = 0; w0 < T; w0 += PR) {
             const int64_t wn = T - w0 < PR ? T - w0 : PR;
-            const int32_t* wcu = wn == PR ? win_cu : (win_cu + 3);
+            const int32_t* wcu = wn == PR ? win_cu : (rem_cu ? rem_cu : (win_cu + 3));
             const int64_t reach_w =
                 (int64_t)batch->max_ctx_len + w0 + wn + batch->n_spec + c.ratio;
             int64_t live_w = reach_w / c.ratio + 1;

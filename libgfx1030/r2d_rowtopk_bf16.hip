@@ -270,6 +270,164 @@ __global__ __launch_bounds__(R2D_TOPK_WAVE) void r2d_r4dchain_rowtopk_stage2(
     r2d_chain_done();
 }
 
+// ============================================================ 32-bit exact key fast path (N <= 65535)
+// When N <= 65535, column index fits in 16 bits and bf16 in 16 bits, so the entire order-preserving
+// key fits in a single uint32_t (half the DPP shuffles and half the VGPRs of key64). Sentinel 0u is
+// unreachable for any valid idx < 65535 because (0xFFFFu - idx) >= 1.
+__device__ __forceinline__ uint32_t tk_key32(unsigned short bf, unsigned idx) {
+  unsigned u = (bf & 0x8000u) ? (unsigned)(unsigned short)(~bf) : ((unsigned)bf | 0x8000u);
+  return (u << 16) | (0xFFFFu - idx);
+}
+__device__ __forceinline__ float tk_val32(uint32_t k) {
+  unsigned hi = k >> 16;
+  unsigned short bf = (hi & 0x8000u) ? (unsigned short)(hi & 0x7FFFu) : (unsigned short)(~hi);
+  return __uint_as_float((unsigned)bf << 16);
+}
+__device__ __forceinline__ int tk_idx32(uint32_t k) {
+  return (int)(0xFFFFu - (k & 0xFFFFu));
+}
+template <int N>
+__device__ __forceinline__ uint32_t tk_xor_max32(uint32_t m) {
+  const uint32_t p = r2d_xor_lane_u32<N>(m);
+  return p > m ? p : m;
+}
+template <int PT>
+__device__ __forceinline__ void tk_insert32(uint32_t* t, uint32_t k) {
+  if (k > t[PT - 1]) {
+    uint32_t c = k;
+#pragma unroll
+    for (int q = 0; q < PT; q++) {
+      const uint32_t hi = t[q] > c ? t[q] : c;
+      c = t[q] > c ? c : t[q];
+      t[q] = hi;
+    }
+  }
+}
+template <int PT>
+__device__ __forceinline__ uint32_t tk_round32(uint32_t* t) {
+  uint32_t m = t[0];
+  m = tk_xor_max32<16>(m);
+  m = tk_xor_max32<8>(m);
+  m = tk_xor_max32<4>(m);
+  m = tk_xor_max32<2>(m);
+  m = tk_xor_max32<1>(m);
+  if (m && t[0] == m) {
+#pragma unroll
+    for (int q = 0; q < PT - 1; q++) t[q] = t[q + 1];
+    t[PT - 1] = 0u;
+  }
+  return m;
+}
+
+// Block-merged 32-bit Stage 1: WPB=4 waves/block, 64 blocks/row (256 waves across 64 CUs).
+// At N=62080, each wave reads <= 248 bf16 (one uint4 per lane), runs RC rounds in 32-bit keys,
+// merges the 4 waves' top-RC (<= 32 entries) inside wave 0 with PT=1 (zero insert array), and
+// writes only nblk*RC uint32_t survivors to global scratch (2 KiB vs 7.8 KiB previously).
+constexpr int R2D_TK32_WPB  = 4;
+constexpr int R2D_TK32_NBLK = 64;
+
+template <class CH>
+__device__ __forceinline__ void r2d_rowtopk32_stage1_body(
+    const unsigned short* __restrict__ Y, uint32_t* __restrict__ P,
+    int N, int RC, int CHW) {
+  __shared__ uint32_t s_win[R2D_TK32_WPB * 8];
+  const int m = blockIdx.y;
+  const int w_loc = (int)(threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  const int w_glob = (int)blockIdx.x * R2D_TK32_WPB + w_loc;
+  const int c0 = w_glob * CHW;
+  int c1 = c0 + CHW;
+  if (c1 > N) c1 = N;
+
+  if (c0 < N) {
+    uint32_t t[8];
+#pragma unroll
+    for (int q = 0; q < 8; q++) t[q] = 0u;
+    const unsigned short* row = Y + (size_t)m * N;
+    const int v0 = c0 >> 3, v1 = c1 >> 3;
+    for (int v = v0 + lane; v < v1; v += R2D_TOPK_WAVE) {
+      const u4v_tk p = *(r2d_tk_gv4)(row + (size_t)v * 8);
+      const unsigned base = (unsigned)(v * 8);
+#pragma unroll
+      for (int e = 0; e < 4; e++) {
+        tk_insert32<8>(t, tk_key32((unsigned short)(p[e] & 0xFFFFu), base + 2 * e));
+        tk_insert32<8>(t, tk_key32((unsigned short)(p[e] >> 16), base + 2 * e + 1));
+      }
+    }
+    for (int i = (v1 << 3) + lane; i < c1; i += R2D_TOPK_WAVE) {
+      tk_insert32<8>(t, tk_key32(row[i], (unsigned)i));
+    }
+    for (int r = 0; r < RC; r++) {
+      const uint32_t w = tk_round32<8>(t);
+      if (lane == 0) s_win[w_loc * RC + r] = w;
+    }
+  } else {
+    if (lane < RC) s_win[w_loc * RC + lane] = 0u;
+  }
+  __syncthreads();
+  if (w_loc == 0) {
+    const int n_cand = R2D_TK32_WPB * RC;
+    uint32_t k = (lane < n_cand) ? s_win[lane] : 0u;
+    uint32_t* out = P + ((size_t)m * R2D_TK32_NBLK + blockIdx.x) * RC;
+    for (int r = 0; r < RC; r++) {
+      uint32_t mx = k;
+      mx = tk_xor_max32<16>(mx);
+      mx = tk_xor_max32<8>(mx);
+      mx = tk_xor_max32<4>(mx);
+      mx = tk_xor_max32<2>(mx);
+      mx = tk_xor_max32<1>(mx);
+      if (mx && k == mx) k = 0u;
+      if (lane == 0) out[r] = mx;
+    }
+  }
+}
+
+template <class CH>
+__global__ __launch_bounds__(R2D_TOPK_WAVE * R2D_TK32_WPB) void r2d_rowtopk32_stage1_kernel(
+    const unsigned short* __restrict__ Y, uint32_t* __restrict__ P,
+    int N, int RC, int CHW) {
+  if constexpr (CH::on) r2d_chain_wait();
+  r2d_rowtopk32_stage1_body<CH>(Y, P, N, RC, CHW);
+  if constexpr (CH::on) r2d_chain_done();
+}
+
+template <class CH>
+__global__ __launch_bounds__(R2D_TOPK_WAVE) void r2d_rowtopk32_stage2_kernel(
+    const uint32_t* __restrict__ P, float* __restrict__ OV, int* __restrict__ OI,
+    float* __restrict__ OP, int off, int R, int n) {
+  if constexpr (CH::on) r2d_chain_wait();
+  const int m = blockIdx.x;
+  const int lane = threadIdx.x;
+  uint32_t t[8];
+#pragma unroll
+  for (int q = 0; q < 8; q++) t[q] = 0u;
+  const uint32_t* p = P + (size_t)m * n;
+  int i = lane;
+  for (; i + (R2D_TOPK_UNROLL - 1) * R2D_TOPK_WAVE < n; i += R2D_TOPK_UNROLL * R2D_TOPK_WAVE) {
+    uint32_t k[R2D_TOPK_UNROLL];
+#pragma unroll
+    for (int u = 0; u < R2D_TOPK_UNROLL; u++) k[u] = p[i + u * R2D_TOPK_WAVE];
+#pragma unroll
+    for (int u = 0; u < R2D_TOPK_UNROLL; u++) tk_insert32<8>(t, k[u]);
+  }
+  for (; i < n; i += R2D_TOPK_WAVE) tk_insert32<8>(t, p[i]);
+  for (int r = 0; r < R; r++) {
+    const uint32_t w = tk_round32<8>(t);
+    if (lane == 0) {
+      const float v = w ? tk_val32(w) : -INFINITY;
+      OV[(size_t)m * R + r] = v;
+      OI[(size_t)m * R + r] = w ? tk_idx32(w) + off : 0;
+      if (OP) {
+        float* const q = OP + ((size_t)m * R + r) * 2;
+        const int id = w ? tk_idx32(w) + off : -1;
+        __builtin_memcpy(q, &id, sizeof(int));
+        q[1] = v;
+      }
+    }
+  }
+  if constexpr (CH::on) r2d_chain_done();
+}
+
 // Chunks are a multiple of eight columns so stage 1 stays on the vector load; the last one is
 // clamped to N rather than padded (a padded tail would need a mask per element). The caller sizes
 // `partial` from r2d_rowtopk_bf16_chunks, so the rounding lives here only.
@@ -297,6 +455,24 @@ static int rowtopk_bf16_sharded_emit(long y, long partial, long outv, long outi,
     return R2D_NO(RAD_E_SHAPE);
   const int CH  = rowtopk_chunk_width(N, NCH);
   const int nch = (N + CH - 1) / CH;
+  // 32-bit block-merged fast path: exact for any distribution when N <= 65535 and R <= RC <= 8.
+  // Scratch check: M * R2D_TK32_NBLK * RC * 4 <= M * nch * RC * 8.
+  if (N <= 65535 && R <= 8 && RC >= R && RC <= 8 && M <= 64 && PT1 >= 8 &&
+      (size_t)R2D_TK32_NBLK * 4u <= (size_t)nch * 8u) {
+    const int chw = rowtopk_chunk_width(N, R2D_TK32_NBLK * R2D_TK32_WPB);
+    emit_rc = R2D_EMIT(stream,
+                       (chain ? r2d_rowtopk32_stage1_kernel<r4dchain>
+                              : r2d_rowtopk32_stage1_kernel<R2dUnchained>),
+                       dim3(R2D_TK32_NBLK, M), dim3(R2D_TOPK_WAVE * R2D_TK32_WPB), 0,
+                       (const unsigned short*)y, (uint32_t*)partial, N, RC, chw);
+    if (emit_rc != RAD_OK) return emit_rc;
+    return R2D_EMIT(stream,
+                    (chain ? r2d_rowtopk32_stage2_kernel<r4dchain>
+                           : r2d_rowtopk32_stage2_kernel<R2dUnchained>),
+                    dim3(M), dim3(R2D_TOPK_WAVE), 0,
+                    (const uint32_t*)partial, (float*)outv, (int*)outi,
+                    (float*)outp, off, R, R2D_TK32_NBLK * RC);
+  }
 #define R2D_TK_S1(PT) emit_rc = R2D_EMIT(stream, (chain ? r2d_r4dchain_rowtopk_stage1<PT>           \
                                                        : r2d_rowtopk_stage1_kernel<PT>),         \
                         dim3((nch + R2D_TOPK_WPB - 1) / R2D_TOPK_WPB, M),                        \
@@ -340,39 +516,64 @@ __device__ __forceinline__ unsigned long long tk_key_f32(float v, unsigned id) {
 }
 
 // The body; the plain kernel and its chained form (r2d_chain.h) wrap it below.
+template <int PT>
 __device__ __forceinline__ void r2d_rowtopk_merge_body(
     const float* __restrict__ G, float* __restrict__ OV, int* __restrict__ OI, int R, int n) {
   const int m = blockIdx.x;
   const int lane = threadIdx.x;
-
-  unsigned long long t[R2D_TOPK_PT2];
-#pragma unroll
-  for (int q = 0; q < R2D_TOPK_PT2; q++) t[q] = 0ull;
-
   const float* const row = G + (size_t)m * n * 2;
+  if constexpr (PT == 1) {
+    unsigned long long k = 0ull;
+    if (lane < n) {
+      int id;
+      __builtin_memcpy(&id, row + (size_t)lane * 2, sizeof(int));
+      if (id >= 0) k = tk_key_f32(row[(size_t)lane * 2 + 1], (unsigned)id);
+    }
+    for (int r = 0; r < R; r++) {
+      unsigned long long mx = k;
+      mx = tk_xor_max<16>(mx);
+      mx = tk_xor_max<8>(mx);
+      mx = tk_xor_max<4>(mx);
+      mx = tk_xor_max<2>(mx);
+      mx = tk_xor_max<1>(mx);
+      if (mx && k == mx) k = 0ull;
+      if (lane == 0) {
+        OV[(size_t)m * R + r] = mx ? tk_val(mx) : -INFINITY;
+        OI[(size_t)m * R + r] = mx ? tk_idx(mx) : -1;
+      }
+    }
+    return;
+  }
+
+  unsigned long long t[PT];
+#pragma unroll
+  for (int q = 0; q < PT; q++) t[q] = 0ull;
+
   for (int i = lane; i < n; i += R2D_TOPK_WAVE) {
     int id;
     __builtin_memcpy(&id, row + (size_t)i * 2, sizeof(int));
     if (id < 0) continue;
-    tk_insert<R2D_TOPK_PT2>(t, tk_key_f32(row[(size_t)i * 2 + 1], (unsigned)id));
+    tk_insert<PT>(t, tk_key_f32(row[(size_t)i * 2 + 1], (unsigned)id));
   }
 
   for (int r = 0; r < R; r++) {
-    const unsigned long long w = tk_round<R2D_TOPK_PT2>(t);
+    const unsigned long long w = tk_round<PT>(t);
     if (lane == 0) {
       OV[(size_t)m * R + r] = w ? tk_val(w) : -INFINITY;
       OI[(size_t)m * R + r] = w ? tk_idx(w) : -1;
     }
   }
 }
+template <int PT>
 __global__ __launch_bounds__(R2D_TOPK_WAVE) void r2d_rowtopk_merge_kernel(
     const float* __restrict__ G, float* __restrict__ OV, int* __restrict__ OI, int R, int n) {
-    r2d_rowtopk_merge_body(G, OV, OI, R, n);
+    r2d_rowtopk_merge_body<PT>(G, OV, OI, R, n);
 }
+template <int PT>
 __global__ __launch_bounds__(R2D_TOPK_WAVE) void r2d_r4dchain_rowtopk_merge(
     const float* __restrict__ G, float* __restrict__ OV, int* __restrict__ OI, int R, int n) {
     r2d_chain_wait();
-    r2d_rowtopk_merge_body(G, OV, OI, R, n);
+    r2d_rowtopk_merge_body<PT>(G, OV, OI, R, n);
     r2d_chain_done();
 }
 
@@ -696,9 +897,20 @@ extern "C" int r2d_rad_rowtopk_merge(const RadArgs* a, RadStream s) {
 
     /* R <= PT2 makes the merge exact for any candidates (one lane can hold the whole answer). */
     const bool ch = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
-    return R2D_EMIT(s, (ch ? r2d_r4dchain_rowtopk_merge : r2d_rowtopk_merge_kernel), dim3((unsigned)M),
-                    dim3(R2D_TOPK_WAVE), 0, (const float*)g->data, (float*)val->data,
-                    (int*)idx->data, (int)R, (int)(W * R));
+    const int n = (int)(W * R);
+    if (n <= R2D_TOPK_WAVE) {
+        return R2D_EMIT(s, (ch ? r2d_r4dchain_rowtopk_merge<1> : r2d_rowtopk_merge_kernel<1>),
+                        dim3((unsigned)M), dim3(R2D_TOPK_WAVE), 0,
+                        (const float*)g->data, (float*)val->data, (int*)idx->data, (int)R, n);
+    }
+    if (R <= 8) {
+        return R2D_EMIT(s, (ch ? r2d_r4dchain_rowtopk_merge<8> : r2d_rowtopk_merge_kernel<8>),
+                        dim3((unsigned)M), dim3(R2D_TOPK_WAVE), 0,
+                        (const float*)g->data, (float*)val->data, (int*)idx->data, (int)R, n);
+    }
+    return R2D_EMIT(s, (ch ? r2d_r4dchain_rowtopk_merge<R2D_TOPK_PT2> : r2d_rowtopk_merge_kernel<R2D_TOPK_PT2>),
+                    dim3((unsigned)M), dim3(R2D_TOPK_WAVE), 0,
+                    (const float*)g->data, (float*)val->data, (int*)idx->data, (int)R, n);
 }
 
 /* `M` and the candidate count come from the operands, as in rowtopk_merge: `M` is a band ceiling.

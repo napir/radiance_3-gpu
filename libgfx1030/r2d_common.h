@@ -398,6 +398,17 @@ __device__ __forceinline__ int r2d_sdot4_3op(int a, int b, int c) {
 #endif
 }
 
+// 3-operand signed byte dot product with inline zero addend: D = dot4(a, b) (0 VGPRs for c).
+__device__ __forceinline__ int r2d_sdot4_3op_zero(int a, int b) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    int d;
+    asm("v_dot4_i32_i8 %0, %1, %2, 0" : "=v"(d) : "v"(a), "v"(b));
+    return d;
+#else
+    return r2d_sdot4(a, b, 0);
+#endif
+}
+
 // 24-bit unsigned multiply-add with SGPR multiplier/addend: D = (st & 0xFFFFFF) * (a_s & 0xFFFFFF) + b_s.
 __device__ __forceinline__ uint32_t r2d_mad_u24_ss(uint32_t st, uint32_t a_s, uint32_t b_s) {
 #if defined(__HIP_DEVICE_COMPILE__)

@@ -474,6 +474,39 @@ extern "C" int r2d_shape_hc_write_read(const RadParam* p, int n_p, int operand, 
     R2D_PICK(l);
 }
 
+extern "C" int r2d_shape_hc_gather_write_read(const RadParam* p, int n_p, int operand,
+                                              RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t lr = pi(p, n_p, "lowrank");
+    const int64_t inject = pi(p, n_p, "inject", 1);
+    const int64_t group  = pi(p, n_p, "group", 0);
+    const int64_t rotate = pi(p, n_p, "rotate", 0);
+    const int64_t k      = pi(p, n_p, "top_k");
+    if (M <= 0 || n <= 0 || k <= 0 || hc <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const int64_t HN = hc * n;
+    const RadOpdDesc l[] = {
+        opd(D, M, HN),                                        /* h */
+        opd((uint32_t)RAD_F32, HN),                           /* gain */
+        opd(D, lr, HN),                                       /* mix_down */
+        opd(D, HN, lr),                                       /* mix_up */
+        inject ? opd(D, hc, HN) : opd_none(),                 /* inject_w */
+        opd(D, M, n),                                         /* x */
+        inject ? opd(D, M, hc) : opd_none(),                  /* inj */
+        group > 0 ? opd((uint32_t)RAD_F8E4M3, M, n) : opd_none(),
+        group > 0 ? opd((uint32_t)RAD_F32, M, n / (group > 0 ? group : 1)) : opd_none(),
+        group > 0 && rotate ? opd((uint32_t)RAD_F8E4M3, M, n) : opd_none(),
+        group > 0 && rotate ? opd((uint32_t)RAD_F32, M, n / group) : opd_none(),
+        opd(D, M, hc),                                        /* inj_prev */
+        opd(D, M * k, n),                                     /* ye */
+        opd(D, M, k),                                         /* ew */
+        opd_idx(M * k, 0, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE), /* sorted */
+        opd(D, M, n),                                         /* sh */
+        opd(D, M),                                            /* sg */
+    };
+    R2D_PICK(l);
+}
+
 /* add and mul share an operand list. Only the elementwise form is described, the one every caller
  * issues; the broadcast form (`b` of exactly n elements against M rows) is a second geometry. */
 extern "C" int r2d_shape_binary(const RadParam* p, int n_p, int operand,
@@ -985,6 +1018,43 @@ extern "C" int r2d_shape_all_gather(const RadParam* p, int n_p, int operand,
     R2D_PICK(l);
 }
 
+extern "C" int r2d_shape_ar_reduce_scatter(const RadParam* p, int n_p, int operand,
+                                           RadOpdDesc* out) {
+    const int64_t numel = pi(p, n_p, "numel");
+    const int64_t world = pi(p, n_p, "world_size");
+    if (numel <= 0 || world <= 0 || (numel % world) != 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, numel), opd(D, numel / world) };
+    R2D_PICK(l);
+}
+
+extern "C" int r2d_shape_all_gather_pack(const RadParam* p, int n_p, int operand,
+                                         RadOpdDesc* out) {
+    if (!out) return RAD_E_INVAL;
+    const int64_t numel = pi(p, n_p, "numel");
+    const int64_t nseg  = pi(p, n_p, "n_seg", 1);
+    const int64_t world = pi(p, n_p, "world_size");
+    if (numel <= 0 || world <= 0 || nseg < 1 || nseg > 6)
+        return RAD_E_UNSUPPORTED;
+    if (operand < 0 || operand >= 12) return RAD_E_SHAPE;
+    if (operand >= 2 * (int)nseg) { *out = opd_none(); return RAD_OK; }
+    const uint32_t dflt_dt = dt_act(p, n_p, "dtype");
+    static const char* const kN[6] = { "n0", "n1", "n2", "n3", "n4", "n5" };
+    static const char* const kD[6] = { "d0", "d1", "d2", "d3", "d4", "d5" };
+    int64_t ns[6]{};
+    uint32_t ds[6]{};
+    for (int i = 0; i < (int)nseg; ++i) {
+        ns[i] = pi(p, n_p, kN[i], numel);
+        if (ns[i] <= 0) return RAD_E_UNSUPPORTED;
+        const char* s = r2d_pgets(p, n_p, kD[i]);
+        ds[i] = s ? dt_act(p, n_p, kD[i]) : dflt_dt;
+    }
+    const int k = operand / 2;
+    const bool is_out = (operand & 1) != 0;
+    *out = opd(ds[k], is_out ? world * ns[k] : ns[k]);
+    return RAD_OK;
+}
+
 /* The two fused all-reduce + norm folds. Their operands match the standalone norms they replace,
  * in order, with `x` also the message. */
 
@@ -1352,6 +1422,12 @@ static int moe_gemm_q_mod4_shape(const RadParam* p, int n_p, int operand, RadOpd
         return opd((uint32_t)RAD_BF16, nq[q], i8 ? Nc[q] : (Nc[q] + g - 1) / g,
                    (Kc[q] + g - 1) / g);
     };
+    const int64_t col_off = pi(p, n_p, "col_off", 0);
+    const int64_t col_n   = pi(p, n_p, "col_n", 0);
+    if (col_off < 0 || col_n < 0 || (col_n == 0 && col_off != 0) ||
+        (col_n > 0 && (col_n > N || col_off > N - col_n)))
+        return RAD_E_UNSUPPORTED;
+    const int64_t N_out = col_n > 0 ? col_n : N;
     const RadOpdDesc l[] = {
         opd(C, AR, K),                                    /* a -- see `a_order` */
         opd((uint32_t)RAD_F32, AR, (K + ag - 1) / ag),    /* a_scale */
@@ -1359,7 +1435,7 @@ static int moe_gemm_q_mod4_shape(const RadParam* p, int n_p, int operand, RadOpd
         opd_idx(M * k, 0, M * k, -1),                     /* sorted_tok */
         opd_idx(ne + 1, 0, M * k + 1, -1),                /* expert_offset */
         wq(1), sq(1), wq(2), sq(2), wq(3), sq(3),         /* classes 1, 2, 3 */
-        opd(D, M * k, N),                                 /* y -- in SORTED order */
+        opd(D, M * k, N_out),                             /* y -- in SORTED order */
         opd_none(),                                       /* split -- optional, none here */
     };
     R2D_PICK(l);
@@ -1377,9 +1453,15 @@ extern "C" int r2d_shape_moe_gather(const RadParam* p, int n_p, int operand, Rad
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
     const int64_t k = pi(p, n_p, "top_k");
     if (M <= 0 || n <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t col_off = pi(p, n_p, "col_off", 0);
+    const int64_t col_n   = pi(p, n_p, "col_n", 0);
+    if (col_off < 0 || col_n < 0 || (col_n == 0 && col_off != 0) ||
+        (col_n > 0 && (col_n > n || col_off > n - col_n)))
+        return RAD_E_UNSUPPORTED;
+    const int64_t ye_n = col_n > 0 ? col_n : n;
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = {
-        opd(D, M * k, n),
+        opd(D, M * k, ye_n),
         opd(D, M, k),
         /* Distinct: gather rebuilds the inverse permutation of sorted_tok, and a repeated entry
          * would let two sorted rows race for one (token, slot). */
@@ -1596,6 +1678,24 @@ extern "C" int r2d_shape_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int o
         opd((uint32_t)RAD_I8, M, n),
         opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
         opd(D, M, n),
+    };
+    R2D_PICK(l);
+}
+
+extern "C" int r2d_shape_rmsnorm_post_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                     RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", R2D_FP8_BLOCK);
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    if (g != R2D_FP8_BLOCK) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, n),                         /* a */
+        opd((uint32_t)RAD_F32, n),            /* w_a */
+        opd(D, M, n),                         /* x (in/out) */
+        opd((uint32_t)RAD_F32, n),            /* w */
+        opd((uint32_t)RAD_I8, M, n),          /* q */
+        opd((uint32_t)RAD_F32, M, n / g),     /* scale */
     };
     R2D_PICK(l);
 }

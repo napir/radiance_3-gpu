@@ -207,9 +207,11 @@ int ref_all_gather(const RadArgs* a, RadStream) {
     if (esz <= 0 || y->dtype != x->dtype) return RAD_E_DTYPE;
 
     if (world <= 1) {
-        for (int64_t i = 0; i < nel; ++i)
-            std::memcpy((char*)y->data + offlin(y, i) * esz,
-                        (const char*)x->data + offlin(x, i) * esz, (size_t)esz);
+        for (int64_t i = 0; i < nel; ++i) {
+            void* dst = (char*)y->data + offlin(y, i) * esz;
+            const void* src = (const char*)x->data + offlin(x, i) * esz;
+            if (dst != src) std::memcpy(dst, src, (size_t)esz);
+        }
         return RAD_OK;
     }
 
@@ -225,12 +227,94 @@ int ref_all_gather(const RadArgs* a, RadStream) {
             const int64_t o = (row > 0 && row < nel)
                                   ? (i / row) * (world * row) + (int64_t)r * row + (i % row)
                                   : (int64_t)r * nel + i;
-            std::memcpy((char*)y->data + offlin(y, o) * esz,
-                        (const char*)g.slot[r] + i * esz, (size_t)esz);
+            void* dst = (char*)y->data + offlin(y, o) * esz;
+            const void* src = (const char*)g.slot[r] + i * esz;
+            if (dst != src) std::memcpy(dst, src, (size_t)esz);
         }
 
     /* y is separate from x, but ranks must not start the next collective while a peer still reads
      * this one's input; the barrier also keeps call sequences paired. */
     if (!barrier(g)) return RAD_E_DEVICE;
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ ar_reduce_scatter */
+int64_t ref_ar_reduce_scatter_scratch(const RadArgs* a) {
+    const int64_t ws = p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    if (ws <= 1) return 0;
+    const int64_t nel = p_int(a, "numel", a->n_t > 0 ? numel(&a->t[0]) : 0);
+    if (nel <= 0) return 0;
+    return (nel / ws) * (int64_t)sizeof(float);
+}
+
+int ref_ar_reduce_scatter(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor* x = &a->t[0];
+    const RadTensor* y = &a->t[1];
+    const int64_t nel = band_rows(numel(x), p_int(a, "numel", 0));
+    const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    if (nel <= 0 || world <= 0 || (nel % world) != 0) return RAD_E_SHAPE;
+    const int64_t shard = nel / world;
+    if (numel(y) < shard) return RAD_E_SHAPE;
+    if (y->dtype != x->dtype) return RAD_E_DTYPE;
+
+    if (world <= 1) {
+        for (int64_t i = 0; i < shard; ++i) stt(y, offlin(y, i), ldt(x, offlin(x, i)));
+        return RAD_OK;
+    }
+    RAD_REF_TRY(publish(a->rank, world, x, nel));
+    Group& g = group(world);
+    float* acc = staging(a, shard);
+    const int64_t base = (int64_t)a->rank * shard;
+    for (int64_t i = 0; i < shard; ++i) {
+        float s = 0.0f;
+        for (int r = 0; r < world; ++r) s += ld_dt(g.dt[r], g.slot[r], base + i);
+        acc[i] = s;
+    }
+    if (!barrier(g)) return RAD_E_DEVICE;
+    for (int64_t i = 0; i < shard; ++i) stt(y, offlin(y, i), acc[i]);
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ all_gather_pack */
+int ref_all_gather_pack(const RadArgs* a, RadStream) {
+    const int nseg = (int)p_int(a, "n_seg", 0);
+    if (nseg < 1 || nseg > 6 || !have(a, 2 * nseg)) return RAD_E_INVAL;
+    const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    if (world <= 0) return RAD_E_SHAPE;
+
+    for (int s = 0; s < nseg; ++s) {
+        const RadTensor* x = &a->t[2 * s];
+        const RadTensor* y = &a->t[2 * s + 1];
+        const int64_t nel = numel(x);
+        const int64_t esz = rad_dtype_bytes(x->dtype, 1);
+        if (nel <= 0 || numel(y) < nel * world) return RAD_E_SHAPE;
+        if (esz <= 0 || y->dtype != x->dtype) return RAD_E_DTYPE;
+    }
+
+    for (int s = 0; s < nseg; ++s) {
+        const RadTensor* x = &a->t[2 * s];
+        const RadTensor* y = &a->t[2 * s + 1];
+        const int64_t nel = numel(x);
+        const int64_t esz = rad_dtype_bytes(x->dtype, 1);
+        if (world <= 1) {
+            for (int64_t i = 0; i < nel; ++i) {
+                void* dst = (char*)y->data + offlin(y, i) * esz;
+                const void* src = (const char*)x->data + offlin(x, i) * esz;
+                if (dst != src) std::memcpy(dst, src, (size_t)esz);
+            }
+            continue;
+        }
+        RAD_REF_TRY(publish(a->rank, world, x, nel));
+        Group& g = group(world);
+        for (int r = 0; r < world; ++r) {
+            for (int64_t i = 0; i < nel; ++i) {
+                void* dst = (char*)y->data + offlin(y, (int64_t)r * nel + i) * esz;
+                const void* src = (const char*)g.slot[r] + i * esz;
+                if (dst != src) std::memcpy(dst, src, (size_t)esz);
+            }
+        }
+        if (!barrier(g)) return RAD_E_DEVICE;
+    }
     return RAD_OK;
 }

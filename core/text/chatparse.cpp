@@ -743,6 +743,11 @@ private:
     uint16_t                        ts_ = 0;
 };
 
+/* A function name the grammar does not know is still read as a call, up to this long. */
+constexpr size_t kMaxLooseName = 1024;
+/* And what a loose opener may hold in all before it is known to be a call. */
+constexpr size_t kMaxLooseHold = 2 * kMaxLooseName;
+
 }  /* namespace */
 
 /* ================================================================== the compiled format */
@@ -760,6 +765,13 @@ struct ReplyFormat::Impl {
     size_t section_open_hit = (size_t)-1, section_close_hit = (size_t)-1;
     size_t think_open_hit = (size_t)-1, think_close_hit = (size_t)-1;
     size_t body_section_close_hit = (size_t)-1;
+    /* Channel-scoped protocols (Muse): a message opens with prefix RECIPIENT suffix, and
+     * messages of one assistant turn are separated by `chan_sep` (reasoning_close without the
+     * content header it ends on). Derived from the declared headers. */
+    bool chan_on = false;
+    std::string chan_prefix, chan_suffix, chan_sep;
+    size_t chan_sep_hit = (size_t)-1;
+    Dfa chan_text;
     /* What ends an argument name: arg_name_suffix and arg_value_prefix, back to back. With
      * typed tags (arg_json_value_prefix) also `name_end_json`, which opens a JSON value; the
      * arg_name automata report it as pattern 1. */
@@ -836,6 +848,36 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
     }
     split_ws(f.reasoning_open, &m.open_core, &m.open_trail);
     split_ws(f.reasoning_close, &m.close_core, &m.close_trail);
+    /* A channel protocol declares reasoning_open and content_open as the same header around
+     * different recipients (`to=self<|message|>` and `to=user<|message|>`), and its
+     * reasoning_close is the separator between messages followed by the content header
+     * (`<|eom|><|start|>assistant to=user<|message|>`). Derive the header delimiters and
+     * separator from those declared markers. */
+    if (!m.open_core.empty() && !f.content_open.empty() && !m.close_core.empty() &&
+        m.close_core.size() > f.content_open.size() &&
+        m.close_core.compare(m.close_core.size() - f.content_open.size(), f.content_open.size(),
+                             f.content_open) == 0) {
+        const std::string& co = f.content_open;
+        size_t pre = 0;
+        while (pre < m.open_core.size() && pre < co.size() && m.open_core[pre] == co[pre]) ++pre;
+        size_t suf = 0;
+        while (suf < m.open_core.size() - pre && suf < co.size() - pre &&
+               m.open_core[m.open_core.size() - 1 - suf] == co[co.size() - 1 - suf]) ++suf;
+        if (pre > 0 && suf > 0 && m.open_core.size() > pre + suf && co.size() > pre + suf &&
+            m.open_core.substr(pre, m.open_core.size() - pre - suf) == "self" &&
+            co.substr(pre, co.size() - pre - suf) == "user") {
+            size_t a = 0, b = m.close_core.size() - co.size();
+            while (a < b && is_ws((unsigned char)m.close_core[a])) ++a;
+            while (b > a && is_ws((unsigned char)m.close_core[b - 1])) --b;
+            std::string sep = m.close_core.substr(a, b - a);
+            if (!sep.empty()) {
+                m.chan_on = true;
+                m.chan_prefix = m.open_core.substr(0, pre);
+                m.chan_suffix = m.open_core.substr(m.open_core.size() - suf);
+                m.chan_sep = std::move(sep);
+            }
+        }
+    }
     split_ws(f.name_suffix, &m.ns_core, &m.ns_trail);
     split_ws(f.call_end, &m.end_core, &m.end_trail);
     split_ws(f.call_open, &m.co_core, &m.co_trail);
@@ -851,6 +893,11 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
         m.section_close_hit = m.text_markers.size();
         m.text_markers.push_back(m.section_close_core);
     }
+    if (m.chan_on) {
+        m.chan_sep_hit = m.text_markers.size();
+        m.text_markers.push_back(m.chan_sep);
+        m.chan_text.build({ m.chan_sep });
+    }
     m.name_end = f.arg_name_suffix + f.arg_value_prefix;
     if (f.typed_tags()) m.name_end_json = f.arg_name_suffix + f.arg_json_value_prefix;
     m.object = f.has_tools() && f.object_args();
@@ -864,8 +911,9 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
     }
 
     if (f.has_reasoning()) {
-        m.think.build({ m.close_core });
-        std::vector<std::string> b{ m.close_core };
+        const std::string& tclose = m.chan_on ? m.chan_sep : m.close_core;
+        m.think.build({ tclose });
+        std::vector<std::string> b{ tclose };
         for (const std::string& s : f.reasoning_breaks) b.push_back(s);
         m.think_breaks.build(b);
     }
@@ -952,6 +1000,9 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
                                           &f.object_string_close };
     for (const std::string* s : delims) m.longest = std::max(m.longest, s->size());
     for (const std::string& s : f.reasoning_breaks) m.longest = std::max(m.longest, s.size());
+    if (m.chan_on)
+        m.longest = std::max({ m.longest, m.chan_prefix.size(), m.chan_suffix.size(),
+                               m.chan_sep.size() });
     *out = std::move(r);
     return RAD_OK;
 }
@@ -1186,8 +1237,11 @@ size_t ReplyParser::hold_bound() const {
                             std::max({ F.cc_core.size(), F.section_close_core.size(), next_call }));
     }
     const size_t think_hold_cap = impl_->defer ? (size_t(32) << 10) : 0;
-    return F.longest + frame + std::max(term, kFenceOpen.size()) + ValueOut::kHead + 1 +
-           3 * 3 + ValueOut::kScalar + look + think_hold_cap;
+    const size_t chan_hold = F.chan_on
+                                 ? F.chan_prefix.size() + kMaxLooseName + F.chan_suffix.size()
+                                 : 0;
+    return std::max(F.longest, chan_hold) + frame + std::max(term, kFenceOpen.size()) +
+           ValueOut::kHead + 1 + 3 * 3 + ValueOut::kScalar + look + think_hold_cap;
 }
 
 bool ReplyParser::holds_calls_in_reasoning() const { return impl_->defer; }
@@ -1373,6 +1427,11 @@ enum class St : uint8_t {
     ThinkOpen,    /* the core of reasoning_open */
     ThinkOpenWs,  /* the optional whitespace that ends reasoning_open */
     ContentOpen,  /* content_open, the header of a reply that does not reason */
+    ChanPre,      /* channel header: the prefix */
+    ChanName,     /* ... the recipient */
+    ChanSuf,      /* ... the suffix */
+    ChanTool,     /* tool channel: whitespace or another header before section_open */
+    ChanSec,      /* ... matching section_open */
     Think,        /* reasoning text */
     ThinkHeld,    /* a call opener in an open block: held until the block closes or the reply
                      ends (ReplyParser::Impl::defer) */
@@ -1422,10 +1481,6 @@ enum class St : uint8_t {
     ObjEnd,       /* after the object: whitespace, then call_end */
 };
 
-/* A function name the grammar does not know is still read as a call, up to this long. */
-constexpr size_t kMaxLooseName = 1024;
-/* And what a loose opener may hold in all before it is known to be a call. */
-constexpr size_t kMaxLooseHold = 2 * kMaxLooseName;
 }  /* namespace */
 
 struct ReplyStream::Impl {
@@ -1434,7 +1489,7 @@ struct ReplyStream::Impl {
     explicit Impl(const ReplyParser::Impl& p) : P(p), F(p.fmt->impl()) {
         content.init(P.terminators.empty() ? nullptr : &P.terms, &P.terminators);
         st = P.pure ? St::Text : St::LeadWs;
-        think_hold_on = P.calls && !F.f.reasoning_breaks.empty();
+        think_hold_on = P.calls && !F.f.reasoning_breaks.empty() && !F.chan_on;
         harmony_init();
         frame_init();
         if (P.anywhere) {
@@ -1443,6 +1498,8 @@ struct ReplyStream::Impl {
         } else if (P.calls) {
             text_dfa = &F.text;
             n_open = F.openers.size();
+        } else if (F.chan_on) {
+            text_dfa = &F.chan_text;
         }
     }
 
@@ -1472,6 +1529,7 @@ struct ReplyStream::Impl {
     bool strict = true, finished = false, fed_tail = false;
     bool post_call = false;             /* content after a call */
     bool section_active = false;
+    bool section_leading = false;       /* before the first call in a section: blank is framing */
     size_t section_calls_at_open = 0;
     /* The last completed inner call is not executable until another call starts or the outer
      * section closes. Deferring CallEnd keeps truncation consistent with the one-shot parse. */
@@ -1516,13 +1574,10 @@ struct ReplyStream::Impl {
     std::string vtail;
     std::vector<std::string> given;
     bool        fenced = false;
-    /* Channel-scoped protocols (Muse): with tools on, a trailing `to=NAME<|message|>` while
-     * reasoning streams is the handoff to a tool call, not reasoning text. The reasoning's
-     * tail is held until it cannot grow into framing or a header; a completed tool-channel
-     * header is dropped along with everything after it -- the section opener is where the
-     * call machinery takes over. Without the hold the header lands in the reasoning stream,
-     * and a model that hesitates at the handoff repeats it (observed on Muse Glimmer: three
-     * or four `to=read<|message|>` headers before the section, under speculative decoding). */
+    /* Fallback for a channel-like protocol whose two headers are not both declared (so it is
+     * not read as one): with tools on, a trailing `to=NAME<|message|>` while reasoning streams
+     * is held as possible handoff framing until it cannot be one. Declared channel protocols
+     * read the separator and every header directly instead (St::ChanPre). */
     bool        think_hold_on = false;
     std::string think_hold;
     bool        think_handoff = false;
@@ -1741,6 +1796,11 @@ struct ReplyStream::Impl {
 
     void text_out(const char* p, size_t n) {
         if (n == 0) return;
+        if (section_leading) {
+            while (n > 0 && is_ws((unsigned char)*p)) { ++p; --n; }
+            if (n == 0) return;
+            section_leading = false;
+        }
         if (post_call && (!F.f.call_open.empty() || !P.opt.parallel_tool_calls)) lenient();
         touch(1);
         content.add(p, n, msg.content);
@@ -1901,6 +1961,7 @@ struct ReplyStream::Impl {
     void open_section() {
         if (section_active) { lenient(); return; }
         section_active = true;
+        section_leading = F.chan_on;
         section_calls_at_open = calls;
     }
 
@@ -1909,6 +1970,7 @@ struct ReplyStream::Impl {
         if (calls == section_calls_at_open) lenient();
         complete_section_call();
         section_active = false;
+        section_leading = false;
     }
 
     /* A section close before call_end leaves the last call incomplete: it must never be exposed
@@ -1918,6 +1980,7 @@ struct ReplyStream::Impl {
         if (cur == 2) publish(2, true);
         cur = -1;
         section_active = false;
+        section_leading = false;
         post_call = false;
         ds = 0;
         hold.clear();
@@ -2017,6 +2080,7 @@ struct ReplyStream::Impl {
         ++calls;
         att.clear();
         post_call = false;
+        section_leading = false;
         if (F.object) {
             /* The arguments are the object's, and its `{` is written now: a reply that ends
              * here is a call with no arguments yet, as in the tagged family. */
@@ -2678,6 +2742,100 @@ struct ReplyStream::Impl {
             return p;
         }
 
+        case St::ChanPre: {
+            if (lpos == 0 && lhold.empty()) {
+                while (p < e && is_ws((unsigned char)*p)) ++p;
+                if (p == e) return p;
+            }
+            const unsigned char c = (unsigned char)*p;
+            if (lpos < F.chan_prefix.size() && c == (unsigned char)F.chan_prefix[lpos]) {
+                lhold.push_back((char)c);
+                if (++lpos == F.chan_prefix.size()) { lpos = 0; st = St::ChanName; }
+                return p + 1;
+            }
+            st = after_think();
+            read_again(lhold);
+            lhold.clear();
+            lpos = 0;
+            return p;
+        }
+
+        case St::ChanName: {
+            const unsigned char c = (unsigned char)*p;
+            if (is_name_byte(c)) {
+                lhold.push_back((char)c);
+                if (lhold.size() > F.chan_prefix.size() + kMaxLooseName) {
+                    st = after_think();
+                    read_again(lhold);
+                    lhold.clear();
+                    return p + 1;
+                }
+                return p + 1;
+            }
+            if (lhold.size() == F.chan_prefix.size()) {
+                st = after_think();
+                read_again(lhold);
+                lhold.clear();
+                return p;
+            }
+            lpos = 0;
+            st = St::ChanSuf;
+            return p;
+        }
+
+        case St::ChanSuf: {
+            const unsigned char c = (unsigned char)*p;
+            if (lpos < F.chan_suffix.size() && c == (unsigned char)F.chan_suffix[lpos]) {
+                lhold.push_back((char)c);
+                if (++lpos == F.chan_suffix.size()) finish_channel();
+                return p + 1;
+            }
+            st = after_think();
+            read_again(lhold);
+            lhold.clear();
+            lpos = 0;
+            return p;
+        }
+
+        case St::ChanTool: {
+            while (p < e && is_ws((unsigned char)*p)) ++p;
+            if (p == e) return p;
+            if (*p == F.chan_prefix[0]) {
+                start_channel();
+                return p;
+            }
+            if (!F.section_open_core.empty() && *p == F.section_open_core[0]) {
+                lhold.clear();
+                lpos = 0;
+                st = St::ChanSec;
+                return p;
+            }
+            lenient();
+            st = St::Text;
+            return p;
+        }
+
+        case St::ChanSec: {
+            const unsigned char c = (unsigned char)*p;
+            if (lpos < F.section_open_core.size() &&
+                c == (unsigned char)F.section_open_core[lpos]) {
+                lhold.push_back((char)c);
+                if (++lpos == F.section_open_core.size()) {
+                    lhold.clear();
+                    lpos = 0;
+                    open_section();
+                    st = St::Text;
+                }
+                return p + 1;
+            }
+            lenient();
+            st = St::Text;
+            read_again(lhold);
+            lhold.clear();
+            lpos = 0;
+            return p;
+        }
+
         case St::ThinkOpenWs:
             if (trail >= F.open_trail.size()) {
                 st = St::Think; ds = 0; hold.clear(); think_handoff = false; return p;
@@ -2689,7 +2847,13 @@ struct ReplyStream::Impl {
         case St::Think: {
             const Dfa& d = P.breaks ? F.think_breaks : F.think;
             p = scan(d, p, e, &hit, [this](const char* q, size_t n) { think_out(q, n); });
-            if (hit == 0) { flush_think_hold(true); think_handoff = false; trail = 0; st = St::ThinkCloseWs; }
+            if (hit == 0) {
+                flush_think_hold(true);
+                think_handoff = false;
+                trail = 0;
+                if (F.chan_on) start_channel();
+                else st = St::ThinkCloseWs;
+            }
             else if (hit > 0 && P.defer && !held_off &&
                      (F.section_open_core.empty() || section_active ||
                       d.pattern(hit) == F.section_open_core)) {
@@ -2805,6 +2969,15 @@ struct ReplyStream::Impl {
             }
             p = scan(*text_dfa, p, e, &hit, [this](const char* q, size_t n) { text_out(q, n); });
             if (hit < 0) return p;
+            if (F.chan_on && !P.calls && !P.anywhere) {
+                if (hit == 0) start_channel();
+                return p;
+            }
+            if (F.chan_sep_hit != (size_t)-1 && (size_t)hit == F.chan_sep_hit &&
+                (P.calls || !P.anywhere)) {
+                start_channel();
+                return p;
+            }
             if (P.anywhere && !P.calls) {
                 if (hit == 0) { trail = 0; st = St::ThinkOpenWs; }
                 else close_with_no_block();
@@ -3538,11 +3711,41 @@ struct ReplyStream::Impl {
     /* The reply did not open a reasoning block: its content_open header, when the format has one,
      * is matched from the first byte (the bytes of a failed reasoning opener are read again). */
     St after_no_block() {
+        if (F.chan_on) {
+            lpos = 0;
+            return St::ChanPre;
+        }
         if (F.f.content_open.empty()) return after_think();
         lpos = 0;
         return St::ContentOpen;
     }
     St after_think() const { return P.opt.response_format ? St::RfWs : St::Text; }
+    void start_channel() {
+        lhold.clear();
+        lpos = 0;
+        st = St::ChanPre;
+    }
+    /* A channel header ended. Its recipient picks the message's stream: `self` reasoning,
+     * `user`/`commentary` content, any other name a tool call's section. */
+    void finish_channel() {
+        const size_t pre = F.chan_prefix.size(), suf = F.chan_suffix.size();
+        const std::string nm = lhold.substr(pre, lhold.size() - pre - suf);
+        lhold.clear();
+        lpos = 0;
+        if (nm == "self" && P.opt.extract_reasoning) {
+            ds = 0;
+            hold.clear();
+            think_handoff = false;
+            trail = 0;
+            st = St::Think;
+        } else if (nm == "self" || nm == "user" || nm == "commentary") {
+            if (nm == "user") answer_opened();
+            st = after_think();
+        } else {
+            lpos = 0;
+            st = St::ChanTool;
+        }
+    }
 
     /* An argument opener matched. The generic argument arm exists only for a tool that declares
      * parameters; a tool that declares none takes none. */
@@ -4076,6 +4279,17 @@ struct ReplyStream::Impl {
             lhold.clear();
             rerun();
         }
+        /* Terminates because a partial header cannot hold the whole separator: prefix and
+         * recipient have no '<', and the suffix is not the separator. */
+        while (!lhold.empty() &&
+               (st == St::ChanPre || st == St::ChanName || st == St::ChanSuf ||
+                st == St::ChanTool || st == St::ChanSec)) {
+            st = after_think();
+            read_again(lhold);
+            lhold.clear();
+            lpos = 0;
+            rerun();
+        }
         while (in_loose_attempt()) {
             fail_attempt();
             rerun();
@@ -4133,6 +4347,7 @@ struct ReplyStream::Impl {
             lenient();
             section_active = false;
         }
+        section_leading = false;
         hold.clear();
         ds = 0;
         if (think_hold_on) flush_think_hold(true);

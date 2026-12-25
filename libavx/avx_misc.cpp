@@ -577,3 +577,54 @@ AVX_KERNEL(all_gather) {
     for (int64_t i = 0; i < nel; ++i) stt(y, offlin(y, i), ldt(x, offlin(x, i)));
     return RAD_OK;
 }
+
+AVX_KERNEL(ar_reduce_scatter) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *y = &a->t[1];
+    const int64_t nel = band_rows(numel(x), p_int(a, "numel", 0));
+    const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    if (nel <= 0 || world <= 0 || (nel % world) != 0) return RAD_E_SHAPE;
+    const int64_t shard = nel / world;
+    if (numel(y) < shard) return RAD_E_SHAPE;
+    if (y->dtype != x->dtype) return RAD_E_DTYPE;
+    if (world > 1) return RAD_E_UNSUPPORTED;
+
+    const int64_t esz = rad_dtype_bytes(x->dtype, 1);
+    if (esz > 0 && rad_tensor_is_contiguous(x) && rad_tensor_is_contiguous(y)) {
+        if (y->data != x->data) std::memcpy(y->data, x->data, (size_t)(shard * esz));
+        return RAD_OK;
+    }
+    for (int64_t i = 0; i < shard; ++i) stt(y, offlin(y, i), ldt(x, offlin(x, i)));
+    return RAD_OK;
+}
+
+AVX_KERNEL(all_gather_pack) {
+    const int nseg = (int)p_int(a, "n_seg", 0);
+    if (nseg < 1 || nseg > 6 || !rad_args_have(a, 2 * nseg)) return RAD_E_INVAL;
+    const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    if (world <= 0) return RAD_E_SHAPE;
+    if (world > 1) return RAD_E_UNSUPPORTED;
+
+    for (int s = 0; s < nseg; ++s) {
+        const RadTensor *x = &a->t[2 * s], *y = &a->t[2 * s + 1];
+        const int64_t nel = numel(x);
+        const int64_t esz = rad_dtype_bytes(x->dtype, 1);
+        if (nel <= 0 || numel(y) < nel * world) return RAD_E_SHAPE;
+        if (esz <= 0 || y->dtype != x->dtype) return RAD_E_DTYPE;
+    }
+    for (int s = 0; s < nseg; ++s) {
+        const RadTensor *x = &a->t[2 * s], *y = &a->t[2 * s + 1];
+        const int64_t nel = numel(x);
+        const int64_t esz = rad_dtype_bytes(x->dtype, 1);
+        if (rad_tensor_is_contiguous(x) && rad_tensor_is_contiguous(y)) {
+            if (y->data != x->data) std::memcpy(y->data, x->data, (size_t)(nel * esz));
+            continue;
+        }
+        for (int64_t i = 0; i < nel; ++i) {
+            void* dst = (char*)y->data + offlin(y, i) * esz;
+            const void* src = (const char*)x->data + offlin(x, i) * esz;
+            if (dst != src) std::memcpy(dst, src, (size_t)esz);
+        }
+    }
+    return RAD_OK;
+}

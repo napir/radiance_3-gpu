@@ -194,6 +194,10 @@ __device__ __forceinline__ v8f rg_item(const uint16_t* __restrict__ A,
  */
 typedef __bf16 rg_bf162 __attribute__((ext_vector_type(2)));   /* v_dot2_f32_bf16 operand */
 
+__device__ __forceinline__ int4 rg_load_i4(const uint16_t* p) {
+    return *(const int4*)p;
+}
+
 template <int MT, int C_GRP, bool PREFETCH_W, int MB>
 __device__ __forceinline__ void rg_m16_group(const uint16_t* __restrict__ A,
                                             const uint16_t* __restrict__ W, int M, int K, int N,
@@ -226,32 +230,45 @@ __device__ __forceinline__ void rg_m16_group(const uint16_t* __restrict__ A,
 
         auto dot_k = [&](const int4 (&wv)[C_GRP], int kk_base) {
             const int kk = kk_base + (int)loff;
+            float w0[C_GRP][4], w1[C_GRP][4];
+#pragma unroll
+            for (int c = 0; c < C_GRP; ++c) {
+                if (valid[c]) {
+                    const uint32_t* ub = (const uint32_t*)&wv[c];
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        w0[c][p] = __uint_as_float(ub[p] << 16);
+                        w1[c][p] = __uint_as_float(ub[p] & 0xFFFF0000u);
+                    }
+                }
+            }
+#pragma unroll
             for (int i0 = 0; i0 < MT; i0 += MB) {
                 int4 av_blk[MB];
 #pragma unroll
                 for (int b = 0; b < MB; ++b) {
                     const int i = i0 + b;
-                    av_blk[b] = *(const int4*)(A + (size_t)(i < M ? i : M - 1) * K + kk);
+                    if (i < MT)
+                        av_blk[b] = *(const int4*)(A + (size_t)(i < M ? i : M - 1) * K + kk);
                 }
 #pragma unroll
                 for (int b = 0; b < MB; ++b) {
                     const int i = i0 + b;
-                    const uint32_t* ua = (const uint32_t*)&av_blk[b];
-                    float a0[4], a1[4];
+                    if (i < MT) {
+                        const uint32_t* ua = (const uint32_t*)&av_blk[b];
+                        float a0[4], a1[4];
 #pragma unroll
-                    for (int p = 0; p < 4; ++p) {
-                        a0[p] = __uint_as_float(ua[p] << 16);
-                        a1[p] = __uint_as_float(ua[p] & 0xFFFF0000u);
-                    }
+                        for (int p = 0; p < 4; ++p) {
+                            a0[p] = __uint_as_float(ua[p] << 16);
+                            a1[p] = __uint_as_float(ua[p] & 0xFFFF0000u);
+                        }
 #pragma unroll
-                    for (int c = 0; c < C_GRP; ++c) {
-                        if (valid[c]) {
-                            const uint32_t* ub = (const uint32_t*)&wv[c];
+                        for (int c = 0; c < C_GRP; ++c) {
+                            if (valid[c]) {
 #pragma unroll
-                            for (int p = 0; p < 4; ++p) {
-                                const float w0 = __uint_as_float(ub[p] << 16);
-                                const float w1 = __uint_as_float(ub[p] & 0xFFFF0000u);
-                                acc[c][i] = __builtin_fmaf(a1[p], w1, __builtin_fmaf(a0[p], w0, acc[c][i]));
+                                for (int p = 0; p < 4; ++p) {
+                                    acc[c][i] = __builtin_fmaf(a1[p], w1[c][p], __builtin_fmaf(a0[p], w0[c][p], acc[c][i]));
+                                }
                             }
                         }
                     }
@@ -264,17 +281,17 @@ __device__ __forceinline__ void rg_m16_group(const uint16_t* __restrict__ A,
                 int4 wv_cur[C_GRP];
 #pragma unroll
                 for (int c = 0; c < C_GRP; ++c)
-                    if (valid[c]) wv_cur[c] = *(const int4*)(Wrow[c] + loff);
+                    if (valid[c]) wv_cur[c] = rg_load_i4(Wrow[c] + loff);
                 for (int t = 0; t < niter; ++t) {
                     int4 wv_nxt[C_GRP];
                     if (t + 1 < niter) {
 #pragma unroll
                         for (int c = 0; c < C_GRP; ++c)
-                            if (valid[c]) wv_nxt[c] = *(const int4*)(Wrow[c] + (size_t)(t + 1) * 256u + loff);
+                            if (valid[c]) wv_nxt[c] = rg_load_i4(Wrow[c] + (size_t)(t + 1) * 256u + loff);
                     } else if (has_tail) {
 #pragma unroll
                         for (int c = 0; c < C_GRP; ++c)
-                            if (valid[c]) wv_nxt[c] = *(const int4*)(Wrow[c] + (size_t)niter * 256u + loff);
+                            if (valid[c]) wv_nxt[c] = rg_load_i4(Wrow[c] + (size_t)niter * 256u + loff);
                     }
                     dot_k(wv_cur, kbase + t * 256);
 #pragma unroll
@@ -285,7 +302,7 @@ __device__ __forceinline__ void rg_m16_group(const uint16_t* __restrict__ A,
                 int4 wv[C_GRP];
 #pragma unroll
                 for (int c = 0; c < C_GRP; ++c)
-                    if (valid[c]) wv[c] = *(const int4*)(Wrow[c] + loff);
+                    if (valid[c]) wv[c] = rg_load_i4(Wrow[c] + loff);
                 dot_k(wv, kbase);
             }
         } else {
@@ -293,14 +310,14 @@ __device__ __forceinline__ void rg_m16_group(const uint16_t* __restrict__ A,
                 int4 wv[C_GRP];
 #pragma unroll
                 for (int c = 0; c < C_GRP; ++c)
-                    if (valid[c]) wv[c] = *(const int4*)(Wrow[c] + (size_t)t * 256u + loff);
+                    if (valid[c]) wv[c] = rg_load_i4(Wrow[c] + (size_t)t * 256u + loff);
                 dot_k(wv, kbase + t * 256);
             }
             if (has_tail) {
                 int4 wv[C_GRP];
 #pragma unroll
                 for (int c = 0; c < C_GRP; ++c)
-                    if (valid[c]) wv[c] = *(const int4*)(Wrow[c] + (size_t)niter * 256u + loff);
+                    if (valid[c]) wv[c] = rg_load_i4(Wrow[c] + (size_t)niter * 256u + loff);
                 dot_k(wv, kbase + niter * 256);
             }
         }
@@ -330,15 +347,9 @@ __device__ __forceinline__ void rg_m16_phase(const uint16_t* __restrict__ A,
                                             int c0, int ncol, int SK, float* red, uint16_t* dst,
                                             int ld, int m0, bool gate, uint32_t tid,
                                             uint32_t wave, uint32_t lane, uint32_t NW) {
-    if ((NW % (uint32_t)SK) == 0u && MT != 8 && MT != 16) {
-        if constexpr (MT == 1)
-            rg_m16_group<1, 2, false, 1>(A, W, M, K, N, c0, ncol, SK, red, wave, lane, NW);
-        else if constexpr (MT == 2)
-            rg_m16_group<2, 2, false, 2>(A, W, M, K, N, c0, ncol, SK, red, wave, lane, NW);
-        else if constexpr (MT == 4)
-            rg_m16_group<4, 2, false, 2>(A, W, M, K, N, c0, ncol, SK, red, wave, lane, NW);
-        else
-            rg_m16_group<MT, 2, true, 2>(A, W, M, K, N, c0, ncol, SK, red, wave, lane, NW);
+    if ((NW % (uint32_t)SK) == 0u && MT <= 16) {
+        constexpr int MB = (MT <= 4) ? MT : 4;
+        rg_m16_group<MT, 2, true, MB>(A, W, M, K, N, c0, ncol, SK, red, wave, lane, NW);
     } else {
     const int Ks = K / SK;
     for (uint32_t it = wave; it < (uint32_t)ncol * (uint32_t)SK; it += NW) {
@@ -633,15 +644,27 @@ static int rg_m16_sk(long long K, long long N, int wv, int sk) {
  * split sum are fixed), so the rows below pin each branch and the 32-block boundary at build
  * time. */
 static constexpr long long rg_m16_cpb(uint32_t mt, uint32_t nw, long long skr, long long n_expert) {
-    if (mt > 8) return 16;
+    if (mt > 8) {
+        long long cpb = (long long)nw / skr > 1 ? (long long)nw / skr : 1;
+        if ((nw % (uint32_t)skr) == 0u && n_expert >= 2 * cpb && (n_expert / (2 * cpb)) >= 32)
+            cpb *= 2;
+        else
+            cpb = 16;
+        return cpb > n_expert ? n_expert : cpb;
+    }
     long long cpb = (long long)nw / skr > 1 ? (long long)nw / skr : 1;
-    if ((nw % (uint32_t)skr) == 0u && n_expert >= 4 * cpb && (n_expert / (4 * cpb)) >= 32)
-        cpb *= 4;
+    if ((nw % (uint32_t)skr) == 0u) {
+        if (n_expert >= 512 && n_expert >= 4 * cpb && (n_expert / (4 * cpb)) >= 64)
+            cpb *= 2;
+        else if (n_expert >= 4 * cpb && (n_expert / (4 * cpb)) >= 32)
+            cpb *= 4;
+    }
     return cpb > n_expert ? n_expert : cpb;
 }
-static_assert(rg_m16_cpb(1, 8, 4, 512) == 8,  "served router: 2 columns, x4 (64 blocks)");
-static_assert(rg_m16_cpb(8, 8, 4, 512) == 8,  "8 rows still take the rule");
-static_assert(rg_m16_cpb(16, 16, 4, 512) == 16, "9-16 rows keep 16 columns a block");
+static_assert(rg_m16_cpb(1, 8, 4, 512) == 4,  "served router: 2 columns, x2 (128 blocks on 72 CUs)");
+static_assert(rg_m16_cpb(8, 8, 4, 512) == 4,  "8 rows: 128 blocks");
+static_assert(rg_m16_cpb(12, 16, 4, 512) == 8, "9-12 rows: 64 blocks");
+static_assert(rg_m16_cpb(16, 16, 4, 512) == 8, "16 rows with 512 experts: 64 blocks");
 static_assert(rg_m16_cpb(1, 8, 8, 256) == 4,  "Qwen4's router: 1 column, x4 (64 blocks)");
 static_assert(rg_m16_cpb(1, 8, 16, 128) == 1, "Gemma 4's router: NW not a multiple of SK");
 static_assert(rg_m16_cpb(1, 8, 4, 256) == 8,  "exactly 32 whole blocks after x4: taken");
@@ -739,7 +762,7 @@ extern "C" int r2d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
             if (rc != RAD_OK) return rc;
         }
     }
-    const uint32_t mt = M <= 1 ? 1u : M <= 2 ? 2u : M <= 4 ? 4u : M <= 8 ? 8u : 16u;
+    const uint32_t mt = M <= 16 ? (uint32_t)M : 16u;
     /* The instance's counter (see the arrival-counter note). Without init there is none and the
      * op is refused. */
     const RgInst* const inst = (const RgInst*)a->instance;
@@ -810,11 +833,24 @@ extern "C" int r2d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
         switch (mt) {                                                                              \
           case 1: rc = R2D_RG_L(OWN, 8, true, 1); break;                                           \
           case 2: rc = R2D_RG_L(OWN, 8, true, 2); break;                                           \
+          case 3: rc = R2D_RG_L(OWN, 8, true, 3); break;                                           \
           case 4: rc = R2D_RG_L(OWN, 8, true, 4); break;                                           \
+          case 5: rc = R2D_RG_L(OWN, 8, true, 5); break;                                           \
+          case 6: rc = R2D_RG_L(OWN, 8, true, 6); break;                                           \
+          case 7: rc = R2D_RG_L(OWN, 8, true, 7); break;                                           \
           default: rc = R2D_RG_L(OWN, 8, true, 8); break;                                          \
         }                                                                                          \
     } else {                                                                                       \
-        rc = R2D_RG_L(OWN, 16, true, 16);                                                          \
+        switch (mt) {                                                                              \
+          case 9: rc = R2D_RG_L(OWN, 16, true, 9); break;                                          \
+          case 10: rc = R2D_RG_L(OWN, 16, true, 10); break;                                        \
+          case 11: rc = R2D_RG_L(OWN, 16, true, 11); break;                                        \
+          case 12: rc = R2D_RG_L(OWN, 16, true, 12); break;                                        \
+          case 13: rc = R2D_RG_L(OWN, 16, true, 13); break;                                        \
+          case 14: rc = R2D_RG_L(OWN, 16, true, 14); break;                                        \
+          case 15: rc = R2D_RG_L(OWN, 16, true, 15); break;                                        \
+          default: rc = R2D_RG_L(OWN, 16, true, 16); break;                                        \
+        }                                                                                          \
     } } while (0)
     if (n_expert <= (long long)(8 * kWave)) {
         if (m16) {

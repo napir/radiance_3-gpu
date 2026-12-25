@@ -1433,6 +1433,39 @@ inline int64_t remainder_place(const Geom& g, int rank, int parity) {
     return nz + ((rank - parity) % aw + aw) % aw;
 }
 
+/* One rank's [lo, hi) share of `total` rows or columns, cut on a multiple of `align` when that
+ * divides the whole: chunks of `align` are spread over the ranks, the remainder going to the
+ * lowest ranks (e.g. 39 runs of 512 over 4 ranks: 10, 10, 10, 9 runs). A trellis weight's runs
+ * tail-bite inside a fixed row span, so a rank's share must start and end on a whole run; an even
+ * cut through a run would decode its boundary rows against the wrong continuation. Without an
+ * alignment (0, or `total` not a multiple of it) this is the plain even share. False when
+ * neither split is possible. */
+inline bool aligned_shard_span(int64_t total, int world, int rank, int64_t align,
+                               int64_t* lo, int64_t* hi) {
+    if (!lo || !hi || total <= 0 || world <= 0 || rank < 0 || rank >= world) return false;
+    if (world == 1) {
+        *lo = 0;
+        *hi = total;
+        return true;
+    }
+    if (align > 0 && total % align == 0) {
+        const int64_t chunks = total / align;
+        if (chunks >= world) {
+            const int64_t base = chunks / world, rem = chunks % world;
+            const int64_t c0 = (int64_t)rank * base + (rank < rem ? rank : rem);
+            const int64_t n  = base + (rank < rem ? 1 : 0);
+            *lo = c0 * align;
+            *hi = (c0 + n) * align;
+            return true;
+        }
+    }
+    if (total % world) return false;
+    const int64_t per = total / world;
+    *lo = (int64_t)rank * per;
+    *hi = *lo + per;
+    return true;
+}
+
 /* Fills `g` from model metadata and the build context.
  *
  * `arch_splits_ff`: the plugin splits the feed-forward width itself (qwen4exp cuts routed expert

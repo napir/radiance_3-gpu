@@ -77,6 +77,54 @@ __global__ void r2d_ar_oneshot_wide_exact_kernel(
 
   // Push, 4x unrolled; loaded words are reused across peers so the input is read once.
   const bool shared_mb = (peers.scratch[0] == my_base);
+  if constexpr (WS == 4) {
+    if (end - start <= nt) {
+      const int k = start + tid;
+      int4 my_val{};
+      if (k < end) {
+        my_val = in4[k];
+        if (shared_mb) {
+          int4* dst = peers.scratch[0] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+          dst[k] = my_val;
+        } else {
+#pragma unroll
+          for (int p = 0; p < NPEERS; ++p) ps[p][k] = my_val;
+        }
+      }
+      r2d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+      r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+      if (k < end) {
+        const int pr0 = (0 < rank) ? 0 : 1;
+        const int pr1 = (1 < rank) ? 1 : 2;
+        const int pr2 = (2 < rank) ? 2 : 3;
+        const int4 p0 = my_base[((size_t)parity * 4 + pr0) * (size_t)slot_stride16 + k];
+        const int4 p1 = my_base[((size_t)parity * 4 + pr1) * (size_t)slot_stride16 + k];
+        const int4 p2 = my_base[((size_t)parity * 4 + pr2) * (size_t)slot_stride16 + k];
+        const int4 vs[4] = {
+            (rank == 0) ? my_val : p0,
+            (rank == 1) ? my_val : ((rank < 1) ? p0 : p1),
+            (rank == 2) ? my_val : ((rank < 2) ? p1 : p2),
+            (rank == 3) ? my_val : p2
+        };
+        float acc[LANES];
+#pragma unroll
+        for (int j = 0; j < LANES; ++j) acc[j] = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          const T* pv = reinterpret_cast<const T*>(&vs[r]);
+#pragma unroll
+          for (int j = 0; j < LANES; ++j) acc[j] += r2d_ar_to_f(pv[j]);
+        }
+        int4 o;
+        T* po = reinterpret_cast<T*>(&o);
+#pragma unroll
+        for (int j = 0; j < LANES; ++j) r2d_ar_from_f(acc[j], po[j]);
+        out4[k] = o;
+      }
+      if (CH::on) r2d_chain_done();
+      return;
+    }
+  }
   if (shared_mb) {
     int4* dst = peers.scratch[0] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
     int k = start + tid;
@@ -171,6 +219,58 @@ __global__ void r2d_ar_hc_write_wide_kernel(
   }
 
   const bool shared_mb = (peers.scratch[0] == my_base);
+  if constexpr (WS == 4) {
+    if (end - start <= nt) {
+      const int k = start + tid;
+      int4 my_val{};
+      if (k < end) {
+        my_val = y4[k];
+        if (shared_mb) {
+          int4* dst = peers.scratch[0] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+          dst[k] = my_val;
+        } else {
+#pragma unroll
+          for (int p = 0; p < NPEERS; ++p) ps[p][k] = my_val;
+        }
+      }
+      r2d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+      r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+      if (k < end) {
+        const int pr0 = (0 < rank) ? 0 : 1;
+        const int pr1 = (1 < rank) ? 1 : 2;
+        const int pr2 = (2 < rank) ? 2 : 3;
+        const int4 p0 = my_base[((size_t)parity * 4 + pr0) * (size_t)slot_stride16 + k];
+        const int4 p1 = my_base[((size_t)parity * 4 + pr1) * (size_t)slot_stride16 + k];
+        const int4 p2 = my_base[((size_t)parity * 4 + pr2) * (size_t)slot_stride16 + k];
+        const int4 vs[4] = {
+            (rank == 0) ? my_val : p0,
+            (rank == 1) ? my_val : ((rank < 1) ? p0 : p1),
+            (rank == 2) ? my_val : ((rank < 2) ? p1 : p2),
+            (rank == 3) ? my_val : p2
+        };
+        float acc[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          const __hip_bfloat16* pv = reinterpret_cast<const __hip_bfloat16*>(&vs[r]);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) acc[j] += r2d_ar_to_f(pv[j]);
+        }
+        int4 v;
+        __hip_bfloat16* po = reinterpret_cast<__hip_bfloat16*>(&v);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) r2d_ar_from_f(acc[j], po[j]);
+        y4[k] = v;
+        const int wpr = n >> 3;
+        const int row = k / wpr, i0 = (k - row * wpr) * 8;
+        r2d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                             reinterpret_cast<const unsigned short*>(&v));
+      }
+      if (CH::on) r2d_chain_done();
+      return;
+    }
+  }
   if (shared_mb) {
     int4* dst = peers.scratch[0] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
     int k = start + tid;
@@ -382,12 +482,13 @@ static void ar_wide_launch(const long* peer_scratch, const long* peer_flags, lon
   hipStream_t st = (hipStream_t)stream_i;
 #define R2D_AR_WIDE_LAUNCH(T, LN)                                                     \
   do {                                                                                 \
-    if (chain)                                                                         \
+    if (chain) {                                                                       \
+      r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);                                    \
       r2d_ar_oneshot_wide_exact_kernel<T, LN, WS, r4dchain><<<nb, nt, 0, st>>>(        \
           (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,   \
           (int4*)out, (unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank,     \
           (int)drain, (int)acq, (int)pub, (long long*)gate, (unsigned int*)gate_ctr);  \
-    else                                                                               \
+    } else                                                                             \
       r2d_ar_oneshot_wide_exact_kernel<T, LN, WS, R2dUnchained><<<nb, nt, 0, st>>>(    \
           (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,   \
           (int4*)out, (unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank,     \
@@ -502,6 +603,7 @@ static void ar_hc_write_wide_launch(const long* peer_scratch, const long* peer_f
 
   hipStream_t st = (hipStream_t)stream_i;
   if (r2d_chain_flag()) {
+    r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
     r2d_ar_hc_write_wide_kernel<WS, r4dchain><<<nb, nt, 0, st>>>(
         (int4*)y, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (unsigned int*)seq_ctrs,
         (const unsigned short*)inj, (unsigned short*)h, n16, (int)n, (int)hc, irow, hrow,
@@ -628,6 +730,7 @@ static void ar_gather_hc_write_wide_launch(
         (int)hc, irow, hrow, (int)slot_stride16, (int)rank, (int)drain, (int)acq, (int)pub, G,
         (const int*)inv, (long long*)gate, (unsigned int*)gate_ctr);
   } else if (r2d_chain_flag()) {
+    r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
     r2d_ar_gather_hc_write_wide_kernel<WS, false, r4dchain><<<nb, nt, 0, st>>>(
         (int4*)y, peers, (const int4*)my_scratch, (unsigned int*)my_flags,
         (unsigned int*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h, n16, (int)n,

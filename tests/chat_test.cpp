@@ -2062,4 +2062,42 @@ TEST(audit24_jinja_dos_crash_and_macro_guards) {
     }
 }
 
+TEST(nemochonk_v15_template_renders_replayed_thinking_blocks_and_tools) {
+    const std::string path = std::string(RAD_CHAT_FIXTURES) + "/../../../docs/nemochonk-v15.jinja";
+    const std::string src = read_file(path);
+    REQUIRE(!src.empty());
+    ChatTemplate t;
+    CHECK_OK(t.load(src, "<s>", "</s>"));
+
+    /* Multi-turn history with BOTH reasoning_content string AND structured type="thinking"
+     * content blocks (as llama's Ministral-3 handler produces), plus tool call & tool result. */
+    const json msgs = json::parse(R"([
+        {"role": "system", "content": [
+            {"type": "text", "text": "Be concise."},
+            {"type": "thinking", "thinking": "sys-thought"}
+        ]},
+        {"role": "user", "content": "Weather in Tokyo?"},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "Need to call get_weather."},
+            {"type": "text", "text": "Checking now."}
+        ], "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "get_weather", "arguments": {"city": "Tokyo"}}}
+        ]},
+        {"role": "tool", "content": "{\"temp_c\": 18}"},
+        {"role": "assistant", "reasoning_content": "Got 18C.", "content": "It is 18C."},
+        {"role": "user", "content": "Thanks!"}
+    ])");
+
+    ChatOptions opt;
+    opt.quiet = true;
+    ChatPrompt p;
+    CHECK_OK(t.apply(msgs, json::array(), opt, &p));
+    CHECK(p.prompt.find("[SYSTEM_PROMPT][THINK]sys-thought[/THINK]Be concise.[/SYSTEM_PROMPT]") != std::string::npos ||
+          p.prompt.find("[SYSTEM_PROMPT]Be concise.[THINK]sys-thought[/THINK][/SYSTEM_PROMPT]") != std::string::npos);
+    CHECK(p.prompt.find("[THINK]Need to call get_weather.[/THINK]Checking now.[TOOL_CALLS]get_weather[ARGS]") != std::string::npos);
+    CHECK(p.prompt.find("[TOOL_RESULTS]{\"temp_c\": 18}[/TOOL_RESULTS]") != std::string::npos);
+    CHECK(p.prompt.find("[THINK]Got 18C.[/THINK]It is 18C.</s>") != std::string::npos);
+}
+
 RAD_TEST_MAIN()

@@ -61,7 +61,9 @@ template <uint32_t TB>
 __device__ __forceinline__ uint4 lm_codes16(const uint8_t* __restrict__ row, uint32_t c,
                                             const uint32_t (&tv)[16]) {
     if constexpr (TB == 0) {
-        return *(const uint4*)(row + c);
+        typedef uint32_t lm_u32x4 __attribute__((ext_vector_type(4)));
+        const lm_u32x4 v = __builtin_nontemporal_load((const lm_u32x4*)(row + c));
+        return make_uint4(v[0], v[1], v[2], v[3]);
     } else {
         /* 2*TB bytes from offset 2*TB*(c/16), read from the dword-aligned window over them */
         constexpr uint32_t ND = (2u * TB + 3u + 3u) / 4u;
@@ -198,8 +200,7 @@ __device__ __forceinline__ void logits_kernel_body(const uint16_t* __restrict__ 
     for (int m = 0; m < MT; ++m) {
         if (m >= mt) break;
         float v = acc[m];
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) v += __shfl_xor(v, mask);
+        v = r2d_wave_sum(v);
         if (lane == 0) y[(long)(m0 + m) * c_ld + n] = v;
     }
 }
@@ -298,15 +299,16 @@ __device__ __forceinline__ u32x8 lg_dec16(const u32x4 q) {
 #define R2D_LG_W 4
 #define R2D_LG_NT 1
 #define R2D_LG_KG 2
-template <bool I8, int MT, int NT, uint32_t TB = 0, int MH = 1>
+template <bool I8, int MT, int NT, uint32_t TB = 0, int MH = 1, class CH = R2dUnchained>
 __global__ void __launch_bounds__(32 * R2D_LG_W * MH) logits_wmma_kernel(const uint16_t* __restrict__ x,
                                                           const uint8_t* __restrict__ w,
                                                           float* __restrict__ y,
                                                           int M, int N, long K, long stride,
                                                           long a_ld, long c_ld) {
+    if (CH::on) r2d_chain_wait();
     constexpr int WN = R2D_LG_W;              /* N-waves per block */
     constexpr int W = WN * MH;                /* total waves per block */
-    constexpr int KG = (MT >= 4 || MH > 1) ? 1 : R2D_LG_KG;  /* 128-groups a stage */
+    constexpr int KG = (MT >= 4 || MH > 1 || (MT == 1 && TB == 0)) ? 1 : R2D_LG_KG;  /* 128-groups a stage */
     constexpr int XP = 136;                   /* tile row pitch in f16: 256 B + 16 B pad */
     constexpr int XI = 8 * MT * MH / W;       /* x staging loads a thread a group */
     constexpr int WI = (4 * NT) / MH;         /* w staging loads a wave a group */
@@ -364,7 +366,10 @@ __global__ void __launch_bounds__(32 * R2D_LG_W * MH) logits_wmma_kernel(const u
 #pragma unroll
             for (int i = 0; i < WI; ++i) {
                 if constexpr (TB == 0) {
-                    wq[q][i] = *(const u32x4*)(wb + wo[i] + o);
+                    if constexpr (MT == 1)
+                        wq[q][i] = __builtin_nontemporal_load((const u32x4*)(wb + wo[i] + o));
+                    else
+                        wq[q][i] = *(const u32x4*)(wb + wo[i] + o);
                 } else {
                     const uint4 c = lm_codes16<TB>(wb + wo[i], o + (uint32_t)(lane & 7) * 16, tv);
                     wq[q][i] = u32x4{ c.x, c.y, c.z, c.w };
@@ -417,7 +422,7 @@ __global__ void __launch_bounds__(32 * R2D_LG_W * MH) logits_wmma_kernel(const u
             for (int rm = 0; rm < RM; ++rm)
 #pragma unroll
                 for (int rn = 0; rn < RN; ++rn) tmp[rm][rn] = 0.f;
-#pragma unroll 4
+#pragma unroll 1
             for (int u = 0; u < 16; ++u) {
                 u32x4 b[RN];
 #pragma unroll
@@ -470,6 +475,7 @@ __global__ void __launch_bounds__(32 * R2D_LG_W * MH) logits_wmma_kernel(const u
             if (m < M) y[(long)m * c_ld + n] = acc[rm][rn];
         }
     }
+    if (CH::on) r2d_chain_done();
 }
 
 /* The launch both entries share. The matvec keeps the rows it is already at the weight's
@@ -480,7 +486,7 @@ __global__ void __launch_bounds__(32 * R2D_LG_W * MH) logits_wmma_kernel(const u
 template <bool I8, uint32_t TB = 0>
 void logits_launch(const uint16_t* xp, const uint8_t* wp, float* yp, int M, int N, long K,
                    long stride, long a_ld, long c_ld, hipStream_t st, bool chain = false) {
-    constexpr int MIN_M = 9;
+    constexpr int MIN_M = 7;
     if (M < MIN_M || (a_ld % 8) || (stride % 16) || ((uintptr_t)xp & 15) || ((uintptr_t)wp & 15)) {
         if (M == 1) {
             const dim3 grid((unsigned)((N + 3) / 4), 1);
@@ -523,7 +529,12 @@ void logits_launch(const uint16_t* xp, const uint8_t* wp, float* yp, int M, int 
     const int mtiles = (M + 15) / 16;
     const dim3 grid(gx, 1);
     switch (mtiles) {
-    case 1: logits_wmma_kernel<I8, 1, NT, TB, 1><<<grid, 32 * R2D_LG_W, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld); break;
+    case 1:
+        if (chain && TB == 0)
+            logits_wmma_kernel<I8, 1, NT, TB, 1, r4dchain><<<grid, 32 * R2D_LG_W, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+        else
+            logits_wmma_kernel<I8, 1, NT, TB, 1><<<grid, 32 * R2D_LG_W, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+        break;
     case 2: logits_wmma_kernel<I8, 2, NT, TB, 1><<<grid, 32 * R2D_LG_W, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld); break;
     default: logits_wmma_kernel<I8, 3, NT, TB, 1><<<grid, 32 * R2D_LG_W, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld); break;
     }
