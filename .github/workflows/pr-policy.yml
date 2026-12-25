@@ -14,7 +14,7 @@ concurrency:
 jobs:
   pr-policy:
     name: PR Policy
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Check out PR source
@@ -39,7 +39,7 @@ jobs:
 
   ai-template-audit:
     name: AI Template Audit (Advisory)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     continue-on-error: true
     permissions:

@@ -6,6 +6,7 @@
 
 #include <cstring>
 #include <map>
+#include <numeric>
 #include <string>
 
 /* ==================================================================== the plugin under test */
@@ -482,10 +483,13 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
         for (const auto* layer : { &m.layers[0], &m.dsp.st[0] }) {
             const auto& moe = layer->moe;
             if (mx && layer == &m.dsp.st[0]) {
+                /* gfx1030: MXFP4 DSpark experts read the group-128 E4M3 pair the drafter's
+                 * quant_act_fp8 writes (libgfx1030 has no MXFP8 activation quantiser). */
                 CHECK(layer->expert_order.empty());
-                CHECK(moe.op_hq != 0);
+                CHECK(moe.op_hq == 0);
+                CHECK(m.dsp.ffn_q != 0);
                 CHECK(moe.gq_exp.op_quant != 0);
-                CHECK_EQ(moe.gin_g, rad::arch::RAD_MX_GROUP);
+                CHECK_EQ(moe.gin_g, rad::arch::RAD_SCALE_GROUP);
                 continue;
             }
             REQUIRE_EQ(layer->expert_order.size(), (size_t)72);
@@ -506,6 +510,122 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
             }
         }
     }
+}
+
+/* Regression (gfx1030 after the v2.13.0 sync): a layer that ep_order_build dealt from an expert
+ * profile keeps that dealing. Upstream's rate relabelling (expert_labels) used to run over it and
+ * replace it, which on DeepSeek V4.1 1214 with its live profile left a rank a three-expert cohort
+ * at four classes, refused by MoeQ::declare. Here the profile is skewed so heat, not rate, orders
+ * each rank's share; the trunk must read its router in ep_order and every cohort must be one the
+ * grouped GEMM takes (even, or four or more at four classes). */
+TEST(ds41_profiled_layers_keep_the_heat_dealing_over_rate_labels) {
+    unsetenv("RADIANCE_DS41_EXPERT_RATES");
+    auto trellis = [](int bits) {
+        RadEncoding e{};
+        rad_enc_copy_str(e.scheme, "trellis");
+        rad_enc_add_plane(&e, "codes", bits == 1 ? RAD_U1 : bits == 2 ? RAD_U2 : RAD_U3, 1, 1);
+        rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+        const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << (bits == 3 ? 16 : 15), 1);
+        e.plane[t].block[0] = 512;
+        rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+        rad_enc_copy_str(e.transform, "fwht128");
+        return e;
+    };
+    for (int world : { 2, 4 }) for (int rank = 0; rank < world; ++rank) {
+        Ds41Meta dm(2, false, true);
+        dm.meta.n_expert = 72;
+        for (size_t i = 0; i < dm.k.size(); ++i) {
+            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "72";
+            if (dm.k[i] == "deepseek41.expert_feed_forward_length") dm.vp[i] = "2304";
+        }
+        RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, world);
+        c.max_spec = 3;
+        RadBuilder b;
+        b.kv_block = 2;
+        for (int i = 0; i < 72; ++i)
+            b.encs.emplace_back("_exps." + std::to_string(i) + ".weight", trellis(1 + i % 3));
+        b.encs.emplace_back("shexp.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128));
+        for (int l = 0; l < 4; ++l) {
+            std::vector<float> share(72);
+            for (int e = 0; e < 72; ++e) share[(size_t)e] = 1.0f / (1.0f + (float)((e * 7 + l) % 72));
+            b.expert_profile[l] = share;
+        }
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &c); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        REQUIRE(!m.ep_order.empty());
+        const auto& L = m.layers[0];
+        REQUIRE(!m.ep_order[0].empty());
+        CHECK(L.expert_order.empty());   /* no rate relabelling over the dealt order */
+        const auto& moe = L.moe;
+        bool four = false;
+        for (const auto& co : moe.cohorts) four = four || (co.len % 2 != 0);
+        for (const auto& co : moe.cohorts) CHECK(four ? co.len >= 4 : co.len >= 2);
+        for (int64_t i = 0; i < m.ne_rank; ++i)
+            CHECK_EQ(moe.gid(i), (long long)m.ep_order[0][(size_t)(m.ne_base + i)]);
+    }
+}
+
+/* Regression (gfx1030 after the v2.13.0 sync): libgfx1030's quant_act_fp8 takes group 128 only.
+ * Upstream's MXFP8 input path (group 32, UE8M0) for MXFP4 experts resolved to no kernel at startup
+ * on the DSpark stages, so no DeepSeek41 declare may ask for another group. */
+TEST(ds41_fp8_activation_quant_keeps_the_gfx1030_group) {
+    unsetenv("RADIANCE_DS41_EXPERT_RATES");
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    for (int world : { 1, 3 }) {
+        Ds41Meta dm(2, false, true);
+        RadBuildCtx c = ds41_ctx(RAD_BF16, 0, world);
+        c.max_tok = 2048;
+        c.max_seqs = 8;
+        c.max_spec = 3;
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        b.encs.insert(b.encs.begin(), { "blk.3.ffn_down_exps", mx });
+        b.encs.insert(b.encs.begin(), { "blk.3.ffn_gate_up_exps", mx });
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        int n = 0;
+        for (const auto& o : b.ops)
+            if (o.op == "quant_act_fp8") {
+                ++n;
+                CHECK_EQ(pint(&o, "group"), 128);
+            }
+        CHECK(n > 0);
+    }
+}
+
+/* Regression (gfx1030 after the v2.13.0 sync): with rate detection off, MXFP4 DSpark experts take
+ * the drafter's own quant_act_fp8 path, which declared dspark_expert_ff.q/s a second time after
+ * dsp_declare had ("buffer declared twice") and refused the drafter. */
+TEST(ds41_dspark_mxfp4_without_rate_labels_declares_each_buffer_once) {
+    struct Env {
+        const char* key = "RADIANCE_DS41_EXPERT_RATES";
+        bool existed = std::getenv(key) != nullptr;
+        std::string old = existed ? std::getenv(key) : "";
+        ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
+    } env;
+    setenv(env.key, "0", 1);
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    Ds41Meta dm(2, false, true);
+    RadBuildCtx c = ds41_ctx(RAD_BF16, 0, 1);
+    c.max_tok = 2048;
+    c.max_seqs = 8;
+    c.max_spec = 3;
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    b.encs.insert(b.encs.begin(), { "blk.3.ffn_down_exps", mx });
+    b.encs.insert(b.encs.begin(), { "blk.3.ffn_gate_up_exps", mx });
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &c); });
+    if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK(err.find("declared twice") == std::string::npos);
+    REQUIRE(deepseek41::models[0]->dsp.on);
+    CHECK(deepseek41::models[0]->dsp.ffn_q != 0);
 }
 
 /* The core compares a sizing declare's ops with the real declare's: the same op at every index, and
@@ -667,10 +787,13 @@ TEST(ds41_dspark_mxfp4_experts_declare_and_shape_probe) {
         REQUIRE(real != nullptr);
         REQUIRE(real->dsp.on);
         REQUIRE_EQ(real->dsp.st.size(), (size_t)1);
-        CHECK(real->dsp.st[0].moe.op_hq != 0);
+        /* gfx1030: the drafter's quant_act_fp8 (group 128) feeds the MXFP4 experts, not MoeQ's
+         * MXFP8 input quantiser, which libgfx1030 has no kernel for. */
+        CHECK(real->dsp.st[0].moe.op_hq == 0);
+        CHECK(real->dsp.ffn_q != 0);
 
-        /* Declared ops (upstream v2.13.0 declare_experts): MoeQ handles quant_act_fp8 on
-         * dspark_moe_input and dspark_moe_ff plus 2x moe_gemm_q mxfp4a8. */
+        /* Declared ops: quant_act_fp8 on dspark_ffn_normed and dspark_expert_ff plus
+         * 2x moe_gemm_q mxfp4a8. */
         int n_qact = 0, n_mx = 0;
         for (const auto& o : full.ops) {
             if (o.op == "quant_act_fp8")
@@ -1635,6 +1758,188 @@ TEST(ds41_vision_patch_weight_declares_column_pad_to_multiple_of_eight) {
     CHECK_EQ(patch_w->d.rank, (uint32_t)2);
     CHECK_EQ(patch_w->d.shape[0], (int64_t)1024);
     CHECK_EQ(patch_w->d.shape[1], (int64_t)592);
+}
+
+TEST(ds41_decode_index_shardq_exact_row_mapping) {
+    struct Env {
+        std::string prior;
+        bool had = false;
+        Env() {
+            if (const char* p = std::getenv("RADIANCE_DS41_INDEX_DECODE_SHARDQ")) { had = true; prior = p; }
+            setenv("RADIANCE_DS41_INDEX_DECODE_SHARDQ", "1", 1);
+        }
+        ~Env() {
+            if (had) setenv("RADIANCE_DS41_INDEX_DECODE_SHARDQ", prior.c_str(), 1);
+            else unsetenv("RADIANCE_DS41_INDEX_DECODE_SHARDQ");
+        }
+    } env;
+    struct Geometry {
+        std::vector<int> dq, pq;
+        int ctx;
+        bool eligible;
+        int absolute_bound = 0;
+        std::vector<int> contexts;
+    };
+    const std::vector<Geometry> cases{
+        {{1},{},204800,false}, {{2},{},204800,true}, {{3},{},204800,true},
+        {{2},{},450000,false}, {{3},{},450000,false},
+        {{1,1},{},204800,true}, {{1,1,1},{},204800,true},
+        {{4},{},204800,true}, {{5},{},204800,true}, {{6},{},204800,true},
+        {{7},{},204800,true}, {{7},{},450000,false}, {{8},{},204800,false}, {{4},{},0,false},
+        {{4},{},0,true,262144}, {{6},{},0,false,262145}, {{4},{},320000,false},
+        {{2,4},{},204800,true}, {{1,1,1,1},{},204800,true},
+        {{4,6,4,6},{},204800,true}, {{6,6,6,6,6,6,6,6},{},204800,true},
+        {{6,6,6,6,6,6,6,6},{},450000,false},
+        // S4 with a long outlier must fall back for the entire batch on every rank.
+        {{4,6,4,6},{},0,true,0,{204800,204816,220000,262132}},
+        {{4,6,4,6},{},0,false,0,{204800,204816,220000,262133}},
+        {{4,6,4,6},{},0,false,0,{204800,204816,220000,320000}},
+        {{4,6,4,6},{},0,false,0,{204800,204816,220000,450000}},
+        {{2},{2},204800,false}, {{},{4},204800,false}
+    };
+    std::vector<std::vector<int>> coverage(cases.size(), std::vector<int>(48));
+    for (int rank = 0; rank < 4; ++rank) {
+        Ds41Meta dm(2, false, false, 4);
+        MetaKV mk(dm.meta);
+        mk.set("deepseek41.attention.output_group_count", "4");
+        mk.set("deepseek41.expert_count", "16"); mk.m.n_expert = 16;
+        mk.set("deepseek41.attention.indexer.head_count", "32");
+        mk.set("deepseek41.attention.indexer.source_layers", "1,2,3");
+        mk.set("deepseek41.attention.indexer.top_k", "512");
+        mk.set("deepseek41.attention.indexer.candidate_source_layer", "1");
+        mk.set("deepseek41.attention.indexer.candidate_top_k_blocks", "16");
+        mk.set("deepseek41.attention.indexer.candidate_block_size", "32");
+        RadBuildCtx build = ds41_ctx(RAD_F8E4M3, rank, 4);
+        build.max_tok = 2048; build.max_ctx = 450560; build.max_seqs = 8;
+        RadBuilder b; b.kv_block = 2; ds41_encs(b);
+        REQUIRE_EQ(deepseek41::declare(&b, mk.meta(), &build),RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        REQUIRE(m.index_decode_shardq);
+        REQUIRE(m.index_decode_fill != 0);
+        CHECK_EQ(m.layers[1].i_decode_score, rad_op(0));
+        CHECK_EQ(m.layers[1].i_decode_topk, rad_op(0));
+        CHECK_EQ(m.layers[1].i_decode_gather, rad_op(0));
+        for (int l : {2,3}) {
+            const auto& L = m.layers[l];
+            REQUIRE(L.i_decode_score && L.i_decode_topk && L.i_decode_gather);
+            const auto& score = b.ops[L.i_decode_score - 1];
+            const auto part = std::find_if(score.p.begin(),score.p.end(),[](const auto& v){return v.key=="row_part";});
+            REQUIRE(part != score.p.end()); CHECK_EQ(part->ival, rank);
+        }
+        for (size_t ci = 0; ci < cases.size(); ++ci) {
+            const auto& spec = cases[ci];
+            auto k = kit(b, spec.dq, spec.pq);
+            const int offset = spec.absolute_bound
+                ? spec.absolute_bound - k->b.max_ctx_len - k->b.max_q_len : spec.ctx;
+            if (spec.contexts.empty()) {
+                for (int32_t& p : k->pos) p += offset;
+                for (int32_t& p : k->ctxl) p += offset;
+                for (int32_t& p : k->used) p += offset;
+                k->b.max_ctx_len += offset;
+            } else {
+                REQUIRE_EQ(spec.contexts.size(), k->ctxl.size());
+                k->b.max_ctx_len = 0;
+                for (size_t s = 0; s < spec.contexts.size(); ++s) {
+                    const int delta = spec.contexts[s] - k->ctxl[s];
+                    for (int i = k->cu[s]; i < k->cu[s + 1]; ++i) k->pos[i] += delta;
+                    k->ctxl[s] += delta;
+                    k->used[s] += delta;
+                    k->b.max_ctx_len = std::max(k->b.max_ctx_len, k->ctxl[s] + k->qlen[s]);
+                }
+            }
+            if (spec.absolute_bound)
+                CHECK_EQ(k->b.max_ctx_len + k->b.max_q_len, spec.absolute_bound);
+            auto passes = run_passes(b,deepseek41::step,{k.get()},rank,4);
+            REQUIRE(steps_ok(passes));
+            const int64_t T = k->b.n_tok;
+            const int64_t local = (T + 3) / 4;
+            const int64_t start = rank * local;
+            const int64_t valid = std::max<int64_t>(0,std::min(local,T-start));
+            const auto& issues = passes[0]->issues;
+            int fills = 0;
+            for (const auto& call : issues) if (call.op == m.index_decode_fill) {
+                ++fills; CHECK_EQ(call.n,local); CHECK_EQ(call.opd[0].rows,local);
+                CHECK_EQ(call.opd[0].handle,m.decode_sel_part);
+            }
+            CHECK_EQ(fills,spec.eligible && valid < local ? 2 : 0);
+            const auto& source = m.layers[1];
+            CHECK_EQ(std::count_if(issues.begin(),issues.end(),[&](const auto& call){return call.op==source.i_score;}),1);
+            CHECK_EQ(std::count_if(issues.begin(),issues.end(),[&](const auto& call){return call.op==source.i_topk;}),1);
+            for (int l : {2,3}) {
+                const auto& L = m.layers[l];
+                int scores = 0, tops = 0, gathers = 0, original_scores = 0, original_tops = 0;
+                for (size_t j = 0; j < issues.size(); ++j) {
+                    const auto& call = issues[j];
+                    if (call.op == L.i_score) ++original_scores;
+                    if (call.op == L.i_topk) ++original_tops;
+                    if (call.op == L.i_decode_score) {
+                        ++scores; CHECK_EQ(call.n,local); CHECK_EQ(call.opd[0].rows,T);
+                        CHECK_EQ(call.opd[6].rows,local);
+                        CHECK(call.opd[4].raw == k->pos.data());
+                        CHECK(call.opd[5].raw == k->cu.data());
+                    }
+                    if (call.op == L.i_decode_topk) {
+                        ++tops; CHECK_EQ(call.n,valid); CHECK_EQ(call.opd[0].rows,valid);
+                        CHECK_EQ(call.opd[1].offset,start*m.kwords);
+                        CHECK(call.opd[2].raw == k->pos.data()+start);
+                        CHECK_EQ(call.opd[3].handle,m.decode_sel_part); CHECK_EQ(call.opd[3].rows,valid);
+                    }
+                    if (call.op == L.i_decode_gather) {
+                        ++gathers; CHECK_EQ(call.n,local*512);
+                        CHECK_EQ(call.opd[0].handle,m.decode_sel_part); CHECK_EQ(call.opd[0].rows,local);
+                        CHECK_EQ(call.opd[1].handle,m.sel); CHECK_EQ(call.opd[1].rows,local*4);
+                        REQUIRE(j>=1);
+                        CHECK_EQ(issues[j-1].op,valid > 0 ? L.i_decode_topk : m.index_decode_fill);
+                    }
+                    if (call.op == L.attn) {
+                        bool seen = false;
+                        for (const auto& operand : call.opd) if (operand.handle == m.sel) {
+                            seen = true; CHECK_EQ(operand.rows,T);
+                        }
+                        CHECK(seen);
+                    }
+                }
+                CHECK_EQ(scores,spec.eligible ? 1 : 0);
+                CHECK_EQ(tops,spec.eligible && valid > 0 ? 1 : 0);
+                CHECK_EQ(gathers,spec.eligible ? 1 : 0);
+                CHECK_EQ(original_scores,spec.eligible ? 0 : 1);
+                CHECK_EQ(original_tops,spec.eligible ? 0 : 1);
+                if (l == 2 && spec.eligible)
+                    for (int64_t i = 0; i < valid; ++i) ++coverage[ci][start+i];
+            }
+        }
+        // The smaller arena may have a non-divisible row count. Its output
+        // selection buffer still holds the entire padded gather results.
+        RadBuildCtx probe = build; probe.max_tok = 47; probe.shape_probe = 1;
+        RadBuilder small; small.kv_block = 2; ds41_encs(small);
+        REQUIRE_EQ(deepseek41::declare(&small,mk.meta(),&probe),RAD_OK);
+        CHECK_EQ(small.bufs[m.sel-1].d.shape[0],48);
+        CHECK_EQ(small.bufs[m.decode_sel_part-1].d.shape[0],64);
+
+        // The opt-in off path must declare the original exact-size selection
+        // plane and no decode-shard scratch or operations.
+        unsetenv("RADIANCE_DS41_INDEX_DECODE_SHARDQ");
+        RadBuildCtx disabled_build = build; disabled_build.max_tok = 47;
+        RadBuilder disabled; disabled.kv_block = 2; ds41_encs(disabled);
+        REQUIRE_EQ(deepseek41::declare(&disabled, mk.meta(), &disabled_build), RAD_OK);
+        const auto& original = *deepseek41::models[rank];
+        CHECK(!original.index_decode_shardq);
+        CHECK_EQ(original.index_decode_fill, rad_op(0));
+        CHECK_EQ(original.decode_sel_part, rad_buf(0));
+        CHECK_EQ(disabled.bufs[original.sel-1].d.shape[0],47);
+        for (int l : {1,2,3}) {
+            const auto& L = original.layers[l];
+            CHECK_EQ(L.i_decode_score, rad_op(0));
+            CHECK_EQ(L.i_decode_topk, rad_op(0));
+            CHECK_EQ(L.i_decode_gather, rad_op(0));
+        }
+        setenv("RADIANCE_DS41_INDEX_DECODE_SHARDQ", "1", 1);
+    }
+    for (size_t ci = 0; ci < cases.size(); ++ci) if (cases[ci].eligible) {
+        const int n = std::accumulate(cases[ci].dq.begin(),cases[ci].dq.end(),0);
+        for (int i = 0; i < n; ++i) CHECK_EQ(coverage[ci][i],1);
+        for (int i = n; i < 48; ++i) CHECK_EQ(coverage[ci][i],0);
+    }
 }
 
 namespace {

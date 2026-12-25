@@ -1973,12 +1973,38 @@ extern "C" int r2d_rad_cast(const RadArgs* a, RadStream s) {
         return R2D_NO(RAD_E_DTYPE);
     const long long es = x->dtype == RAD_F32 ? 4 : 2;
 
-    const long long n = r2d_geti_or(a, "n", r2d_dim(y, (int)y->rank - 1));
+    long long n = r2d_geti_or(a, "n", r2d_dim(y, (int)y->rank - 1));
     if (n <= 0) return R2D_NO(RAD_E_SHAPE);
     long long M = 0, Mx = 0;
-    const long long y_ld = r2d_rows_pitch(y, n, &M);
-    const long long x_ld = r2d_rows_pitch(x, n, &Mx);
-    if (y_ld < 0 || x_ld < 0) return R2D_NO(RAD_E_STRIDE);
+    long long y_ld = r2d_rows_pitch(y, n, &M);
+    long long x_ld = r2d_rows_pitch(x, n, &Mx);
+    if (y_ld < 0 || x_ld < 0) {
+        const RadTensor* t = y_ld < 0 ? y : x;
+        const long long w = (t->rank >= 1 && t->rank <= RAD_MAX_RANK) ? t->shape[t->rank - 1] : 0;
+        if (w <= 0 || n % w) return R2D_NO(RAD_E_STRIDE);
+        auto inner = [&](const RadTensor* u, long long* rows) -> long long {
+            if (!u || u->rank < 1 || u->rank > RAD_MAX_RANK) return -1;
+            const long long nel = rad_tensor_numel(u);
+            if (nel <= 0 || nel % w) return -1;
+            *rows = nel / w;
+            if (rad_tensor_is_contiguous(u)) return w;
+            if (u->rank < 2 || u->shape[u->rank - 1] != w || u->stride[u->rank - 1] != 1) return -1;
+            const long long pitch = u->stride[u->rank - 2];
+            if (pitch < w) return -1;
+            long long acc = pitch;
+            for (int i = (int)u->rank - 3; i >= 0; --i) {
+                if (u->shape[i + 1] <= 0) return -1;
+                acc *= u->shape[i + 1];
+                if (u->stride[i] < 0) return -1;
+                if (u->shape[i] != 1 && u->stride[i] != acc) return -1;
+            }
+            return pitch;
+        };
+        y_ld = inner(y, &M);
+        x_ld = inner(x, &Mx);
+        if (y_ld < 0 || x_ld < 0) return R2D_NO(RAD_E_STRIDE);
+        n = w;
+    }
     /* The row count is the destination's: a tap's destination is sized for the step's ceiling
      * while the source holds the live rows, so the source need only have at least as many. */
     if (M <= 0 || Mx < M) return R2D_NO(RAD_E_SHAPE);

@@ -2297,6 +2297,10 @@ static const RadConstraint cArMhcPost4Exact[] = {
 #include "r2d_ds41_walk.inc"
 #undef R2D_DS41_SPECS
 
+#define R2D_HY4_SPECS
+#include "r2d_hy4_ops.inc"
+#undef R2D_HY4_SPECS
+
 static const RadKernelInfo kKernels[] = {
 { "embed_attn_h64_bf16", "embed_attn", "attn", "One-pass fdot2 FlashAttention (three-pass fallback for unaligned strides)", "head_dim 64, pitched active rows; aligned path assumes BF16 values in FP16 range", "bf16",
   RAD_DOMAIN_DEVICE, 50, ROW(cNemotronAttn64), NOTUNE,
@@ -2629,7 +2633,7 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r2d_rad_mla_project, nullptr, nullptr, nullptr,
   r2d_shape_mla_project },
 { "gemm_nt_f32_bf16", "gemm_nt_f32", "gemm", "F32 routing and index gate projection",
-  "N<=65536, K<=16384; pitched rows", "bf16 input, f32 weights and output",
+  "N<=65536, K<=16384; pitched rows", "bf16 input, f32 or bf16 weights, f32 output",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cGemmNtF32), NOTUNE,
   nullptr, nullptr, r2d_rad_gemm_nt_f32, nullptr, nullptr, nullptr,
   r2d_shape_gemm_nt_f32 },
@@ -7257,6 +7261,9 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cNcSparseMqa), NOTUNE,
   nullptr, nullptr, r2d_rad_sparse_mqa_attn, r2d_rad_sparse_mqa_attn_scratch },
+#define R2D_HY4_ROWS
+#include "r2d_hy4_ops.inc"
+#undef R2D_HY4_ROWS
 };
 
 /* ================================================================================== the exports */

@@ -1,5 +1,6 @@
 // r2d_gemm_nt_f32.hip - gemm_nt_f32_bf16: the F32 routing and index gate projection.
-// C[M, N] f32 = X[M, K] bf16 @ W[N, K] f32^T, pitched rows on both sides.
+// C[M, N] f32 = X[M, K] bf16 @ W[N, K]^T, pitched rows on both sides.
+// Weights are f32 by default. BF16 compressor weights widen exactly to f32 on load.
 //
 // The accumulation order is part of the row's contract (the selftest compares byte for byte
 // with the host arithmetic): lane l folds k = l, l + 32, ... with fmaf, then an xor butterfly
@@ -165,7 +166,7 @@ extern "C" int r2d_rad_gemm_nt_f32(const RadArgs* a, RadStream stream) {
     bool w_bf16 = false;
     if (const char* wd = r2d_gets(a, "w_dtype")) {
         if (std::strcmp(wd, "bf16") == 0) w_bf16 = true;
-        else if (std::strcmp(wd, "f32") != 0) return R2D_NO(RAD_E_DTYPE);
+        else if (std::strcmp(wd, "f32") != 0) return R2D_NO(RAD_E_UNSUPPORTED);
     }
     const uint32_t expected_wdt = w_bf16 ? RAD_BF16 : RAD_F32;
     if (X->dtype != RAD_BF16 || W->dtype != expected_wdt || Y->dtype != RAD_F32)

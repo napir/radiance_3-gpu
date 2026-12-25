@@ -160,7 +160,10 @@ static inline long long r2d_rows_pitch(const RadTensor* t, long long n, long lon
     if (t->rank == 1) return n;
     if (t->shape[t->rank - 1] == n) {
         if (t->stride[t->rank - 1] != 1) return -1;
-        return t->rank >= 2 ? t->stride[t->rank - 2] : n;
+        if (t->rank < 2) return n;
+        int ax = (int)t->rank - 2;
+        while (ax > 0 && t->shape[ax] == 1) --ax;
+        return t->stride[ax] >= n ? t->stride[ax] : -1;
     }
     if (rad_tensor_is_contiguous(t)) return n;
     long long trail = 1;
@@ -380,5 +383,23 @@ void r2d_cfg_mv     (const RadArgs*, struct R2dMvCfg*);
 int  r2d_cfg_rmsq8_reg(const RadArgs*);
 
 }  /* extern "C" */
+
+
+static inline bool r2d_i32_ok(long long v) {
+    return v >= (long long)INT32_MIN && v <= (long long)INT32_MAX;
+}
+static inline bool r2d_mul_ok(long long a, long long b, long long* out) {
+    return a >= 0 && b >= 0 && !__builtin_mul_overflow(a, b, out);
+}
+static inline bool r2d_u32_ok(long long v) {
+    return v >= 0 && v <= (long long)UINT32_MAX;
+}
+static inline bool r2d_add_ok(long long a, long long b, long long* out) {
+    return a >= 0 && b >= 0 && !__builtin_add_overflow(a, b, out);
+}
+static inline bool r2d_mul3_ok(long long a, long long b, long long c, long long* out) {
+    long long ab = 0;
+    return r2d_mul_ok(a, b, &ab) && r2d_mul_ok(ab, c, out);
+}
 
 #endif  /* R2D_ARGS_H */

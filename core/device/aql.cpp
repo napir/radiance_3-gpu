@@ -1439,6 +1439,9 @@ struct TapeRec {
     /* A chained kernel (RadKernelChainFn): played from the queue's own argument slot with a chain
      * record, and without the barrier bit behind another chained kernel. */
     uint8_t  chain = 0;
+    /* The kernel itself is a chain-capable r4dchain* form (k->chained), even if this dispatch was
+     * not chained (e.g. kFenceReleaseSystem), so playback still clears the recycled slot's tail. */
+    uint8_t  k_chained = 0;
     /* A collective's launch (a_peer_launch). */
     uint8_t  peer = 0;
     /* A chained kernel whose library acquires for it in the kernel (chain_bare): played without
@@ -1467,11 +1470,13 @@ inline bool capturing() { return t_tape && t_tape_pause == 0; }
 
 /* A dispatch just written at `p` on `s`, with its argument block `ka`. */
 void tape_note_dispatch(Stream* s, const hsa_kernel_dispatch_packet_t* p, uint16_t setup,
-                        const unsigned char* ka, uint32_t n, uint8_t fence, bool chain, bool bare) {
+                        const unsigned char* ka, uint32_t n, uint8_t fence, bool k_chained,
+                        bool chain, bool bare) {
     Tape* t = t_tape;
     TapeRec r;
     r.kind = kTapeDispatch;
     r.fence = fence;
+    r.k_chained = k_chained ? 1 : 0;
     r.chain = chain ? 1 : 0;
     r.bare = chain && bare ? 1 : 0;
     r.peer = t_peer ? 1 : 0;
@@ -1708,9 +1713,9 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
      * kernel run before L2 flushes to host/peer memory. */
     const bool chain = k->chained && rad_dev_chain_enabled() && s->chain_ctr && s->chain_ok &&
                        n <= RAD_CHAIN_KARG_OFF && !(fence & kFenceReleaseSystem);
-    if (k->chained) chain_record(s, slot, chain, s->chain_issued);
+    if (k->chained && n <= RAD_CHAIN_KARG_OFF) chain_record(s, slot, chain, s->chain_issued);
     const bool bare = chain && chain_bare(s);
-    if (capturing()) tape_note_dispatch(s, p, setup, ka, n, fence, chain, bare);
+    if (capturing()) tape_note_dispatch(s, p, setup, ka, n, fence, k->chained, chain, bare);
     /* Attach the ride after the tape copied the packet: a recorded packet carries no signal, and
      * a play attaches whichever ride is pending then (PlayRun::put). A ride signal may release an
      * SDMA copy (rad_xp_list) that bypasses L2, so flush L2 at system scope on ride release. */
@@ -1847,7 +1852,8 @@ struct PlayRun {
          * this one runs. */
         const bool chain = r.chain && tape && s->chain_ctr && s->chain_ok &&
                            r.karg_len <= RAD_CHAIN_KARG_OFF && !(r.fence & kFenceReleaseSystem);
-        const bool qkarg = tape && (tape->queue_kargs || (r.chain && r.karg_len <= RAD_CHAIN_KARG_OFF));
+        const bool qkarg = tape && (tape->queue_kargs ||
+                                    ((r.chain || r.k_chained) && r.karg_len <= RAD_CHAIN_KARG_OFF));
         /* A dispatch that depends on what precedes it; the rest overlap the packets in flight
          * (they touch nothing issued since the last dependent one). A plain overlap counts as
          * dependent while the frontier is open: the analysis let it start beside the last
@@ -1862,7 +1868,7 @@ struct PlayRun {
                 /* An overlap waits for the blocks before the packet it runs beside, and adds its
                  * own, so the next dependent chained kernel waits for it too. */
                 chain_record(s, slot, true, dependent ? s->chain_issued : s->chain_frontier);
-            } else if (r.chain && r.karg_len <= RAD_CHAIN_KARG_OFF) {
+            } else if ((r.chain || r.k_chained) && r.karg_len <= RAD_CHAIN_KARG_OFF) {
                 /* Clear any stale chain record in this recycled queue slot so a non-chained play
                  * of a chain-capable kernel does not spin on or touch s->chain_ctr. */
                 chain_record(s, slot, false, 0);
@@ -2929,7 +2935,8 @@ RadTape a_tape_end(int keep) {
     }
     bool all_fit = true;
     for (const TapeRec& r : t->rec)
-        if (r.kind == kTapeDispatch && r.karg_len > (r.chain ? RAD_CHAIN_KARG_OFF : kKargSlot)) {
+        if (r.kind == kTapeDispatch &&
+            r.karg_len > ((r.chain || r.k_chained) ? RAD_CHAIN_KARG_OFF : kKargSlot)) {
             all_fit = false;
             break;
         }
@@ -6142,6 +6149,15 @@ int chains(void* stream) {
     return s && rad_dev_chain_enabled() && s->chain_ctr && s->chain_ok;
 }
 
+int chain_counters(void* stream, uint64_t* issued, uint64_t* completed) {
+    Stream* s = ours(stream);
+    if (!s || !s->chain_ctr) return RAD_E_UNSUPPORTED;
+    RAD_TRY(stream_drain(s));
+    if (issued) *issued = __atomic_load_n(&s->chain_issued, __ATOMIC_ACQUIRE);
+    if (completed) *completed = *reinterpret_cast<const volatile uint64_t*>(s->chain_ctr);
+    return RAD_OK;
+}
+
 bool chain_env_off() {
     static const bool off = [] {
         const char* e = std::getenv("RADIANCE_AQL_CHAIN");
@@ -6639,6 +6655,7 @@ int64_t signals_made() { return 0; }
 int chain_probe(void*, unsigned*, unsigned*, unsigned, unsigned) { return RAD_E_UNSUPPORTED; }
 int chain_marks(void*, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
 int chains(void*) { return 0; }
+int chain_counters(void*, uint64_t*, uint64_t*) { return RAD_E_UNSUPPORTED; }
 bool chain_env_off() { return false; }
 const char* chain_blocked_why() { return nullptr; }
 int chain_asks(void*, const void*, void*, uint64_t, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }

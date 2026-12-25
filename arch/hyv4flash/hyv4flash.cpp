@@ -566,23 +566,43 @@ static int drafter(RadBuilder* b, Model& m) {
      * share here, which the drafter's bf16 gemm_nt reads directly; a quantised one stays whole and
      * the drafter's Lin slices its views. */
     Decl ds{ b, m, (int)(s.n_layer + s.dfly_layers), access, &m.df.w, s.world, &defer };
-    const bool chain_split = s.world > 1 && E % s.world == 0;
+    const int64_t cw = m.df.logit_corr ? (m.df.lc_ff > 0 ? m.df.lc_ff : E) : E;
+    const int64_t cd_out = m.df.logit_corr ? m.df.lc_rank : E;
+    const bool chain_split = s.world > 1 && cw % s.world == 0;
     const int chain_row = chain_split ? RAD_SHARD_ROW : RAD_SHARD_NONE;
     const int chain_col = chain_split ? RAD_SHARD_COL : RAD_SHARD_NONE;
-    struct { const char* name; const char* src; bool gain; int64_t rows, cols; bool linear; int shard; } one[] = {
+    struct WEnt { const char* name; const char* src; bool gain; int64_t rows, cols; bool linear; int shard; };
+    std::vector<WEnt> one = {
         { "dfly.fusion.weight", "mtp_fusion.eh_proj.weight", false, E, 2 * E, true, RAD_SHARD_NONE },
         { "dfly.fusion_embed_norm.weight", "mtp_fusion.enorm.weight", true, E, 0, false, RAD_SHARD_NONE },
         { "dfly.fusion_hidden_norm.weight", "mtp_fusion.hnorm.weight", true, E, 0, false, RAD_SHARD_NONE },
         { "dfly.fusion_gate", "mtp_fusion.gate", true, E, 0, false, RAD_SHARD_NONE },
-        { "dfly.correct_embed_norm.weight", "hidden_correction.embed_norm.weight", true, E, 0, false, RAD_SHARD_NONE },
-        { "dfly.correct_hidden_norm.weight", "hidden_correction.hidden_norm.weight", true, E, 0, false, RAD_SHARD_NONE },
-        { "dfly.correct_gate.weight", "hidden_correction.gate_proj.weight", false, E, 2 * E, true, chain_row },
-        { "dfly.correct_up.weight", "hidden_correction.up_proj.weight", false, E, 2 * E, true, chain_row },
-        { "dfly.correct_down.weight", "hidden_correction.down_proj.weight", false, E, E, true, chain_col },
         { "dfly.output_norm.weight", "final_norm.weight", true, E, 0, false, RAD_SHARD_NONE },
-        { "dfly.confidence.weight", "confidence_head.proj.weight", false, 1, E, false, RAD_SHARD_NONE },
-        { "dfly.confidence.bias", "confidence_head.proj.bias", true, 1, 0, false, RAD_SHARD_NONE },
     };
+    if (m.df.enable_conf) {
+        const int64_t conf_in = E + (m.df.conf_with_lc ? cd_out : 0);
+        one.push_back({ "dfly.confidence.weight", "confidence_head.proj.weight", false, 1, conf_in, false, RAD_SHARD_NONE });
+        one.push_back({ "dfly.confidence.bias", "confidence_head.proj.bias", true, 1, 0, false, RAD_SHARD_NONE });
+    }
+    if (m.df.fuse012) {
+        one.push_back({ "dfly.fusion_gate1", "mtp_fusion.gate1", true, E, 0, false, RAD_SHARD_NONE });
+        one.push_back({ "dfly.fusion_gate2", "mtp_fusion.gate2", true, E, 0, false, RAD_SHARD_NONE });
+    }
+    if (m.df.logit_corr) {
+        one.push_back({ "dfly.correct_embed_norm.weight", "logit_correction.embed_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
+        one.push_back({ "dfly.correct_hidden_norm.weight", "logit_correction.hidden_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
+        one.push_back({ "dfly.correct_gate.weight", "logit_correction.gate_proj.weight", false, cw, 2 * E, true, chain_row });
+        one.push_back({ "dfly.correct_up.weight", "logit_correction.up_proj.weight", false, cw, 2 * E, true, chain_row });
+        one.push_back({ "dfly.correct_down.weight", "logit_correction.down_proj.weight", false, cd_out, cw, true, chain_col });
+        if (m.df.lc_slots > 0)
+            one.push_back({ "dfly.correct_slot_scale", "logit_correction.slot_scale", true, m.df.lc_slots, 0, false, RAD_SHARD_NONE });
+    } else {
+        one.push_back({ "dfly.correct_embed_norm.weight", "hidden_correction.embed_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
+        one.push_back({ "dfly.correct_hidden_norm.weight", "hidden_correction.hidden_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
+        one.push_back({ "dfly.correct_gate.weight", "hidden_correction.gate_proj.weight", false, E, 2 * E, true, chain_row });
+        one.push_back({ "dfly.correct_up.weight", "hidden_correction.up_proj.weight", false, E, 2 * E, true, chain_row });
+        one.push_back({ "dfly.correct_down.weight", "hidden_correction.down_proj.weight", false, E, E, true, chain_col });
+    }
     for (const auto& w : one) {
         const char* name = nm.f("%s", w.name);
         RAD_ARCH_TRY(map_copy(b, name, nm.ckpt("%s.%s", dp, w.src)));
@@ -590,6 +610,24 @@ static int drafter(RadBuilder* b, Model& m) {
         if (w.gain) RAD_ARCH_TRY(dd.f32(name, { w.rows }));
         else RAD_ARCH_TRY(w.linear ? dd.linear(name, { w.rows, w.cols }, w.shard)
                                    : dd.mat(name, { w.rows, w.cols }, w.shard));
+    }
+    /* DFly2.1 private lm_head and logit_correction.out_proj: sharded by vocab rows (same as trunk output.weight). */
+    const int gtop = (int)(s.n_layer + s.dfly_layers);
+    if (m.df.own_lm_head) {
+        const char* name = nm.f("dfly.output.weight");
+        RAD_ARCH_TRY(map_copy(b, name, nm.ckpt("%s.lm_head.weight", dp)));
+        rad_weight h = decl_w(b, name, weight_codes_dtype(b, name, RAD_BF16),
+                              { m.g.n_vocab, E }, access, RAD_SHARD_ROW, grp_layer(gtop));
+        if (!h) return RAD_E_INVAL;
+        m.df.w[name] = h;
+    }
+    if (m.df.logit_corr) {
+        const char* name = nm.f("dfly.correct_out.weight");
+        RAD_ARCH_TRY(map_copy(b, name, nm.ckpt("%s.logit_correction.out_proj.weight", dp)));
+        rad_weight h = decl_w(b, name, weight_codes_dtype(b, name, RAD_BF16),
+                              { m.g.n_vocab, cd_out }, access, RAD_SHARD_ROW, grp_layer(gtop));
+        if (!h) return RAD_E_INVAL;
+        m.df.w[name] = h;
     }
     /* A draft-owned embedding (vLLM loads `dfly_layers.embed_tokens` where the checkpoint has
      * one, else shares the target's). Declared only where the model has it. */

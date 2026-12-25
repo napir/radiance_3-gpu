@@ -76,6 +76,14 @@ COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
 RUN echo /opt/ffmpeg/lib > /etc/ld.so.conf.d/ffmpeg.conf \
  && echo /opt/rocm/lib > /etc/ld.so.conf.d/rocm.conf && ldconfig
 
+# bblanchon/pdfium-binaries' plain build (no V8, no XFA) for rad-pdf, which reads PDF parts in chat
+# messages; its top-level LICENSE goes into licenses/, which the install ships.
+ADD --checksum=sha256:d9a0530e58ba813240eb699ad47c1c699e4dd6f967941b4a76ca1e9e61f38d89 \
+    https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8206/pdfium-linux-x64.tgz \
+    /tmp/pdfium.tgz
+RUN mkdir -p /opt/pdfium && tar -xzf /tmp/pdfium.tgz -C /opt/pdfium \
+ && cp /opt/pdfium/LICENSE /opt/pdfium/licenses/LICENSE && rm /tmp/pdfium.tgz
+
 ENV ROCM_PATH=/opt/rocm \
     HIP_PATH=/opt/rocm \
     CC=/opt/rocm/lib/llvm/bin/clang \
@@ -95,7 +103,8 @@ RUN --mount=type=cache,id=radiance-ccache,target=/ccache \
  && cmake -S . -B /build -G Ninja \
       -DCMAKE_INSTALL_PREFIX=/opt/radiance \
       -DCMAKE_CXX_FLAGS="-include /opt/rocm/include/rocm_smi/kfd_ioctl.h" \
-      -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON \
+      -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON -DRAD_PDFIUM_DIR=/opt/pdfium \
+      -DRAD_HIP_RPATH=OFF \
       "-DRAD_GPU_TARGETS=${GPU_TARGETS}" \
       -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ \
       -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
@@ -144,7 +153,7 @@ RUN set -e; R=/rootfs; L=$R/usr/lib/x86_64-linux-gnu; \
       hfget_lic="/usr/bin/curl /usr/bin/jq /usr/share/ca-certificates/mozilla"; \
     fi; \
     libs=$(for f in $elves $hfget_bins /opt/rocm/lib/libamd_comgr.so.3; do ldd "$f"; done \
-           | awk '/=> \//{print $3} /^\t\/lib64\//{print $1}' | sort -u); \
+           | awk '/=> \//{print $3} /^\t\/lib64\//{print $1}' | grep -v "^$R/" | sort -u); \
     for lib in $libs; do \
       case "$lib" in */ld-linux-x86-64.so.2) cp -L "$lib" $R/lib64/ ;; *) cp -L "$lib" $L/ ;; esac; \
     done; \
@@ -190,10 +199,12 @@ LABEL org.opencontainers.image.title="radiance" \
 COPY --from=rootfs /rootfs/ /
 
 ENV PATH=/opt/radiance/bin:/usr/bin:/bin \
+    XDG_CACHE_HOME=/tmp/.cache \
     GPU_MAX_ALLOC_PERCENT=100 \
     GPU_MAX_HEAP_SIZE=100
 
 WORKDIR /data
+USER 65532:65532
 EXPOSE 8000
 ENTRYPOINT ["radiance"]
 CMD ["--help"]
