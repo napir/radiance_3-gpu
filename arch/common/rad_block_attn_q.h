@@ -267,7 +267,7 @@ inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad
 
     if (split_qkv && head_norms && g.head_dim == 128 && !std::strcmp(g.dtype, "bf16") &&
         (!std::strcmp(g.kv_dtype, "bf16") || (src.qkr_i8 && !std::strcmp(g.kv_dtype, "i8"))) &&
-        !g.rope_mc && g.yarn.factor == 0.0f &&
+        !g.rope_mc && g.yarn.factor == 0.0f && g.llama3.factor == 0.0f &&
         rad_op_declared(b, "qkv_norm_rope_kv_store")) {
         qkr_rows = qk_fuse_rows(g);
         op_qkr_store = RAD_OP(b, "qkv_norm_rope_kv_store",

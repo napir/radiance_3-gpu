@@ -34,13 +34,14 @@ int ref_gemm_nt_f32(const RadArgs* a, RadStream) {
 
 /* Single-group noaux_tc routing: correction changes selection, never the mixture weights. */
 namespace {
-enum class Score { Sigmoid, SqrtSoftplus, Softmax };
+enum class Score { Sigmoid, SigmoidLogit, SqrtSoftplus, Softmax };
 
 /* torch.nn.functional.softplus with its default threshold: x itself above 20. */
 float softplus(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
 
 bool parse_score(const char* sc, Score* out) {
     if (!std::strcmp(sc, "sigmoid")) *out = Score::Sigmoid;
+    else if (!std::strcmp(sc, "sigmoid_logit")) *out = Score::SigmoidLogit;
     else if (!std::strcmp(sc, "sqrtsoftplus")) *out = Score::SqrtSoftplus;
     else if (!std::strcmp(sc, "softmax")) *out = Score::Softmax;
     else return false;
@@ -97,30 +98,28 @@ int router_topk_scored(const RadArgs* a, Score score, bool has_vl = false, bool 
                     mask->rank != 1 || mask->shape[0] < lg.shape[0] || mask->dtype != RAD_I32 ||
                     !vl->data || !mask->data)))
         return RAD_E_SHAPE;
-    const int64_t bias_space = p_int(a, "bias_space", 0);
-    if (bias_space != 0 && bias_space != 1) return RAD_E_SHAPE;
-    const bool logit_bias = bias_space == 1;
     const int64_t gsz = grouped ? ne / ng : 0;
     for (int64_t r = 0; r < lg.shape[0]; ++r) {
         const RadTensor* bsel =
             (has_vl && ld_int(mask->dtype, mask->data, r * laststride(mask)) != 0) ? vl : &bias;
-        float raw_l[512], scores[512], select[512], chosen[512];
+        float raw[512], scores[512], select[512], chosen[512];
         int index[512];
         float mx = -INFINITY, den = 0;
         for (int64_t e = 0; e < ne; ++e) {
             const float l = ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg));
-            raw_l[e] = l;
-            scores[e] = l;
+            raw[e] = scores[e] = l;
             mx = std::max(mx, l);
         }
         for (int64_t e = 0; e < ne; ++e) {
-            if (score == Score::Sigmoid) scores[e] = act_sigmoid(scores[e]);
+            if (score == Score::Sigmoid || score == Score::SigmoidLogit)
+                scores[e] = act_sigmoid(scores[e]);
             else if (score == Score::SqrtSoftplus) scores[e] = std::sqrt(softplus(scores[e]));
             else { scores[e] = std::exp(scores[e] - mx); den += scores[e]; }
         }
         for (int64_t e = 0; e < ne; ++e) {
             if (score == Score::Softmax) scores[e] /= den;
-            select[e] = (logit_bias ? raw_l[e] : scores[e]) + ldt(bsel, e * laststride(bsel));
+            const float base = score == Score::SigmoidLogit ? raw[e] : scores[e];
+            select[e] = base + ldt(bsel, e * laststride(bsel));
         }
         bool keep[512] = {};
         if (grouped) {
@@ -185,7 +184,7 @@ int swiglu_clamped_impl(const RadArgs* a, bool post_clamp, bool oss = false) {
 }
 
 int ref_router_sigmoid_topk(const RadArgs* a, RadStream) {
-    return router_topk_scored(a, Score::Sigmoid);
+    return router_topk_scored(a, p_int(a, "logit_bias", 0) ? Score::SigmoidLogit : Score::Sigmoid);
 }
 
 /* router_sigmoid_topk with the score function named: "sigmoid", "sqrtsoftplus" (DeepSeek-V4's

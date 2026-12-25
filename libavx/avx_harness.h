@@ -402,6 +402,10 @@ static inline void h_draw(std::vector<Opd>& o, size_t k, int64_t M, uint64_t see
         }
     }
     h_narrow(tmp.data(), d.d.dtype, n, d.master.data());
+    /* A cache's codes, then each row's two scales (RAD_FILL_KV_SCALES). */
+    if (d.d.fill == RAD_FILL_KV_SCALES && d.d.rank > 0 && dt_bytes(d.d.dtype, 1) == 1)
+        rad_fill_kv_scales(d.master.data(), n / d.d.shape[d.d.rank - 1],
+                           d.d.shape[d.d.rank - 1], seed);
 }
 
 /* ================================================================== the geometry table

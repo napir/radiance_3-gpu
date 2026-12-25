@@ -71,7 +71,7 @@ inline constexpr uint64_t kMaxOpWork = 1ull << 29;
  * needs tens of millions of units, 200 tools about 200 million, and the worst case (a string
  * bounded past the longest token's length) under two billion. Compiling runs on the admitting
  * thread, never the scheduler thread; a grammar past this is refused within a few seconds. */
-inline constexpr uint64_t kMaxCompileWork = 1ull << 31;
+inline constexpr uint64_t kMaxCompileWork = 1ull << 32;
 
 /* Bytes one compiled plan may hold (precomputed masks and remainder tries), i.e. what one cached
  * grammar may cost the process. On a quarter-million-piece vocabulary a 200-tool grammar holds
@@ -100,8 +100,9 @@ struct GbnfLimit : std::runtime_error {
 
 /* The work counter for one operation, passed to everything the operation calls. */
 struct OpWork {
-    uint64_t used  = 0;
-    uint64_t limit = kMaxOpWork;
+    uint64_t used    = 0;
+    uint64_t limit   = kMaxOpWork;
+    bool     compile = false;
 
     void add(uint64_t n) {
         used += n;

@@ -14,6 +14,7 @@
 #include <ctime>
 #include <fcntl.h>
 #include <iterator>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace rad {
@@ -101,12 +102,17 @@ std::string log_sanitize(const std::string& s) {
     return out;
 }
 
+static std::atomic<uint64_t> g_atomic_write_seq{0};
+
 int write_file_atomic(const std::string& path, const void* data, size_t n, int mode) {
-    const std::string tmp = path + ".tmp." + std::to_string((long long)getpid());
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
-    if (fd < 0 && errno == EEXIST) {
-        ::unlink(tmp.c_str());
-        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
+    std::string tmp;
+    int fd = -1;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        tmp = path + ".tmp." + std::to_string((long long)getpid()) + "." +
+              std::to_string((unsigned long long)rad_mono_ns()) + "." +
+              std::to_string((unsigned long long)g_atomic_write_seq.fetch_add(1, std::memory_order_relaxed));
+        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+        if (fd >= 0 || errno != EEXIST) break;
     }
     if (fd < 0) return RAD_E_IO;
     const auto* p = (const uint8_t*)data;
@@ -136,21 +142,50 @@ int write_file_atomic(const std::string& path, const void* data, size_t n, int m
     return RAD_OK;
 }
 
+static int read_regular_file_capped(const std::string& path, std::string* out, size_t cap) {
+    if (!out) return RAD_E_INVAL;
+    /* Open non-blocking first and check S_ISREG on the open fd so a FIFO, socket, or device node
+     * cannot stall the caller and the size check cannot race a later reopen. */
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return RAD_E_IO;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return RAD_E_IO;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)cap) {
+        ::close(fd);
+        return RAD_E_FORMAT;  /* refused before the bytes are read */
+    }
+    std::string buf;
+    buf.reserve((size_t)st.st_size);
+    char chunk[16384];
+    for (;;) {
+        const ssize_t r = ::read(fd, chunk, sizeof chunk);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return RAD_E_IO;
+        }
+        if (r == 0) break;
+        if ((size_t)r > cap - buf.size()) {
+            ::close(fd);
+            return RAD_E_FORMAT;
+        }
+        buf.append(chunk, (size_t)r);
+    }
+    ::close(fd);
+    *out = std::move(buf);
+    return RAD_OK;
+}
+
 bool read_file_bytes(const std::string& path, std::string* out) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return false;
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    *out = ss.str();
-    return true;
+    constexpr size_t kMaxReadBytes = (size_t)64 << 20;
+    return read_regular_file_capped(path, out, kMaxReadBytes) == RAD_OK;
 }
 
 int read_text_file(const std::string& path, std::string& out, size_t cap) {
-    std::error_code ec;
-    const std::uintmax_t sz = std::filesystem::file_size(path, ec);
-    if (ec) return RAD_E_IO;
-    if (sz > cap) return RAD_E_FORMAT;  /* refused before the bytes are read */
-    return read_file_bytes(path, &out) ? RAD_OK : RAD_E_IO;
+    return read_regular_file_capped(path, &out, cap);
 }
 
 void log_emit(Log l, const char* file, int line, const char* fmt, ...) {
@@ -172,6 +207,20 @@ void log_emit(Log l, const char* file, int line, const char* fmt, ...) {
         big.resize((size_t)n);
     }
     va_end(ap2);
+    /* Strip terminal-escape and control bytes (preserving \t and intentional multi-line \n) so no
+     * log site can inject ANSI escapes or CR spoofing into stderr or error buffers. */
+    auto scrub = [](char* p, size_t len) {
+        for (size_t i = 0; i < len; ++i) {
+            const unsigned char b = (unsigned char)p[i];
+            if ((b < 0x20 && b != '\t' && b != '\n') || b == 0x7f) p[i] = '?';
+        }
+    };
+    if (big.empty()) {
+        const size_t len = (n > 0 && n < (int)sizeof buf) ? (size_t)n : std::strlen(buf);
+        scrub(buf, len);
+    } else {
+        scrub(big.data(), big.size());
+    }
     const char* msg = big.empty() ? buf : big.c_str();
 
     const char* col = level_colour(l);

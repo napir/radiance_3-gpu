@@ -83,12 +83,15 @@ int kvstream_configure(const Config& cfg, int64_t ctx, const std::vector<KVGroup
         *out = KVStreamSetup{};
         return RAD_OK;
     }
-    /* The streamed store has int8, rotated int4 / int6, bf16 and E4M3 rows; this refuses a core
-     * dtype no architecture ships a full group in (f32, f16). */
-    if (gi.decl.dtype != RAD_I8 && gi.decl.dtype != RAD_I4R && gi.decl.dtype != RAD_I6R &&
+    /* The streamed store has int8, rotated int4 / int6, bf16, E4M3 and validated FP8-DS rows;
+     * this refuses a core dtype no architecture ships a full group in (f32, f16). U8 is admitted
+     * only by the geometry check in kvstream_ops, not by a global opaque-row whitelist. */
+    if (!(gi.decl.dtype == RAD_U8 && ops.fp8_ds) &&
+        gi.decl.dtype != RAD_I8 && gi.decl.dtype != RAD_I4R && gi.decl.dtype != RAD_I6R &&
         gi.decl.dtype != RAD_BF16 && gi.decl.dtype != RAD_F8E4M3) {
         RAD_ERR("--kv-resident %lld: group '%s' has a %s cache, and the streamed store has int8, "
-                "rotated int4 / int6, bf16 and E4M3 rows only; leave --kv-resident off",
+                "rotated int4 / int6, bf16, E4M3 and validated FP8-DS rows only; leave "
+                "--kv-resident off",
                 (long long)cfg.kv_resident, out->group_name.c_str(),
                 rad_dtype_name(gi.decl.dtype));
         return RAD_E_INVAL;

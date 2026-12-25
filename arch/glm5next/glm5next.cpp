@@ -28,7 +28,7 @@
 #include "rad_block_glm_vision.h"
 #include <arch/rad_block_mlp_q.h>
 #include <arch/rad_block_moe_q.h>
-#include <arch/rad_expert_split.h>
+#include <rad_expert_split.h>
 #include <cstdio>
 #include <memory>
 
@@ -109,17 +109,24 @@ static thread_local std::unique_ptr<Model> probe_model;
  * bf16 expert is served only whole. No answer means no container entry, and what is not known to
  * be MXFP4 stays whole. */
 /* Whether every routed expert can be split by width over the ranks: MXFP4 (format 8) or the IQR
- * computed trellis (format 11), each a scale a row and K in whole 128-wide units, so a rank's 512
- * columns of an expert's down projection are four whole units and its gate/up rows whole rows. */
-static bool experts_split_by_width(RadBuilder* b, Names& nm, Names* mtp_nm = nullptr) {
+ * computed trellis (format 11), each a scale a row and K in whole 128-wide units, and for trellis
+ * gate_up the rank's per-part width must be a whole multiple of the trellis run length so no run
+ * is sliced across ranks (e.g. GLM-5.3-Flash TP8 has width 256 < run 512 and uses whole experts). */
+static bool experts_split_by_width(RadBuilder* b, Names& nm, int world, Names* mtp_nm = nullptr) {
+    const int64_t width = GlmTp::expert_width(world);
     auto check_layer = [&](Names& n, int l) {
         for (int ge = 0; ge < 288; ++ge)
-            for (const char* fmt : { "blk.%d.ffn_gate_up_exps.%d.weight",
-                                     "blk.%d.ffn_down_exps.%d.weight" }) {
+            for (int p = 0; p < 2; ++p) {
+                const char* fmt = p == 0 ? "blk.%d.ffn_gate_up_exps.%d.weight"
+                                         : "blk.%d.ffn_down_exps.%d.weight";
                 RadEncoding e{};
                 if (!weight_enc(b, n.f(fmt, l, ge), &e)) return false;
                 const int f = MoeQ::format_of(e);
                 if (f != 8 && f != 11) return false;
+                if (f == 11 && p == 0) {
+                    const RadEncPlane* tp = rad_enc_plane(&e, "trellis");
+                    if (!tp || tp->block[0] <= 0 || (width % tp->block[0]) != 0) return false;
+                }
             }
         return true;
     };
@@ -616,7 +623,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const bool want_mtp = rad_ctx_draft_head(ctx) != 0;
     m.whole_experts = world == 2 || (world > 2 && (ctx->expert_file_tier ||
                                                    !experts_split_by_width(
-                                                       b, nm, want_mtp ? &m.mtp.nm : nullptr)));
+                                                       b, nm, world,
+                                                       want_mtp ? &m.mtp.nm : nullptr)));
     if (m.whole_experts) {
         /* Even counts, as the quantised GEMM's two parity tables need. A rank given few enough
          * experts to hold them all in VRAM streams none over its link. */

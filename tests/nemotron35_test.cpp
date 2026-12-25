@@ -195,8 +195,13 @@ std::map<std::string, std::vector<float>> execute_graph(const Kernels& kernels, 
 }
 
 std::vector<float> execute(const Kernels& kernels, const json& source, const json& test,
-                           bool rerank = false) {
+                           bool rerank = false, int64_t ffn_chunk = -1) {
     auto mk = meta();
+    RadParam opt = RAD_INT("ffn-chunk", ffn_chunk);
+    if (ffn_chunk >= 0) {
+        mk.m.options = &opt;
+        mk.m.n_options = 1;
+    }
     if (rerank)
         mk.set("architectures", "Mistral3ForSequenceClassification")
             .set("pooling", "avg")
@@ -535,12 +540,14 @@ TEST(nemotron35_real_geometry_declares_bidirectional_pooling_without_kv_or_logit
     CHECK(b.kv_groups.empty());
     REQUIRE(b.pooled);
     CHECK_EQ(b.bufs[b.pooled - 1].d.shape[1], 4096);
-    CHECK_EQ(count_op(b, "embed_attn"), 34);
+    // gqa 4 at head_dim 128: the text tower runs attn_dense (the device's flash-style kernel).
+    CHECK_EQ(count_op(b, "attn_dense"), 34);
+    CHECK_EQ(count_op(b, "embed_attn"), 0);
     CHECK_EQ(count_op(b, "position_scale"), 34);
     CHECK_EQ(count_op(b, "seg_mean"), 1);
     CHECK_EQ(count_op(b, "qk_norm_rope"), 0);
     for (const auto& op : b.ops) {
-        if (op.op == "embed_attn") {
+        if (op.op == "attn_dense") {
             CHECK_EQ(pint(&op, "causal"), 0);
             CHECK_EQ(pint(&op, "gqa"), 4);
             CHECK_NEAR(pflt(&op, "scale"), 1 / std::sqrt(128.), 1e-12);
@@ -570,8 +577,15 @@ TEST(nemotron35_1b_native_geometry_keeps_query_width_separate_from_hidden_width)
     CHECK_EQ(b.encoder.n_embd, 2048);
     CHECK_EQ(b.logits, (rad_buf)0);
     CHECK(b.kv_groups.empty());
+    // Both the text tower (gqa 3, head_dim 128) and Pixtral vision tower (gqa 1, head_dim 64)
+    // emit attn_dense across every backend.
+    CHECK_EQ(count_op(b, "attn_dense"), 16 + 24);
+    CHECK_EQ(count_op(b, "embed_attn"), 0);
     for (const auto& op : b.ops)
-        if (op.op == "embed_attn" && pint(&op, "head_dim") == 128) CHECK_EQ(pint(&op, "gqa"), 3);
+        if (op.op == "attn_dense" && pint(&op, "head_dim") == 128) CHECK_EQ(pint(&op, "gqa"), 3);
+    // Default ffn-chunk caps the wide FFN buffers at 8192 rows even when max_tok is 131072.
+    for (const auto& buf : b.bufs)
+        if (buf.name == "gate_up" || buf.name == "ff") CHECK_EQ(buf.d.shape[0], 8192);
     bool output = false, projector = false;
     for (const auto& w : b.weights) {
         CHECK(find_map(b, w.name));
@@ -1477,6 +1491,52 @@ TEST(nemotron35_reranker_head_keeps_the_native_fp32_score) {
                 CHECK_NEAR(output[(size_t)i], want, 1e-5 + 1e-5 * std::abs(want));
             }
         }
+    }
+}
+
+TEST(nemotron35_ffn_chunk_bounds_buffers_rejects_negative_and_matches_whole_step) {
+    auto mk = meta(true);
+    auto ctx = build_ctx();
+    ctx.max_ctx = 32768;
+    ctx.max_tok = 65536;
+    {
+        RadParam bad = RAD_INT("ffn-chunk", -1);
+        mk.m.options = &bad;
+        mk.m.n_options = 1;
+        RadBuilder b;
+        CHECK_EQ(stderr_of_rc([&] { return nemotron35_embed::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_INVAL);
+    }
+    {
+        RadParam whole = RAD_INT("ffn-chunk", 0);
+        mk.m.options = &whole;
+        mk.m.n_options = 1;
+        RadBuilder b;
+        REQUIRE_EQ(nemotron35_embed::declare(&b, mk.meta(), &ctx), RAD_OK);
+        for (const auto& buf : b.bufs)
+            if (buf.name == "gate_up" || buf.name == "ff") CHECK_EQ(buf.d.shape[0], ctx.max_tok);
+    }
+    {
+        RadParam small = RAD_INT("ffn-chunk", 4096);
+        mk.m.options = &small;
+        mk.m.n_options = 1;
+        RadBuilder b;
+        REQUIRE_EQ(nemotron35_embed::declare(&b, mk.meta(), &ctx), RAD_OK);
+        for (const auto& buf : b.bufs)
+            if (buf.name == "gate_up" || buf.name == "ff") CHECK_EQ(buf.d.shape[0], 4096);
+    }
+    const auto fixture = golden();
+    const auto& test = fixture.at("cases").at(1);
+    auto rerank_weights = fixture.at("weights");
+    rerank_weights["language_model.score.weight"] = golden("nemotron35_rerank.json")["head"];
+    for (const char* name : host_libraries()) {
+        Kernels kernels(name);
+        const auto whole_emb = execute(kernels, fixture.at("weights"), test, false, 0);
+        const auto chunk_emb = execute(kernels, fixture.at("weights"), test, false, 3);
+        CHECK(whole_emb == chunk_emb);
+        const auto whole_rr = execute(kernels, rerank_weights, test, true, 0);
+        const auto chunk_rr = execute(kernels, rerank_weights, test, true, 3);
+        CHECK(whole_rr == chunk_rr);
     }
 }
 

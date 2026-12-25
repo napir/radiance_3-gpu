@@ -123,6 +123,10 @@ bool chain_env_off();
  * low-CU guard without RADIANCE_AQL_HOST_CHAIN=1). */
 const char* chain_blocked_why();
 
+/* Sample NUMA residency of pinned host ranges via move_pages (Linux) and report any mbind errno. */
+void pinned_numa_stats(int* target_node, int* spilled_node, int64_t* total_bytes,
+                       int64_t* spilled_bytes, int* mbind_errno);
+
 }  // namespace aql
 }  // namespace rad
 

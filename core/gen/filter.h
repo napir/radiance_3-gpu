@@ -2,7 +2,8 @@
  * around the model's passes.
  *
  * An image filter (abi/rad_builder.h, rad_declare_image_filter) turns a picture into another,
- * `scale` times its size a side: a super-resolution network that reads and writes pixels.
+ * `scale` times its size a side: a super-resolution network that reads and writes pixels, or one
+ * that reads the picture whole and writes the subject's mask.
  * core/gen/filter_driver.h turns a request into one pass a tile; this is what a caller hands it
  * (the decoded picture and the factor it wants), what it hands back (progress tile by tile, then
  * the picture), and the tiling both sides share.
@@ -29,8 +30,10 @@ struct FilterInfo {
     uint32_t scales = 0;             /* bit s: scale s is served */
     int32_t  input = RAD_FILTER_INPUT_NATIVE, blend = RAD_FILTER_BLEND_CROP, overlap = 0;
     int32_t  levels = 0, default_level = 0;
+    int32_t  output = RAD_FILTER_OUTPUT_RGB;
     int64_t  max_pixels = 0;         /* the largest input picture, in pixels */
     bool serves(int32_t s) const { return s >= 1 && s <= 8 && (scales & (1u << s)); }
+    bool mask() const { return output != RAD_FILTER_OUTPUT_RGB; }
     /* A pass's input tile and its result's side at scale s, in input and output pixels. */
     int32_t in_tile(int32_t s) const { return input == RAD_FILTER_INPUT_PRESCALED ? tile / s : tile; }
     int32_t out_tile(int32_t s) const { return in_tile(s) * s; }
@@ -68,7 +71,7 @@ void bicubic_resize_rgb(const float* src, int32_t sw, int32_t sh, float* dst, in
 /* ================================================================== the request */
 class FilterTicket {
 public:
-    /* driver side */
+    /* driver side: a mask comes back as a grey picture, its value in R, G and B */
     void progress(int64_t tiles_done, int64_t tiles_total);
     void set_picture(mm::FrameRGBA&& pic);
     void finish(int status, const std::string& why = std::string());

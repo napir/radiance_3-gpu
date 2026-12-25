@@ -532,7 +532,7 @@ void moe_rank(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, Ra
 }  // namespace
 
 TEST(ggml_wmma_device_rows_match_the_dequant_and_keep_their_bits) {
-    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     KernelPlugin lib;
     lib.open_named_or_throw("libr4d", false);
     auto* g256 = lib.row_or_throw("gemm_nt_ggml_qk256_gemv");
@@ -569,7 +569,7 @@ TEST(ggml_wmma_device_rows_match_the_dequant_and_keep_their_bits) {
  * DeepSeek-V4.1-Flash's routed projections, gate_up (160 units a row) and down (72), and a short
  * row. */
 TEST(ggml_iq3_xxs_device_rows_match_the_dequant_and_a_routed_row_is_the_gemm_s) {
-    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     KernelPlugin lib;
     lib.open_named_or_throw("libr4d", false);
     auto* g256 = lib.row_or_throw("gemm_nt_ggml_qk256_gemv");

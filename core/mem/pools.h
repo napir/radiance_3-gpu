@@ -145,7 +145,7 @@ public:
      *   - if a pool's backing allocation fails.
      */
     int configure(const Config& cfg, int64_t vram_capacity,
-                  MemAllocator* device = nullptr, MemAllocator* host = nullptr);
+                  MemAllocator* device = nullptr, MemAllocator* host = nullptr, int rank = 0);
 
     Pool& weights()     { return weights_; }
     Pool& kv()          { return kv_; }

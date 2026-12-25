@@ -34,7 +34,8 @@ namespace detail {
 enum { I_TOK, I_POS, I_ROPE, I_CU, I_MMROW, I_ENCPIX, I_ENCCRD, I_ENCCU, I_SRC, I_GROPE,
        I_SEG, I_SLOT, I_PX, I_MASK, I_SIG, I_SIGN, I_CFG, I_PAIR, I_LANE, I_FLAGS, I_SEED,
        I_BT, I_USED, I_ROPEF, I_ICU, I_IROWS, I_MCU, I_VCU, I_MROWS, I_MSRC, I_MCCU, I_MROPE,
-       I_AUX, I_SIGP, I_TSTEP, I_SAMP, I_STEPI, I_SIZE, I_REF_BIAS, I_MODE_SIGMA, I_REG_N };
+       I_AUX, I_SIGP, I_TSTEP, I_SAMP, I_STEPI, I_SIZE, I_REF_BIAS, I_MODE_SIGMA, I_SIGP2,
+       I_REG_N };
 
 struct ImageCond {
     Layout   lay;
@@ -132,7 +133,8 @@ private:
            R_MCCU = detail::I_MCCU, R_MROPE = detail::I_MROPE, R_AUX = detail::I_AUX,
            R_SIGP = detail::I_SIGP, R_TSTEP = detail::I_TSTEP, R_SAMP = detail::I_SAMP,
            R_STEPI = detail::I_STEPI, R_SIZE = detail::I_SIZE, R_REF_BIAS = detail::I_REF_BIAS,
-           R_MODE_SIGMA = detail::I_MODE_SIGMA, R_N = detail::I_REG_N };
+           R_MODE_SIGMA = detail::I_MODE_SIGMA, R_SIGP2 = detail::I_SIGP2,
+           R_N = detail::I_REG_N };
 
     void fini_extra();
     void on_next_reset() { dec_bytes_ = 0; }

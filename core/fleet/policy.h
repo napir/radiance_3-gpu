@@ -70,8 +70,9 @@ bool plan_room(const std::vector<CardRoom>& cards, const std::vector<Resident>& 
                std::string* why, const std::map<int, int64_t>* need_on = nullptr);
 
 /* The claim a model gets in a fleet of several (§6.3): its need plus what its flex floor asks for,
- * never above what it can use. `kv_min_tokens` and `experts_min_mib` are the YAML flex floors
- * (-1 unset). The cache's cost of T tokens is kv_fixed + (kv_ceiling - kv_fixed) * T / max_tokens. */
+ * never above what it can use. Fleet::grant raises it toward `want` for a model no other model
+ * can be beside. `kv_min_tokens` and `experts_min_mib` are the YAML flex floors (-1 unset). The
+ * cache's cost of T tokens is kv_fixed + (kv_ceiling - kv_fixed) * T / max_tokens. */
 int64_t flex_claim(int64_t need, int64_t want, int64_t kv_fixed, int64_t kv_ceiling,
                    int64_t kv_one, int64_t max_tokens, int64_t experts, int64_t expert_floor,
                    int64_t kv_min_tokens, int64_t experts_min_mib);

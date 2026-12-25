@@ -48,6 +48,18 @@ endif()
 set(R3D_UNITS
   # RDNA3-specific rmsnorm_quant_fp8 (wave32 e4m3x2_pack).
   "r3d_model_bf16|"
+  # NemoChonk-Nano's (mistrallarge5) elementwise ops: the clamped relu^2 between its expert GEMMs
+  # and the wide residual's read and write ports (the gfx11 copy of libr4d's).
+  "r3d_nemochonk_elem_bf16|"
+  # NemoChonk's sparse attention quantisers: the indexer's power-of-two E4M3 rows and the
+  # 528-byte FP8 KV row, through the software E4M3 encoder.
+  "r3d_quant_pow2_e4m3|"
+  # NemoChonk's sparse MQA core at head_dim 256 (libr4d's kernel in the gfx11 WMMA layout).
+  "r3d_attn_mqa_sparse_h256|"
+  # NemoChonk's gated DeltaProduct: gdp_update and gdp_chunk (libr4d's kernels, gfx11 layout).
+  "r3d_gdp|"
+  # dsa_token_score below 16 heads (NemoChonk's indexer has 4).
+  "r3d_dsa_token_score_lanes|"
   # qk_norm_rope on a per-head grid: one block a (token, head), libgeneric's neox body.
   "r3d_qk_norm_rope|"
   # A weight's leading bytes read into the on-die cache beside a collective; writes nothing.
@@ -65,6 +77,8 @@ set(R3D_UNITS
   "r3d_vocab_bf16|"
   # The vocabulary projection over an int8 head whose rows carry their own bf16 scales.
   "r3d_logits_gemm_i8|"
+  # The vocabulary projection at M <= 16 (the verify step): a wave a weight row, activations in LDS.
+  "r3d_logits_verify_bf16|"
   # The tiled GEMM on the wave-matrix: the compute-dual of the ALU fdot2 tile above.
   "r3d_vocab_bf16_wmma|"
   # The quantised GEMM at prefill heights.
@@ -73,12 +87,16 @@ set(R3D_UNITS
   # per 32 of K, the block's partials scaled at the block boundary.
   "r3d_gemm_mxfp4a8|"
   "r3d_gemm_inta8|"
+  "r3d_gemm_w4a8_skinny|"
   # The wave-matrix arm of the w8a8 grid: V_WMMA_I32_16X16X16_IU8 chains an exact i32 group
   # sub-sum, the group term the reference's. The `impl` point of the dot2 arm's row.
   "r3d_gemm_inta8_wmma|"
   # The w8a8 wave-matrix arm at prefill heights (17 <= M <= 127): two 16-row tiles a wave, the
   # weight column reused over the tiles, the group term the reference.
   "r3d_gemm_w8a8_nt_m64|"
+  # libhalo's wa8 tiled family: the w4a8 prefill and w8a8 large-M forms over one templated
+  # kernel, the rows' tile axis naming the compiled arms.
+  "r3dh_gemm_wa8_tiled|"
   # The int8 trunk GEMM (i8a8, i8a8h): the same wave-matrix walk over row-major codes, the
   # activation's scale per (row, group) and a bf16 weight scale, at every M.
   "r3d_gemm_i8a8|"
@@ -93,11 +111,60 @@ set(R3D_UNITS
   # libhalo's windowed paged attention (scalar split-KV and wave-matrix), head_dim 256 / gqa 2 and
   # 512 / gqa 8, bf16 and int8 caches.
   "r3dh_attn_window|"
+  # libhalo's relative-position attention (attn_paged_rel): split-KV decode, packed WMMA verify,
+  # WMMA prefill and the generic fallback, head_dim 128 at gqa 1..8, bf16 and int8 caches.
+  "r3dh_attn_rel|"
+  # libhalo's video sparse attention (halo_vsa.hip): vsa_select's tile selection and attn_vsa's
+  # block-sparse attention, head_dim 128 at 4x4x4 tiles, bf16 with the int8 Q.K and fp8 P.V forms.
+  "r3dh_vsa|"
+  # libr4d's ERNIE-5.5 HCA & VHA (r4d_hca.hip): the scalar kernels of the value-head postmix
+  # (flat and split forms) and the HCA compressor and latent MQA; the gfx12 WMMA fast paths are
+  # not portable to the RDNA3 wave-matrix layout and are left to libr4d (see the unit's header).
+  "r3dh_hca|"
+  # libhalo's Nemotron embedder attention (halo_nemotron_bf16.hip): the three-pass eager
+  # whole-segment attention at head_dim 64 and 128, pitched active rows.
+  "r3dh_nemotron|"
+  # libhalo's SAM tower attention (halo_sam_attn_bf16.hip): windowed tiles with a decomposed
+  # relative-position term, head_dim 64, SIMT and WMMA paths.
+  "r3dh_sam_attn|"
+  # libr4d's UMT5 signed relative-position attention (r4d_attn_dense_bf16.hip's UMT5 section):
+  # pure scalar, head_dim 64, up to 512 tokens a sequence.
+  "r3dh_attn_umt5|"
+  # libr4d's Inkling 2 block-attention residuals (r4d_inkling.hip's attn_res_mix3/4 section):
+  # three- and four-query mixes sharing states and cur reads, pure scalar.
+  "r3dh_attn_res_mix|"
+  # libhalo's wide-head dense kernel (halo_attn_gen.hip) at head_dim 640 and 1024: libr4d's
+  # attn_dense_h640/h1024 rows' gfx11 instantiation (the kernel is HD-generic, the LDS fixed).
+  "r3dh_attn_wide|"
   # Absorbed MLA: the per-head projections (absorb/expand through the shared latent weight).
   "r3d_mla_project|"
   # Dense causal latent attention over a paged [latent | rope] cache: a wave a (row, head), the
   # score one wave sum, split history with an f32 partial merge, the optional head gate.
   "r3d_mla_attn_paged|"
+  # Inkling 2's drafter-side fusions (libr4d's r4d_inkling.hip): loop_ctl, loop_ctl_blend,
+  # plane_copy, kv_clip_norm_store (bf16 and int8 caches) and qr_l2_clip.
+  "r3d_inkling|"
+  # Absorbed MLA over the shared latent cache (libr4d's vectorised wave kernel): the wave, matrix
+  # and rows forms over a bf16 or an E4M3 cache.
+  "r3d_mla|"
+  # The Lightning Indexer's block score (libr4d's r4d_dsa.hip): the FP8 dots vectorised f32,
+  # gfx11 having no fp8 matrix unit.
+  "r3d_dsa|"
+  # ERNIE-5.5 D-layer's token-level indexer and sparse absorbed MLA (libr4d's r4d_ernie_dsa.hip):
+  # index store, token score (vectorised), the radix token select, and the sparse wave kernels.
+  "r3d_ernie_dsa|"
+  # DeepSeek-V4.1's DSpark Markov walk (libr4d's r4d_ds41_walk.hip): one step on a rank's
+  # vocabulary shard, the fma chain and the u64 key libr4d's own.
+  "r3d_ds41_walk|"
+  # DeepSeek-V4.1's elem ops (libr4d's r4d_ds41_elem.hip): token_map, ds41_rope_rows, softmax_pool,
+  # entry_store, embed_lookup_planes, ds41_vit_rope2d, ds41_pack3x3 and ds41_span_rows.
+  "r3d_ds41_elem|"
+  # The mHC family (libr4d's r4d_ds41_elem.hip): the projection with its gates and Sinkhorn
+  # mixing, the collapse, and the two fused collapse+norm chains.
+  "r3d_mhc|"
+  # DeepSeek-V4.1's sparse indexer (libr4d's r4d_ds41_sparse.hip): index score, the two-level
+  # candidates pass and the exact radix top-k; the scalar kernel serves every height.
+  "r3d_ds41_sparse|"
   # The sampler's spine: the row's top-R in one scan, and the stages that turn the candidate plane
   # the top-R produces into one token -- argmax, temp, top-k, the draw, and the four narrowings.
   # Activation quantisation: per-(row, group) symmetric E4M3 and int8, the gated form that
@@ -118,10 +185,12 @@ set(R3D_UNITS
   "r3d_gemm_wa16_nt_m64|"
   "r3dh_gdn_recurrent_update|"
   "r3dh_gemm_i8a8|"
+  "r3dh_gemm_bf16x12_nt_m64|"
   "r3dh_gemm_w2a8_nt|"
   "r3dh_hc_bf16|"
   "r3dh_hc_read|"
   "r3dh_logits_gemm_bf16|"
+  "r3dh_scale_rows|"
   "r3d_gdn_conv_recurrent_update_had|"
   # The conv+recurrent fold over a tree verify (libr4d's TREE kernel): anchor form, the state in
   # registers stays the anchor and each row is computed from it in low-rank form.
@@ -155,6 +224,11 @@ set(R3D_UNITS
   # The same shape over a block-scaled fp8 weight, decoded to f16 exactly (E4M3's four exponent bits
   # and three mantissa bits are a subset of f16's), and over int8 codes.
   "r3d_gemm_fp8a16_nt_m1|"
+  # DeepSeek-V4.1's elem ops, worker G-tail's ledger (libr4d's r4d_ds41_elem.hip): Engram's
+  # normalised-dot gated write. A distinct file from port2/h-mla-ds41's r3d_ds41_elem.hip (worker
+  # H's eight other bodies) so the two branches merge additively -- the naming decision is in the
+  # unit's header. Batches D2/D3 add the six roundtrip bodies and the two router bodies here.
+  "r3d_ds41_elem_g|"
   # A row in r3d_rows.cpp must name an entry point defined by one of these units: an undefined
   # symbol makes the whole plugin fail to load.
 )
@@ -212,7 +286,7 @@ list(APPEND R3D_SRC
 # host C++ that includes neither r3d.h nor hip_runtime.h, so the tables compile and can be inspected
 # without ROCm. On every gfx11 target the dense and routed IQR rows add their reversible host weight
 # layouts.
-set(R3D_DECLARATION r3d_rows.cpp r3d_shapes.cpp r3d_fuse.cpp
+set(R3D_DECLARATION r3d_rows.cpp r3d_shapes.cpp r3d_fuse.cpp r3dh_bf16x12_layout.cpp
                     ${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_layout.cpp
                     ${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_fp8_layout.cpp)
 list(APPEND R3D_SRC ${CMAKE_CURRENT_SOURCE_DIR}/r3d_gemm_iqr.hip)
@@ -221,6 +295,15 @@ list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_moe_gemm_iqr.hip")
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_gemm_iqr.hip")
 list(APPEND R3D_DECLARATION r3d_iqr_layout.cpp r3dh_moe_iqr_layout.cpp r3dh_iqr_layout.cpp)
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_logits_vocab.hip")
+
+# libr3d's own host SIMD implementation for the IQR relayout's trellis transpose, compiled for
+# each CPU instruction level and dispatched at runtime.
+include(${CMAKE_CURRENT_LIST_DIR}/../cmake/RadSimdLevels.cmake)
+rad_simd_level_objects(r3dh_hsimd_libr3d
+                       ${CMAKE_CURRENT_SOURCE_DIR}/r3dh_hsimd_kernels.cpp
+                       R3DH_HSIMD_OBJS DEFINE R3DH_HSIMD_LEVEL
+                       INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
+list(APPEND R3D_DECLARATION r3dh_hsimd.cpp ${R3DH_HSIMD_OBJS})
 
 rad_add_plugin(libr3d kernels
   SOURCES     ${R3D_DECLARATION}

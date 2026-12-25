@@ -22,10 +22,12 @@
 #include "decision_e2e.h"
 #include "tiny_golden.h"
 #include "lfm3_golden.h"
+#include "quokka_golden.h"
 
 #include "mm/media.h"
 #include "server/oai.h"
 #include "format/radfile.h"
+#include "../arch/common/rad_row_reservoir.h"
 
 #include <sys/stat.h>
 
@@ -66,13 +68,13 @@ std::vector<std::string> engine_env(const std::vector<std::string>& more = {}) {
 
 /* The shape the preemption cases run in: four sequences of at most 512 tokens, 256 a step. Their
  * small KV pool comes from a small device, whose size small_device() finds. --prefill-interleave 0
- * pins the schedule these cases are sized for: the bring-up default auto:1 follows measured step
+ * pins the schedule these cases are sized for: the bring-up default auto:0.25 follows measured step
  * times, so on a loaded host the four sequences may never overlap enough to preempt. The room
  * gate is off: it admits a prompt only when the whole of it fits, which is what keeps a serving
  * pool from preempting, and these cases exercise the preemption. */
 std::vector<std::string> small_pool_args() {
     return { "--max-num-seqs", "4", "--max-num-batched-tokens", "256", "--max-model-len", "512",
-             "--prefill-interleave", "0", "--prefill-room-gate", "off" };
+             "--prefill-interleave", "0" };
 }
 std::vector<std::string> device_env(int device_mib) {
     return { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(device_mib) };
@@ -176,6 +178,8 @@ struct World {
      * model accepts some drafts and rejects others, where the default checkpoint's text repeats
      * none and nothing is drafted. */
     std::string qwen35_spec;
+    /* qwen35 in Matilda Quokka 1's form (a relay after layer 1), and its plain container. */
+    std::string quokka, quokka_rad;
     /* Qwen3-ASR: an audio tower over a Qwen3 decoder, served from the checkpoint. */
     std::string qwen3asr;
     /* The 31B's shape at toy sizes (five sliding layers and a global one, a 64-token window) with
@@ -209,6 +213,8 @@ struct World {
         qwen35_kv = dir / "qwen35_kv";
         gemma4_kv = dir / "gemma4_kv";
         qwen35_spec = dir / "qwen35_spec";
+        quokka = dir / "quokka";
+        quokka_rad = dir / "quokka.rad";
         qwen3asr = dir / "qwen3asr";
         g31 = dir / "g31";
         g31_draft = dir / "g31_draft";
@@ -216,12 +222,15 @@ struct World {
         g31w = dir / "g31w";
         g31w_df2 = dir / "g31w_df2.rad";
         for (const std::string* d : { &qwen35, &lfm2, &lfm3, &gemma4, &llama, &qwen35_kv, &gemma4_kv,
-                                      &qwen35_spec, &qwen3asr, &llama_int4, &g31, &g31_draft, &g31w })
+                                      &qwen35_spec, &qwen3asr, &llama_int4, &g31, &g31_draft, &g31w,
+                                      &quokka })
             if (mkdir(d->c_str(), 0755) != 0) return;
         tiny::Qwen35 qkv;
         qkv.head_dim = 128;
         tiny::Qwen35 qspec;
         qspec.branch = 0.33f;
+        tiny::Qwen35 qk;
+        qk.relay_after = 1;
         tiny::Gemma4 gkv;
         gkv.kv_heads = 4;
         gkv.head_dim = 64;
@@ -243,6 +252,7 @@ struct World {
             !tiny::write_gemma4(gemma4, {}) || !tiny::write_llama(llama, {}) ||
             !tiny::write_qwen35(qwen35_kv, qkv) || !tiny::write_gemma4(gemma4_kv, gkv) ||
             !tiny::write_qwen35(qwen35_spec, qspec) || !tiny::write_qwen3asr(qwen3asr, {}) ||
+            !tiny::write_qwen35(quokka, qk) ||
             !tiny::write_text(dir / "llama.recipe", tiny::kLlamaI8Recipe) ||
             !tiny::write_text(dir / "llama_i8head.recipe",
                               std::string(tiny::kLlamaI8Recipe) + tiny::kLlamaI8HeadRule) ||
@@ -279,6 +289,12 @@ struct World {
                 fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, tail(convert_log).c_str());
                 return;
             }
+        }
+        if (const int st = tiny::run({ RAD_E2E_CONVERT, quokka, "-o", quokka_rad }, engine_env(),
+                                     &convert_log);
+            st != 0) {
+            fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, tail(convert_log).c_str());
+            return;
         }
         std::string recipes = __FILE__;
         recipes = recipes.substr(0, recipes.find_last_of('/')) + "/../data/recipes/";
@@ -1170,6 +1186,9 @@ TEST(lfm3_iq8r_container_tracks_the_bf16_one) {
     std::string blog, qlog;
     REQUIRE_EQ(convert(d / "bf16.rad", false, &blog), 0);
     REQUIRE_EQ(convert(d / "iq8r.rad", true, &qlog), 0);
+    /* LFM3 ties its head: the bf16 container holds the table once and both entries name it, so
+     * what is served below reads the head through the embedding's bytes. */
+    CHECK(blog.find("I shared   1 weight(s) name another's planes") != std::string::npos);
     /* 2 conv layers x 4 linears and 2 attention layers x 6; the gate is not among them */
     CHECK(qlog.find("20 quantised by the recipe") != std::string::npos);
 
@@ -1203,6 +1222,239 @@ TEST(lfm3_iq8r_container_tracks_the_bf16_one) {
     CHECK(worst < 0.5);
 }
 
+/* ------------------------------------------------------------------ runtime LoRA, rotated int8 */
+
+namespace {
+
+/* Text models whose linears are rotated int8 (gemm_nt_q at i8a8h over fwht128 codes, fed
+ * had_quant_act_i8g's or a fused _had_quant_i8g producer's codes) carry a runtime adapter on those
+ * GEMMs themselves, A rotated into the codes' basis when the slot is packed (core/lora/lora.cpp,
+ * accepts_fwht128_input). Here a tiny LLaMA (llama_fp8 over tiny::kLlamaI8Recipe) whose adapter
+ * targets all seven projections, three of them fused (attn_qkv) and two (ffn_gate_up), so module
+ * rows map onto column ranges of one GEMM.
+ *
+ * At one rank only: the host backend has no kernel for llama_fp8's all-reduce norm, and none for
+ * qwen35_w8a8's fused ops (gemm_nt_q_multi, the _had_quant_i8g norms, the head-128 delta net), so
+ * a rotated Qwen3.5 does not run here. The column slices at two and three ranks are lora_test's
+ * (a_rotated_site_column_slice_must_align_to_the_hadamard_blocks, text_rotated_slices_and_spans_
+ * must_start_on_a_hadamard_block); qwen35 and qwen4exp's sites over their real recipes are
+ * declare_matrix_test's (declare_matrix_runtime_lora_on_rotated_int8_trunks).
+ *
+ * `merged` is each checkpoint with B A folded in, served bf16 as the reference and converted with
+ * the same recipe as the control: what rounding the weights to int8 costs with the delta inside
+ * them. */
+struct RotatedLoraModel {
+    std::string name, ckpt, adapter, merged, base_i8, merged_i8;
+    std::vector<int> ranks;
+    bool ok = false;
+};
+
+bool make_rotated_lora_model(RotatedLoraModel* m, const std::string& dir, const std::string& recipe,
+                             const std::vector<std::string>& targets,
+                             const std::function<bool(const std::string&)>& write) {
+    m->ckpt = dir + "/ckpt";
+    m->adapter = dir + "/adapter";
+    m->merged = dir + "/merged";
+    m->base_i8 = dir + "/base_i8.rad";
+    m->merged_i8 = dir + "/merged_i8.rad";
+    const std::string rp = dir + "/i8.recipe";
+    if (mkdir(dir.c_str(), 0755) != 0 || mkdir(m->ckpt.c_str(), 0755) != 0 || !write(m->ckpt) ||
+        !tiny::write_text(rp, recipe) ||
+        !tiny::write_lora(m->adapter, m->ckpt, targets, 8, 16.0, 23, 0.25f, m->merged))
+        return false;
+    for (const auto& [from, to] : { std::make_pair(m->ckpt, m->base_i8),
+                                    std::make_pair(m->merged, m->merged_i8) }) {
+        std::string log;
+        const int st = tiny::run({ RAD_E2E_CONVERT, from, "-o", to, "--recipe", rp }, engine_env(),
+                                 &log);
+        if (st != 0) {
+            fprintf(stderr, "    %s: rad-convert %s exited %d:\n%s\n", m->name.c_str(),
+                    from.c_str(), st, tail(log).c_str());
+            return false;
+        }
+    }
+    return m->ok = true;
+}
+
+struct RotatedLoraWorld {
+    tiny::TempDir dir{ "e2e_rot_lora" };
+    RotatedLoraModel llama;
+    RotatedLoraWorld() {
+        if (!dir.ok() || !world().ok) return;
+        llama.name = "llama_fp8";
+        llama.ranks = { 1 };
+        make_rotated_lora_model(&llama, dir / "llama", tiny::kLlamaI8Recipe,
+                                { "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj",
+                                  "down_proj" },
+                                [](const std::string& d) {
+                                    tiny::Llama s;
+                                    s.hidden = 256; s.heads = 4; s.kv_heads = 2;
+                                    s.head_dim = 64; s.ffn = 512;
+                                    return tiny::write_llama(d, s);
+                                });
+    }
+};
+RotatedLoraWorld& rotated_lora_world() {
+    static RotatedLoraWorld l;
+    return l;
+}
+
+std::vector<std::string> tp_env(int ranks, std::vector<std::string>* args) {
+    if (ranks <= 1) return {};
+    args->insert(args->end(), { "--tp", std::to_string(ranks) });
+    return { "RADIANCE_HOST_DEVICES=" + std::to_string(ranks) };
+}
+
+/* KL mode's report of `model` against `ref`, or null if the run failed. */
+json kld_report(const std::string& model, const std::string& ref, std::vector<std::string> args,
+                int ranks) {
+    tiny::TempDir o("e2e_rot_lora_kld");
+    std::vector<std::string> a = { "--kld-ref", ref, "--kld-out", o / "kld.json",
+                                   "--max-num-batched-tokens", "512", "--max-num-seqs", "1" };
+    a.insert(a.end(), args.begin(), args.end());
+    const std::vector<std::string> env = tp_env(ranks, &a);
+    const Ran r = radiance(model, a, env);
+    if (r.status != 0) {
+        fprintf(stderr, "    child exited %d:\n%s\n", r.status, tail(r.log).c_str());
+        return json();
+    }
+    return json::parse(tiny::read_text(o / "kld.json"), nullptr, false);
+}
+
+double mean_kl(const json& rep) {
+    return rep.is_object() && rep.contains("all") ? rep["all"]["kld"]["mean"].get<double>() : -1;
+}
+
+}  /* namespace */
+
+/* Against the merged checkpoint served bf16, the rotated int8 container with the adapter at
+ * runtime lands where the same container converted from the merged checkpoint lands: what is left
+ * is the weights' int8 rounding, which both pay. The base container is far outside that, so a
+ * delta that went missing, or one computed in the wrong basis (A not rotated, so the shrink reads
+ * H x against A), fails here. At every world size the model runs at on the host (`ranks`). */
+TEST(rotated_text_lora_scores_as_the_merged_checkpoint_does) {
+    RotatedLoraWorld& W = rotated_lora_world();
+    for (RotatedLoraModel* m : { &W.llama }) {
+        REQUIRE(m->ok);
+        tiny::TempDir d("e2e_rot_lora_ref");
+        const std::string ref = d / "merged";
+        const Ran r = radiance(m->merged, { "--kld-record", ref, "--kld-corpus",
+                                            world().corpus_short, "--max-num-batched-tokens",
+                                            "512", "--max-num-seqs", "1" });
+        REQUIRE_RAN(r);
+        const double control = mean_kl(kld_report(m->merged_i8, ref, {}, 1));
+        const double base = mean_kl(kld_report(m->base_i8, ref, {}, 1));
+        fprintf(stderr, "    %s: merged int8 container mean KL %.3g; base int8 container %.3g\n",
+                m->name.c_str(), control, base);
+        REQUIRE(control >= 0);
+        CHECK(base > 20 * control);
+        for (int ranks : m->ranks) {
+            const json rep = kld_report(m->base_i8, ref,
+                                        { "--lora", "ad=" + m->adapter, "--kld-lora", "ad" }, ranks);
+            const double kl = mean_kl(rep);
+            fprintf(stderr, "    %s: runtime adapter at %d rank(s): mean KL %.3g, top-1 %.4f\n",
+                    m->name.c_str(), ranks, kl,
+                    rep.is_object() && rep.contains("all")
+                        ? rep["all"]["top1_agreement"].get<double>() : -1.0);
+            CHECK(kl >= 0);
+            CHECK(kl < 2 * control + 1e-4);
+        }
+    }
+}
+
+/* Base rows are exact: a container with the adapter loaded serves base rows byte for byte as one
+ * without it. Mixed steps are exact: four documents, one through the adapter, batched four at a
+ * time in steps of 512 tokens (the corpus is 760, so a step holds rows of several documents) give
+ * every document the rows of the run that served all documents its way, at every world size in
+ * `ranks`. Then decode, through the server, at one rank: a greedy base reply is the same token
+ * for token with and without the adapter loaded, and a base and an adapter reply decoded side by
+ * side are each the reply decoded alone, while the adapter's differs from the base's. */
+TEST(rotated_text_lora_base_rows_mixed_steps_and_decode_are_exact) {
+    RotatedLoraWorld& W = rotated_lora_world();
+    for (RotatedLoraModel* m : { &W.llama }) {
+        REQUIRE(m->ok);
+        const std::string lora = "ad=" + m->adapter;
+        for (int ranks : m->ranks) {
+            tiny::TempDir d("e2e_rot_lora_mix");
+            auto record = [&](const char* name, const std::vector<std::string>& args) {
+                std::vector<std::string> a = { "--kld-record", d / name, "--kld-corpus",
+                                               world().corpus_short, "--max-num-batched-tokens",
+                                               "512", "--max-num-seqs", "4" };
+                a.insert(a.end(), args.begin(), args.end());
+                const std::vector<std::string> env = tp_env(ranks, &a);
+                const Ran r = radiance(m->base_i8, a, env);
+                if (r.status != 0) fprintf(stderr, "    %s %s at %d rank(s) exited %d:\n%s\n",
+                                           m->name.c_str(), name, ranks, r.status,
+                                           tail(r.log).c_str());
+                return r.status == 0;
+            };
+            REQUIRE(record("off", {}));
+            REQUIRE(record("base", { "--lora", lora }));
+            REQUIRE(record("adapter", { "--lora", lora, "--kld-lora", "ad" }));
+            REQUIRE(record("mixed", { "--lora", lora, "--kld-lora", "ad", "--kld-lora-sources",
+                                      "d1" }));
+            std::string why;
+            const bool base_exact = same_recording(d / "off", d / "base", &why);
+            if (!base_exact) fprintf(stderr, "    %s at %d rank(s), base with the adapter loaded: "
+                                     "%s\n", m->name.c_str(), ranks, why.c_str());
+            CHECK(base_exact);
+            CHECK(!same_recording(d / "off", d / "adapter", &why));
+            const bool mixed_exact = spliced_recording_matches(d / "mixed", d / "adapter",
+                                                               d / "off", "d1", &why);
+            if (!mixed_exact) fprintf(stderr, "    %s at %d rank(s), mixed steps: %s\n",
+                                      m->name.c_str(), ranks, why.c_str());
+            CHECK(mixed_exact);
+        }
+
+        const std::vector<std::string> plain = { "--num-speculative-tokens", "0",
+                                                 "--no-prefix-cache", "--served-model-name", "m",
+                                                 "--max-num-seqs", "2" };
+        const std::vector<int32_t> prompt = prompt_ids(31, 24);
+        auto ask = [&](int port, const char* model) {
+            json req = completion(prompt, 48);
+            req["model"] = model;
+            int status = 0;
+            const json r = post(port, "/completion", req, &status);
+            if (status != 200) fprintf(stderr, "    %s: status %d: %s\n", model, status,
+                                       r.dump().c_str());
+            return tokens_of(r);
+        };
+        Server off;
+        REQUIRE(off.start(m->base_i8, plain));
+        const std::vector<int32_t> base_off = ask(off.port, "m");
+        CHECK_EQ(off.stop(), 0);
+        std::vector<std::string> with = plain;
+        with.insert(with.end(), { "--lora", lora });
+        Server on;
+        REQUIRE(on.start(m->base_i8, with));
+        const std::vector<int32_t> base_on = ask(on.port, "m");
+        const std::vector<int32_t> ad_alone = ask(on.port, "m:ad");
+        /* Side by side: the two requests are sent together, so they usually decode in shared steps,
+         * but nothing here forces a shared step (thread timing decides). The proof that base and
+         * adapter rows in one step are exact is the KL mixed-step check above; this one adds the
+         * server's decode path. */
+        std::vector<int32_t> base_side, ad_side;
+        {
+            std::thread t([&] { ad_side = ask(on.port, "m:ad"); });
+            base_side = ask(on.port, "m");
+            t.join();
+        }
+        CHECK_EQ(on.stop(), 0);
+        CHECK_EQ(base_off.size(), (size_t)48);
+        if (base_on != base_off || base_side != base_off)
+            fprintf(stderr, "    %s base off  %s\n    %s base on   %s\n    %s base side %s\n",
+                    m->name.c_str(), show(base_off).c_str(), m->name.c_str(),
+                    show(base_on).c_str(), m->name.c_str(), show(base_side).c_str());
+        CHECK(base_on == base_off);
+        CHECK(base_side == base_off);
+        if (ad_side != ad_alone)
+            fprintf(stderr, "    %s adapter alone %s\n    %s side by side  %s\n", m->name.c_str(),
+                    show(ad_alone).c_str(), m->name.c_str(), show(ad_side).c_str());
+        CHECK(ad_side == ad_alone);
+        CHECK(ad_alone.size() == (size_t)48 && ad_alone != base_off);
+    }
+}
+
 /* ================================================================== against transformers */
 
 /* Each family's forward pass against transformers' own, run in float32 over the same weights
@@ -1210,7 +1462,9 @@ TEST(lfm3_iq8r_container_tracks_the_bf16_one) {
  * (1 + w) norms, the gated and partial-rotary attention, LFM2's convolutions, Gemma 4's sliding and
  * K-equals-V global layers, soft cap and layer scalars; LFM3 against LiquidAI's own modelling code
  * (tests/lfm3_golden.h, from tests/gen/mklfm3golden.py), for its sandwich norms, head gates, partial
- * rotary and sliding window. bf16 activations put this engine within
+ * rotary and sliding window; Matilda Quokka 1 against Maincode's modelling code
+ * (tests/quokka_golden.h, from tests/gen/mkquokkagolden.py), from its checkpoint and from its
+ * container, for its relay. bf16 activations put this engine within
  * about 0.08 of transformers' log-probabilities; a wrong rotary width, window or epsilon moves
  * them by 0.5 or more and changes the top token at a tenth of the positions. So at every position
  * the top token must agree, unless transformers' own top two are within the bound, and the
@@ -1223,25 +1477,31 @@ TEST(each_family_computes_what_transformers_computes) {
     REQUIRE(w.ok);
     tiny::TempDir d("e2e_gold");
     REQUIRE(World::write_corpus(d / "corpus.jsonl", { kTinyGoldPrompt }));
-    std::vector<const TinyGold*> golds;
-    for (const TinyGold& g : kTinyGold) golds.push_back(&g);
-    golds.push_back(&kLfm3Gold);
-    for (const TinyGold* gp : golds) {
+    /* Each golden and what serves it: the family's checkpoint, or (named) its container. */
+    std::vector<std::pair<const TinyGold*, std::string>> golds;
+    for (const TinyGold& g : kTinyGold) golds.push_back({ &g, "" });
+    golds.push_back({ &kLfm3Gold, "" });
+    golds.push_back({ &kQuokkaGold, "" });
+    golds.push_back({ &kQuokkaGold, w.quokka_rad });
+    for (const auto& [gp, served] : golds) {
         const TinyGold& g = *gp;
         const std::string family = g.family;
         const std::string model = family == "qwen35" ? w.qwen35
                                 : family == "lfm2"   ? w.lfm2
                                 : family == "lfm3"   ? w.lfm3
+                                : family == "quokka" ? w.quokka
                                                      : w.gemma4;
         const uint64_t h = fnv1a(tiny::read_text(model + "/model.safetensors"));
         if (h != g.weights_fnv)
             fprintf(stderr, "    %s: the checkpoint is not the one the golden was made from; "
                             "regenerate tests/%s\n",
-                    g.family, family == "lfm3" ? "lfm3_golden.h with tests/gen/mklfm3golden.py"
-                                               : "tiny_golden.h with tests/gen/mktinygolden.py");
+                    g.family, family == "lfm3"     ? "lfm3_golden.h with tests/gen/mklfm3golden.py"
+                              : family == "quokka" ? "quokka_golden.h with tests/gen/mkquokkagolden.py"
+                                                   : "tiny_golden.h with tests/gen/mktinygolden.py");
         REQUIRE_EQ(h, g.weights_fnv);
-        const std::string out = d / family;
-        Ran r = radiance(model, { "--kld-record", out, "--kld-corpus", d / "corpus.jsonl" });
+        const std::string out = d / (served.empty() ? family : family + "_rad");
+        Ran r = radiance(served.empty() ? model : served,
+                         { "--kld-record", out, "--kld-corpus", d / "corpus.jsonl" });
         REQUIRE_RAN(r);
         const std::string top = tiny::read_text(out + "/top.bin");
         struct Top { int32_t id; float lp; };
@@ -1425,6 +1685,8 @@ size_t check_recordings_ignore_the_fill(
         const std::string a = tiny::read_text(ones + "/" + name);
         const GramFile g = read(a);
         ++files;
+        /* RADIANCE_CALIB_ROWS is unset in these recordings: no row sample may appear */
+        CHECK(name.rfind("rows.", 0) != 0);
         if (g.values == 0) {
             ++bad;
             fprintf(stderr, "    %s is not a recording file\n", name.c_str());
@@ -1541,6 +1803,232 @@ TEST(gemma4_calibration_grams_do_not_depend_on_what_the_device_memory_held) {
                              [k](int64_t r) { return (size_t)(r * ((int64_t)k + 1)); });
         });
     CHECK_EQ(files, (size_t)(6 * s.layers));
+}
+
+/* ---- RADIANCE_CALIB_ROWS: the row sample beside the Grams (arch/common/rad_calib_rows.h) ----
+ *
+ * One file, RADROWS1: 64 bytes (k, rank, stored, seen, domain, dtype, seed), then `stored` rows. */
+struct RowsFile {
+    bool ok = false;
+    uint32_t k = 0, rank = 0, domain = 0, dtype = 0;
+    uint64_t stored = 0, seen = 0, seed = 0;
+    std::vector<float> v;     /* stored * k values (bf16 widened) */
+};
+
+RowsFile read_rows_file(const std::string& path) {
+    RowsFile f;
+    const std::string a = tiny::read_text(path);
+    if (a.size() < 64 || a.compare(0, 8, "RADROWS1") != 0) return f;
+    std::memcpy(&f.k, a.data() + 8, 4);
+    std::memcpy(&f.rank, a.data() + 12, 4);
+    std::memcpy(&f.stored, a.data() + 16, 8);
+    std::memcpy(&f.seen, a.data() + 24, 8);
+    std::memcpy(&f.domain, a.data() + 32, 4);
+    std::memcpy(&f.dtype, a.data() + 36, 4);
+    std::memcpy(&f.seed, a.data() + 40, 8);
+    const size_t es = f.dtype == 2 ? 4 : 2;
+    if (f.k == 0 || (f.dtype != 1 && f.dtype != 2) || a.size() != 64 + f.stored * f.k * es) return f;
+    f.v.resize((size_t)(f.stored * f.k));
+    for (size_t i = 0; i < f.v.size(); ++i) {
+        if (es == 4) {
+            std::memcpy(&f.v[i], a.data() + 64 + 4 * i, 4);
+        } else {
+            uint16_t b;
+            std::memcpy(&b, a.data() + 64 + 2 * i, 2);
+            const uint32_t u = (uint32_t)b << 16;
+            std::memcpy(&f.v[i], &u, 4);
+        }
+    }
+    f.ok = true;
+    return f;
+}
+
+/* The upper triangle of sum x x^T over a file's rows, packed row by row, in double. */
+std::vector<double> rows_gram_upper(const RowsFile& f) {
+    const size_t k = f.k;
+    std::vector<double> g(k * (k + 1) / 2, 0.0);
+    for (uint64_t r = 0; r < f.stored; ++r) {
+        const float* x = &f.v[(size_t)(r * k)];
+        size_t o = 0;
+        for (size_t i = 0; i < k; ++i)
+            for (size_t j = i; j < k; ++j) g[o++] += (double)x[i] * (double)x[j];
+    }
+    return g;
+}
+
+/* The sum of squares of the f32 at `at` (n of them) and of their difference from `g`. */
+double rel_frobenius(const std::string& bytes, size_t at, const std::vector<double>& g, double scale) {
+    double num = 0, den = 0;
+    for (size_t i = 0; i < g.size(); ++i) {
+        float h;
+        std::memcpy(&h, bytes.data() + at + 4 * i, 4);
+        const double d = (double)h - g[i] * scale;
+        num += d * d;
+        den += (double)h * (double)h;
+    }
+    return std::sqrt(num / den);
+}
+
+/* Which row of a stream of `seen` rows ends in each of `cap` slots (the reservoir's own rule). */
+std::vector<int64_t> final_owner(int64_t seen, int64_t cap, uint64_t seed) {
+    rad::arch::RowReservoir r;
+    r.init(1, cap, rad::arch::RAD_ROWS_F32, seed);
+    std::vector<int64_t> owner((size_t)std::min(seen, cap), -1);
+    for (int64_t i = 0; i < seen; ++i) {
+        const int64_t s = r.slot_of(i);
+        if (s >= 0) owner[(size_t)s] = i;
+    }
+    return owner;
+}
+
+/* --calib-dir over a bf16 Qwen3.5 at --tp 2 (rad_calib_full.h): with a reservoir larger than the
+ * corpus the rows file holds every row of the input in order, and its Gram is the Hessian file's;
+ * with a smaller one the file holds exactly the rows the reservoir's rule names (checked against
+ * the whole sample, row by row), a seed repeats it and another seed changes it, and its Gram
+ * scaled by seen / stored lands within sampling error of the Hessian. */
+TEST(qwen35_calibration_rows_match_the_hessians_and_the_reservoir_rule) {
+    REQUIRE(world().ok);
+    World& w = world();
+    const tiny::Qwen35 s;
+    tiny::TempDir d("e2e_calibrows");
+    auto record = [&](const std::string& name, const char* cap, const char* seed) -> std::string {
+        const std::string dir = d / name;
+        CHECK_EQ(::mkdir(dir.c_str(), 0755), 0);
+        const Ran r = radiance(w.qwen35, { "--tp", "2", "--calib-corpus", w.corpus_short,
+                                           "--calib-dir", dir, "--max-num-batched-tokens", "512",
+                                           "--max-num-seqs", "1" },
+                               { "RADIANCE_HOST_DEVICES=2", "RADIANCE_TRACE_ALLOC=0",
+                                 std::string("RADIANCE_CALIB_ROWS=") + cap,
+                                 std::string("RADIANCE_CALIB_ROWS_SEED=") + seed });
+        if (r.status != 0) fprintf(stderr, "    child exited %d:\n%s\n", r.status, tail(r.log).c_str());
+        CHECK_EQ(r.status, 0);
+        return dir;
+    };
+    const std::string whole = record("whole", "100000", "5");
+    const std::string part = record("part", "100", "5");
+    const std::string again = record("again", "100", "5");
+    const std::string other = record("other", "100", "6");
+
+    /* the Hessian files name the inputs; each has a rows file of the rank that recorded it */
+    std::vector<std::string> stems;
+    for (const auto& e : std::filesystem::directory_iterator(whole)) {
+        const std::string n = e.path().filename().string();
+        const std::string suffix = ".safetensors";
+        if (n.size() > suffix.size() && n.compare(n.size() - suffix.size(), suffix.size(), suffix) == 0)
+            stems.push_back(n.substr(0, n.size() - suffix.size()));
+    }
+    CHECK_EQ(stems.size(), (size_t)(4 * s.layers + 1));
+    size_t checked = 0;
+    double worst = 0.0;
+    for (const std::string& stem : stems) {
+        std::string rows_name;
+        for (int rank = 0; rank < 2 && rows_name.empty(); ++rank) {
+            const std::string n = "rows.r" + std::to_string(rank) + "." + stem + ".bin";
+            if (std::filesystem::exists(whole + "/" + n)) rows_name = n;
+        }
+        REQUIRE(!rows_name.empty());
+        const std::string hess = tiny::read_text(whole + "/" + stem + ".safetensors");
+        uint64_t hl = 0;
+        std::memcpy(&hl, hess.data(), 8);
+        const size_t hess_at = 8 + hl;
+        const size_t rows_at = hess.find("\"rows\":\"");
+        REQUIRE(rows_at != std::string::npos);
+        const uint64_t hess_rows = std::strtoull(hess.c_str() + rows_at + 8, nullptr, 10);
+
+        const RowsFile all = read_rows_file(whole + "/" + rows_name);
+        REQUIRE(all.ok);
+        CHECK_EQ(all.dtype, 1u);
+        CHECK_EQ(all.stored, hess_rows);
+        CHECK_EQ(all.seen, hess_rows);
+        CHECK_EQ(all.seed, (uint64_t)5);
+        const std::vector<double> g = rows_gram_upper(all);
+        CHECK_EQ(g.size() * 4, hess.size() - hess_at);
+        CHECK(rel_frobenius(hess, hess_at, g, 1.0) < 1e-4);
+
+        const RowsFile sub = read_rows_file(part + "/" + rows_name);
+        REQUIRE(sub.ok);
+        CHECK_EQ(sub.k, all.k);
+        CHECK_EQ(sub.stored, (uint64_t)100);
+        CHECK_EQ(sub.seen, hess_rows);
+        const std::vector<int64_t> owner = final_owner((int64_t)sub.seen, 100, 5);
+        size_t wrong = 0;
+        for (int64_t slot = 0; slot < 100; ++slot)
+            if (std::memcmp(&sub.v[(size_t)(slot * sub.k)], &all.v[(size_t)(owner[(size_t)slot] * all.k)],
+                            sizeof(float) * sub.k) != 0) ++wrong;
+        CHECK_EQ(wrong, (size_t)0);
+        CHECK_EQ(tiny::read_text(again + "/" + rows_name), tiny::read_text(part + "/" + rows_name));
+        CHECK(tiny::read_text(other + "/" + rows_name) != tiny::read_text(part + "/" + rows_name));
+
+        /* 100 of ~760 rows: the scaled Gram's trace is the Hessian's within sampling error */
+        const std::vector<double> gs = rows_gram_upper(sub);
+        double tr_s = 0, tr_h = 0;
+        for (size_t i = 0, o = 0; i < sub.k; o += sub.k - i, ++i) {
+            float h;
+            std::memcpy(&h, hess.data() + hess_at + 4 * o, 4);
+            tr_h += h;
+            tr_s += gs[o] * (double)sub.seen / (double)sub.stored;
+        }
+        worst = std::max(worst, std::abs(tr_s / tr_h - 1.0));
+        CHECK(std::abs(tr_s / tr_h - 1.0) < 0.35);
+        ++checked;
+    }
+    fprintf(stderr, "    %zu inputs; the 100-row samples' scaled traces are within %.3f of the Hessians'\n",
+            checked, worst);
+    CHECK_EQ(checked, (size_t)(4 * s.layers + 1));
+}
+
+/* The same at the plugins that tap through CalibTap (Gemma 4: RADGRAM2 files): the rows of gate|up's
+ * input and of the column-split down input are the Gram's, rank by rank, when nothing is dropped. */
+TEST(gemma4_calibration_rows_match_the_grams) {
+    REQUIRE(world().ok);
+    World& w = world();
+    const tiny::Gemma4 s;
+    tiny::TempDir d("e2e_g4calibrows");
+    const std::string dir = d / "out";
+    REQUIRE_EQ(::mkdir(dir.c_str(), 0755), 0);
+    const Ran r = radiance(w.gemma4, { "--tp", "2", "--kld-record", dir + ".rec", "--kld-corpus",
+                                       w.corpus_short, "--max-num-batched-tokens", "512",
+                                       "--max-num-seqs", "1" },
+                           { "RADIANCE_HOST_DEVICES=2", "RADIANCE_CALIB_DIR=" + dir,
+                             "RADIANCE_CALIB_TOKENS=700", "RADIANCE_TRACE_ALLOC=0",
+                             "RADIANCE_CALIB_ROWS=100000" });
+    REQUIRE_RAN(r);
+    /* Every Gram file has a rows file under the same name (the stem, `.part` of a column-split input
+     * included), holding the rows whose Gram it is; and there is no other rows file. */
+    size_t checked = 0, rows_files = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir))
+        if (e.path().filename().string().rfind("rows.", 0) == 0) ++rows_files;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("gram.", 0) != 0) continue;
+        const RowsFile f = read_rows_file(dir + "/rows." + name.substr(5));
+        REQUIRE(f.ok);
+        const std::string gram = tiny::read_text(e.path().string());
+        REQUIRE(gram.size() > 32);
+        uint32_t k = 0;
+        uint64_t grows = 0;
+        std::memcpy(&k, gram.data() + 8, 4);
+        std::memcpy(&grows, gram.data() + 16, 8);
+        CHECK_EQ(f.k, k);
+        CHECK_EQ(f.seen, grows);
+        CHECK_EQ(f.stored, grows);
+        /* RADGRAM2 holds the full square (upper entries valid); compare the upper triangle */
+        const std::vector<double> g = rows_gram_upper(f);
+        double num = 0, den = 0;
+        size_t o = 0;
+        for (size_t i = 0; i < k; ++i)
+            for (size_t j = i; j < k; ++j, ++o) {
+                float h;
+                std::memcpy(&h, gram.data() + 32 + 4 * (i * k + j), 4);
+                num += ((double)h - g[o]) * ((double)h - g[o]);
+                den += (double)h * (double)h;
+            }
+        CHECK(std::sqrt(num / den) < 1e-4);
+        ++checked;
+    }
+    /* per layer: attn_qkv, ffn_gate_up (rank 0) and attn_o.part, ffn_down.part (each rank) */
+    CHECK_EQ(checked, (size_t)(6 * s.layers));
+    CHECK_EQ(rows_files, checked);
 }
 
 /* A container rad-convert made block fp8 (llama_dense_fp8): the fp8 activation quantisers and
@@ -2498,6 +2986,61 @@ TEST(several_models_in_one_process_answer_as_they_do_alone) {
         CHECK_EQ(st, 400);                                   /* several models, none named */
         CHECK_EQ(s.stop(), 0);
     }
+}
+
+/* A client checks a prompt's fit before sending it. A fleet counts it for a model not loaded from
+ * the model's tokenizer and chat template alone (Engine::prompt_server), the same count the loaded
+ * model gives, and the model stays unloaded; a request that count cannot answer exactly (an image
+ * part) loads the model as before. */
+TEST(a_fleet_counts_a_prompt_for_a_model_not_loaded_as_the_loaded_model_does) {
+    REQUIRE(world().ok);
+    tiny::TempDir dir("e2e_count");
+    const std::string chat = dir / "chat";
+    std::filesystem::copy(world().qwen35, chat);
+    REQUIRE(tiny::write_text(chat + "/chat_template.jinja",
+                             "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}"
+                             "<|im_end|>\n{% endfor %}"
+                             "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"));
+    Server s;
+    REQUIRE(s.start_yaml("server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
+                         "         debug-accept-reference-kernels: true}\n"
+                         "defaults: {max-num-seqs: 4, gpu-memory-mib: 200}\n"
+                         "models:\n  chat: {model: " + chat + ", capabilities: {chat: true}}\n"
+                         "  other: {model: " + world().llama + "}\n"));
+    auto open = [&] {
+        Call c;
+        std::string body;
+        return c.send(s.port, "GET", "/health?model=chat", "") && c.read(&body) == 200;
+    };
+    auto count = [&](const char* path, const json& content, int* st) {
+        const json req = { { "model", "chat" },
+                           { "messages", { { { "role", "user" }, { "content", content } } } } };
+        return post(s.port, path, req, st).value("input_tokens", (int64_t)-1);
+    };
+    const char* const paths[] = { "/v1/chat/completions/input_tokens",
+                                  "/v1/messages/count_tokens" };
+    const json text = "How many tokens is this?";
+    int64_t cold[2] = { -1, -1 };
+    for (int i = 0; i < 2; ++i) {
+        int st = 0;
+        cold[i] = count(paths[i], text, &st);
+        CHECK_EQ(st, 200);
+    }
+    CHECK(cold[0] > 0);
+    CHECK(!open());
+
+    int st = 0;
+    count(paths[0],
+          json::array({ { { "type", "image_url" },
+                          { "image_url", { { "url", "data:image/png;base64,AAAA" } } } } }),
+          &st);
+    CHECK(st != 200);
+    CHECK(open());
+    for (int i = 0; i < 2; ++i) {
+        CHECK_EQ(count(paths[i], text, &st), cold[i]);
+        CHECK_EQ(st, 200);
+    }
+    CHECK_EQ(s.stop(), 0);
 }
 
 /* Disaggregated prefill (docs/DISAGG.md): two engines of one container in one process, `pre`
@@ -4475,6 +5018,266 @@ TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     REQUIRE_RAN(s5);
     CHECK(has(s5.log, "1 entries the container lacks"));
 }
+
+/* ================================================================== subject masks */
+
+namespace {
+
+/* A feature map in double, channels innermost. */
+struct Map {
+    int64_t h = 0, w = 0, c = 0;
+    std::vector<double> v;
+    Map() = default;
+    Map(int64_t h_, int64_t w_, int64_t c_) : h(h_), w(w_), c(c_), v((size_t)(h_ * w_ * c_)) {}
+    double& at(int64_t y, int64_t x, int64_t ch) { return v[(size_t)((y * w + x) * c + ch)]; }
+    double at(int64_t y, int64_t x, int64_t ch) const { return v[(size_t)((y * w + x) * c + ch)]; }
+};
+
+/* A tiny U^2-Net in u2netp's layout (8 middle and 16 output channels a stage) and its forward in
+ * double as xuebinqin/U-2-Net's u2net.py runs it, BatchNorm unfolded; or, `isnet`, the same stages
+ * as xuebinqin/DIS's isnet.py runs them (a stride-2 conv_in first, the mask from side1). */
+struct TinyU2Net {
+    bool isnet;
+    std::vector<tiny::Tensor> ts;
+    std::map<std::string, std::vector<double>> w;
+    tiny::Rng r{ 11 };
+    static constexpr int64_t kMid = 8, kOut = 16;
+
+    void put(const std::string& n, std::vector<int64_t> shape, float amp, float center = 0.0f) {
+        tiny::Tensor t = tiny::noise(n, std::move(shape), r, amp, center, "F32");
+        std::vector<double>& d = w[n];
+        for (int64_t i = 0; i < tiny::numel(t.shape); ++i)
+            d.push_back(rad_load_f32(t.bytes.data(), RAD_F32, i));
+        ts.push_back(std::move(t));
+    }
+    void conv_w(const std::string& p, int64_t in, int64_t out, int64_t k) {
+        put(p + ".weight", { out, in, k, k }, std::sqrt(6.0f / (float)(in * k * k)));
+        put(p + ".bias", { out }, 0.1f);
+    }
+    void rebn_w(const std::string& p, int64_t in, int64_t out) {
+        conv_w(p + ".conv_s1", in, out, 3);
+        put(p + ".bn_s1.weight", { out }, 0.2f, 1.0f);
+        put(p + ".bn_s1.bias", { out }, 0.1f);
+        put(p + ".bn_s1.running_mean", { out }, 0.1f);
+        put(p + ".bn_s1.running_var", { out }, 0.3f, 1.0f);
+    }
+    void rsu_w(const std::string& s, int depth, int64_t in) {
+        rebn_w(s + ".rebnconvin", in, kOut);
+        rebn_w(s + ".rebnconv1", kOut, kMid);
+        for (int k = 2; k <= depth; ++k) rebn_w(s + ".rebnconv" + std::to_string(k), kMid, kMid);
+        for (int k = depth - 1; k >= 1; --k)
+            rebn_w(s + ".rebnconv" + std::to_string(k) + "d", 2 * kMid, k == 1 ? kOut : kMid);
+    }
+    explicit TinyU2Net(bool is = false) : isnet(is) {
+        const int depth[6] = { 7, 6, 5, 4, 4, 4 };
+        if (isnet) conv_w("conv_in", 3, kOut, 3);
+        for (int i = 0; i < 6; ++i)
+            rsu_w("stage" + std::to_string(i + 1), depth[i], i == 0 && !isnet ? 3 : kOut);
+        for (int i = 4; i >= 0; --i)
+            rsu_w("stage" + std::to_string(i + 1) + "d", depth[i], 2 * kOut);
+        for (int i = 1; i <= 6; ++i) conv_w("side" + std::to_string(i), kOut, 1, 3);
+        if (!isnet) conv_w("outconv", 6, 1, 1);
+    }
+
+    Map conv(const Map& x, const std::string& p, int64_t k, int64_t dil, int64_t st = 1) const {
+        const std::vector<double>& W = w.at(p + ".weight");
+        const std::vector<double>& B = w.at(p + ".bias");
+        const int64_t co = (int64_t)B.size(), pad = dil * (k / 2);
+        Map y((x.h - 1) / st + 1, (x.w - 1) / st + 1, co);
+        for (int64_t oy = 0; oy < y.h; ++oy)
+            for (int64_t ox = 0; ox < y.w; ++ox)
+                for (int64_t o = 0; o < co; ++o) {
+                    double acc = B[(size_t)o];
+                    for (int64_t ci = 0; ci < x.c; ++ci)
+                        for (int64_t i = 0; i < k; ++i)
+                            for (int64_t j = 0; j < k; ++j) {
+                                const int64_t iy = oy * st + i * dil - pad;
+                                const int64_t ix = ox * st + j * dil - pad;
+                                if (iy < 0 || iy >= x.h || ix < 0 || ix >= x.w) continue;
+                                acc += W[(size_t)(((o * x.c + ci) * k + i) * k + j)] *
+                                       x.at(iy, ix, ci);
+                            }
+                    y.at(oy, ox, o) = acc;
+                }
+        return y;
+    }
+    Map rebn(const Map& x, const std::string& p, int64_t dil) const {
+        Map y = conv(x, p + ".conv_s1", 3, dil);
+        const auto &g = w.at(p + ".bn_s1.weight"), &b = w.at(p + ".bn_s1.bias");
+        const auto &mu = w.at(p + ".bn_s1.running_mean"), &var = w.at(p + ".bn_s1.running_var");
+        for (size_t i = 0; i < y.v.size(); ++i) {
+            const size_t c = i % (size_t)y.c;
+            y.v[i] = std::max(0.0, (y.v[i] - mu[c]) / std::sqrt(var[c] + 1e-5) * g[c] + b[c]);
+        }
+        return y;
+    }
+    static Map pool(const Map& x) {
+        Map y((x.h + 1) / 2, (x.w + 1) / 2, x.c);
+        for (int64_t oy = 0; oy < y.h; ++oy)
+            for (int64_t ox = 0; ox < y.w; ++ox)
+                for (int64_t c = 0; c < x.c; ++c) {
+                    double m = -INFINITY;
+                    for (int64_t iy = 2 * oy; iy < std::min(2 * oy + 2, x.h); ++iy)
+                        for (int64_t ix = 2 * ox; ix < std::min(2 * ox + 2, x.w); ++ix)
+                            m = std::max(m, x.at(iy, ix, c));
+                    y.at(oy, ox, c) = m;
+                }
+        return y;
+    }
+    /* torch's bilinear at a size, align_corners False. */
+    static Map up(const Map& x, int64_t H, int64_t W) {
+        Map y(H, W, x.c);
+        auto src = [](int64_t i, int64_t in, int64_t out, int64_t* i0, int64_t* i1, double* f) {
+            const double s = std::max(((double)i + 0.5) * (double)in / (double)out - 0.5, 0.0);
+            *i0 = std::min((int64_t)s, in - 1);
+            *i1 = std::min(*i0 + 1, in - 1);
+            *f = s - (double)*i0;
+        };
+        for (int64_t oy = 0; oy < H; ++oy)
+            for (int64_t ox = 0; ox < W; ++ox) {
+                int64_t y0, y1, x0, x1;
+                double fy, fx;
+                src(oy, x.h, H, &y0, &y1, &fy);
+                src(ox, x.w, W, &x0, &x1, &fx);
+                for (int64_t c = 0; c < x.c; ++c)
+                    y.at(oy, ox, c) = (1 - fy) * ((1 - fx) * x.at(y0, x0, c) + fx * x.at(y0, x1, c)) +
+                                      fy * ((1 - fx) * x.at(y1, x0, c) + fx * x.at(y1, x1, c));
+            }
+        return y;
+    }
+    static Map cat(const Map& a, const Map& b) {
+        Map y(a.h, a.w, a.c + b.c);
+        for (int64_t p = 0; p < a.h * a.w; ++p) {
+            for (int64_t c = 0; c < a.c; ++c) y.v[(size_t)(p * y.c + c)] = a.v[(size_t)(p * a.c + c)];
+            for (int64_t c = 0; c < b.c; ++c)
+                y.v[(size_t)(p * y.c + a.c + c)] = b.v[(size_t)(p * b.c + c)];
+        }
+        return y;
+    }
+    Map rsu(const std::string& s, int depth, const Map& x) const {
+        const bool flat = depth == 4 && (s == "stage5" || s == "stage6" || s == "stage5d");
+        const Map hxin = rebn(x, s + ".rebnconvin", 1);
+        std::vector<Map> hx((size_t)depth + 1);
+        hx[1] = rebn(hxin, s + ".rebnconv1", 1);
+        for (int k = 2; k < depth; ++k)
+            hx[(size_t)k] = rebn(flat ? hx[(size_t)k - 1] : pool(hx[(size_t)k - 1]),
+                                 s + ".rebnconv" + std::to_string(k), flat ? 1 << (k - 1) : 1);
+        hx[(size_t)depth] = rebn(hx[(size_t)depth - 1], s + ".rebnconv" + std::to_string(depth),
+                                 flat ? 1 << (depth - 1) : 2);
+        Map d = hx[(size_t)depth];
+        for (int k = depth - 1; k >= 1; --k) {
+            d = rebn(cat(d, hx[(size_t)k]), s + ".rebnconv" + std::to_string(k) + "d",
+                     flat ? 1 << (k - 1) : 1);
+            if (k > 1 && !flat) d = up(d, hx[(size_t)k - 1].h, hx[(size_t)k - 1].w);
+        }
+        for (size_t i = 0; i < d.v.size(); ++i) d.v[i] += hxin.v[i];
+        return d;
+    }
+    /* sigmoid(d0) (IS-Net: of side1) of an RGB picture in [0, 1], normalised as the reference's
+     * loader does. */
+    Map forward(const Map& rgb) const {
+        const double in_mean[3] = { 0.485, 0.456, 0.406 }, in_sd[3] = { 0.229, 0.224, 0.225 };
+        Map x = rgb;
+        for (size_t i = 0; i < x.v.size(); ++i)
+            x.v[i] = isnet ? x.v[i] - 0.5 : (x.v[i] - in_mean[i % 3]) / in_sd[i % 3];
+        if (isnet) x = conv(x, "conv_in", 3, 1, 2);
+        const int depth[6] = { 7, 6, 5, 4, 4, 4 };
+        std::vector<Map> hx(6);
+        for (int i = 0; i < 6; ++i)
+            hx[(size_t)i] = rsu("stage" + std::to_string(i + 1), depth[i],
+                                i == 0 ? x : pool(hx[(size_t)i - 1]));
+        std::vector<Map> hd(6);
+        hd[5] = hx[5];
+        for (int i = 4; i >= 0; --i)
+            hd[(size_t)i] = rsu("stage" + std::to_string(i + 1) + "d", depth[i],
+                                cat(up(hd[(size_t)i + 1], hx[(size_t)i].h, hx[(size_t)i].w),
+                                    hx[(size_t)i]));
+        if (isnet) {
+            Map d1 = up(conv(hd[0], "side1", 3, 1), rgb.h, rgb.w);
+            for (double& v : d1.v) v = 1.0 / (1.0 + std::exp(-v));
+            return d1;
+        }
+        Map sides;
+        for (int i = 0; i < 6; ++i) {
+            Map d = conv(hd[(size_t)i], "side" + std::to_string(i + 1), 3, 1);
+            if (i) d = up(d, x.h, x.w);
+            sides = i ? cat(sides, d) : d;
+        }
+        Map d0 = conv(sides, "outconv", 1, 1);
+        for (double& v : d0.v) v = 1.0 / (1.0 + std::exp(-v));
+        return d0;
+    }
+};
+
+}  /* namespace */
+
+/* A U^2-Net checkpoint through rad-convert's importer (BatchNorm folded) and the bf16 recipe, then
+ * /v1/images/mask on libref: the mask is the reference forward's, stretched to 0..255 as the core
+ * stretches it, within bf16's rounding over the network's ~80 convolutions. The picture is the
+ * network's side, so the core's resizes are the identity. */
+static void check_subject_mask(bool isnet) {
+    tiny::TempDir dir(isnet ? "e2e_isnet" : "e2e_u2net", std::getenv("RAD_E2E_KEEP") != nullptr);
+    REQUIRE(dir.ok());
+    const TinyU2Net net(isnet);
+    const std::string st = dir / "u2netp.safetensors", rad = dir / "u2netp.rad";
+    REQUIRE(tiny::write_safetensors(st, net.ts));
+    std::string log;
+    const int rc = tiny::run({ RAD_E2E_CONVERT, st, "--recipe", RAD_E2E_RECIPES "/u2net-bf16.recipe",
+                               "--set", "u2net.side=64", "-o", rad },
+                             engine_env(), &log);
+    if (rc != 0) fprintf(stderr, "    rad-convert exited %d:\n%s\n", rc, tail(log).c_str());
+    REQUIRE_EQ(rc, 0);
+
+    constexpr int64_t S = 64;
+    std::vector<uint8_t> rgb((size_t)(S * S * 3)), png;
+    for (int64_t y = 0; y < S; ++y)
+        for (int64_t x = 0; x < S; ++x) {
+            const bool inside = (x - 30) * (x - 30) + (y - 34) * (y - 34) < 18 * 18;
+            for (int64_t c = 0; c < 3; ++c)
+                rgb[(size_t)((y * S + x) * 3 + c)] =
+                    (uint8_t)(inside ? 200 - 40 * c + (x + y) % 16 : 30 + 20 * c + (x * y) % 23);
+        }
+    std::string why;
+    REQUIRE_EQ(rad::mm::encode_image(rgb.data(), S, S, 3, "png", 0, &png, &why), RAD_OK);
+
+    Server s;
+    REQUIRE(s.start(rad, {}, device_env(2048)));
+    int status = 0;
+    const json r = post(s.port, "/v1/images/mask",
+                        { { "image", "data:image/png;base64," +
+                                         rad::server::base64_encode(png.data(), png.size()) } },
+                        &status, &why);
+    s.stop();
+    if (status != 200) fprintf(stderr, "    status %d %s\n%s\n", status, why.c_str(),
+                               tail(s.output(), 20).c_str());
+    REQUIRE_EQ(status, 200);
+    std::vector<uint8_t> bytes;
+    REQUIRE(rad::server::base64_decode(r["data"][0].value("b64_json", std::string()), &bytes));
+    rad::mm::FrameRGBA got;
+    REQUIRE_EQ(rad::mm::decode_image_rgba(bytes.data(), bytes.size(), 1 << 20, &got, &why), RAD_OK);
+    REQUIRE_EQ(got.w, (int)S);
+    REQUIRE_EQ(got.h, (int)S);
+
+    Map in(S, S, 3);
+    for (size_t i = 0; i < in.v.size(); ++i) in.v[i] = rgb[i] / 255.0;
+    const Map want = net.forward(in);
+    const auto [lo, hi] = std::minmax_element(want.v.begin(), want.v.end());
+    REQUIRE(*hi > *lo);
+    double sum = 0, worst = 0;
+    for (int64_t i = 0; i < S * S; ++i) {
+        const double e = std::fabs(got.rgba[(size_t)i * 4] -
+                                   255.0 * (want.v[(size_t)i] - *lo) / (*hi - *lo));
+        sum += e;
+        worst = std::max(worst, e);
+    }
+    fprintf(stderr, "    mask: mean |error| %.3f, worst %.1f (of 255); reference sigmoid %.4f..%.4f\n",
+            sum / (double)(S * S), worst, *lo, *hi);
+    CHECK(sum / (double)(S * S) < 1.0);
+    CHECK(worst < 16.0);
+}
+
+TEST(a_subject_mask_is_what_u2net_computes) { check_subject_mask(false); }
+TEST(a_subject_mask_is_what_isnet_computes) { check_subject_mask(true); }
 
 /* ================================================================== E2E streaming, cancel, TP4, corrupt load */
 

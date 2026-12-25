@@ -45,6 +45,9 @@ struct DraftTopK {
     bool   sharded    = false;
     bool   pair_always = false;
     bool   merge_topk = false;
+    /* Optional int32 [n_cols] table of the token ids the logits' columns stand for (a shortlist
+     * head, ascending); row_topk reports them in place of column + vocab_off. */
+    rad_buf ids = 0;
 
     /* Top-R shortlist: row_topk (+ all_gather + row_topk_merge when sharded).
      * When unsharded, vocab_off is omitted (an optional parameter present with value 0 is a
@@ -56,6 +59,17 @@ struct DraftTopK {
         sharded     = is_sharded;
         pair_always = false;
         merge_topk  = true;
+        /* `ids`: the columns are a shortlist's token ids, not column + vocab_off; split, the pairs
+         * carry them to the merge. */
+        if (ids) {
+            const rad_op op = RAD_OP(b, "row_topk",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("N", n_cols),
+                                                RAD_INT("R", R), RAD_STR("dtype", dtype)),
+                                     RAD_NOWEIGHTS);
+            op_topk = sharded ? rw(b, op, { dlog, ids }, { idx, val, pair })
+                              : rw(b, op, { dlog, ids }, { idx, val });
+            return op_topk ? RAD_OK : RAD_E_INVAL;
+        }
         op_topk = sharded
             ? rw(b, RAD_OP(b, "row_topk",
                     RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("N", n_cols),
@@ -153,7 +167,10 @@ struct DraftTopK {
 
     void step_topk(RadCtx* c, int64_t S, rad_buf dlog, rad_buf idx, rad_buf val,
                    rad_buf pair) const {
-        if (sharded || pair_always)
+        if (ids)
+            RAD_ISSUE_N(c, op_topk, S, brows(dlog, S), brows(idx, S), brows(val, S),
+                        sharded ? brows(pair, S) : RAD_NONE, RAD_B(ids));
+        else if (sharded || pair_always)
             RAD_ISSUE_N(c, op_topk, S, brows(dlog, S), brows(idx, S), brows(val, S),
                         brows(pair, S));
         else

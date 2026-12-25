@@ -1488,6 +1488,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             d.ref_pad_left = 1;
         }
         RAD_ARCH_TRY(rad_declare_audio_generator(b, &d));
+        RAD_ARCH_TRY(rad_audio_kind(b, RAD_AUDIO_SPEECH));
+        /* Upstream voices any `ip` name it is given and ships no list of them (text_prepare). */
+        RAD_ARCH_TRY(rad_audio_voices(b, nullptr, 0, 1));
     }
     rad_note(b, "Ming-3.0-tts -- talker %lld layers (%lld heads over %lld KV), flow head and "
                 "aggregator 8 blocks of %lld, %lld lanes",

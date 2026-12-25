@@ -74,19 +74,22 @@ struct EngineMemoryTestAccess {
     static VMem& backing(Engine& e, int rank) { return e.ranks_[rank]->xflex; }
     static void broker(Engine& e, VramBroker* broker) { e.broker_ = broker; }
     static int64_t shrink(Engine& e, int64_t bytes) { return e.xflex_give(bytes); }
-    static void tick(Engine& e) { e.xflex_cap_ = e.ranks_[0]->xflex.size(); e.xflex_tick(true); }
+    static void tick(Engine& e) {
+        e.xflex_cap_ = e.ranks_[0]->xflex.size();
+        e.xflex_tick(true, e.rank_devices());
+    }
     static void producer_state(Engine& e, bool stopped, bool stopping) {
         e.producers_stopped_.store(stopped); e.stopping_.store(stopping);
     }
     static int grow(Engine& e, int64_t bytes, ExpertMemoryOps& mappings) {
-        return e.xflex_grow_to(bytes, mappings);
+        return e.xflex_grow_to(bytes, mappings, e.rank_devices());
     }
     static void idle_tick(Engine& e) {
         e.xflex_cap_ = e.ranks_[0]->xflex.size();
         e.xflex_ns_ = 0;
         e.xflex_busy_ns_ = rad_mono_ns() - 6000000000ull;
         e.xflex_retry_ns_ = 0;
-        e.xflex_tick(false);
+        e.xflex_tick(false, e.rank_devices());
     }
     static int64_t eviction_demand(Engine& e) { return e.xflex_want_.load(); }
 
@@ -299,10 +302,12 @@ TEST(persistent_teardown_fence_exits_before_freeing_device_memory) {
 struct Broker final : rad::VramBroker {
     int calls = 0, settled = 0;
     int64_t requested = 0;
+    int64_t room = INT64_MAX;
     bool allow = true;
+    int64_t flex_room(const std::vector<int>&) override { return room; }
     int grant(const rad::VramAsk&, rad::VramGrant*, std::string*) override { return RAD_E_UNSUPPORTED; }
     bool flex_grow(const std::vector<int>&, int64_t bytes) override {
-        ++calls; requested = bytes; return allow;
+        ++calls; requested = bytes; return allow && bytes <= room;
     }
     void flex_done() override { ++settled; }
 };
@@ -411,20 +416,79 @@ TEST(refused_growth_does_not_change_backing_or_loans) {
     CHECK_EQ(broker.settled, 0);
 }
 
-TEST(full_mapping_without_published_loans_is_repaired_by_the_normal_tick) {
+TEST(expert_growth_uses_partial_room_on_all_ranks_and_remains_recallable) {
+    constexpr int64_t mib = int64_t{1} << 20;
     Broker broker;
+    broker.room = 301 * mib;
     Engine e(rad::Config{});
     REQUIRE_EQ(Access::init(e), RAD_OK);
     Access::broker(e, &broker);
-    const int64_t g = rad::VMem::granularity();
-    for (int rank = 0; rank < 2; ++rank) {
-        CHECK_OK(Access::backing(e, rank).reserve(8 * g));
-        CHECK_OK(Access::backing(e, rank).commit(0, 8 * g));
-    }
-    Access::set_loan(e, 2 * g);
+    for (int rank = 0; rank < 2; ++rank)
+        CHECK_OK(Access::backing(e, rank).reserve(1024 * mib));
     Access::tick(e);
-    CHECK_EQ(Access::loan(e, 0), 8 * g);
-    CHECK_EQ(Access::loan(e, 1), 8 * g);
+    CHECK_EQ(Access::charge(e), 256 * mib);
+    CHECK_EQ(Access::eviction_demand(e), 0);
+    CHECK_EQ(broker.requested, 256 * mib);
+    CHECK_EQ(broker.settled, 1);
+    for (int rank = 0; rank < 2; ++rank) {
+        CHECK_EQ(Access::loan(e, rank), 256 * mib);
+        CHECK_EQ(Access::backing(e, rank).committed_suffix(), 256 * mib);
+    }
+    REQUIRE_EQ(Access::shrink(e, 256 * mib), 256 * mib);
+    broker.room = 128 * mib;
+    Access::idle_tick(e);
+    CHECK_EQ(Access::charge(e), 128 * mib);
+    CHECK_EQ(Access::eviction_demand(e), 0);
+    broker.room = INT64_MAX;
+    Access::idle_tick(e);
+    CHECK_EQ(Access::charge(e), 256 * mib);
+    CHECK_EQ(broker.settled, 3);
+}
+
+TEST(expert_growth_preserves_small_ceiling_and_rechecks_admission) {
+    constexpr int64_t mib = int64_t{1} << 20;
+    struct Case {
+        int64_t cap, room;
+        bool allow;
+        int64_t expected;
+    };
+    constexpr Case cases[] = {
+        {2048, 1600, true, 1024}, {1024, 127, true, 0}, {1024, 301, false, 0},
+        {64, 64, true, 64}, {300, 301, true, 300},
+    };
+    for (const auto& [cap, room, allow, expected] : cases) {
+        Broker broker;
+        broker.room = room * mib;
+        broker.allow = allow;
+        Engine e(rad::Config{});
+        REQUIRE_EQ(Access::init(e), RAD_OK);
+        Access::broker(e, &broker);
+        for (int rank = 0; rank < 2; ++rank)
+            CHECK_OK(Access::backing(e, rank).reserve(cap * mib));
+        Access::tick(e);
+        CHECK_EQ(Access::charge(e), expected * mib);
+        CHECK_EQ(Access::eviction_demand(e), expected ? 0 : cap * mib);
+        CHECK_EQ(broker.settled, expected ? 1 : 0);
+        for (int rank = 0; rank < 2; ++rank)
+            CHECK_EQ(Access::loan(e, rank), expected * mib);
+    }
+}
+
+TEST(full_mapping_without_published_loans_is_repaired_by_the_normal_tick) {
+    Broker broker;
+    broker.room = 0;
+    Engine e(rad::Config{});
+    REQUIRE_EQ(Access::init(e), RAD_OK);
+    Access::broker(e, &broker);
+    constexpr int64_t size = int64_t{256} << 20;
+    for (int rank = 0; rank < 2; ++rank) {
+        CHECK_OK(Access::backing(e, rank).reserve(size));
+        CHECK_OK(Access::backing(e, rank).commit(0, size));
+    }
+    Access::set_loan(e, size / 4);
+    Access::tick(e);
+    CHECK_EQ(Access::loan(e, 0), size);
+    CHECK_EQ(Access::loan(e, 1), size);
     CHECK_EQ(broker.calls, 0);
 }
 TEST(final_unload_fence_requires_an_explicit_producer_join) {

@@ -475,6 +475,9 @@ inline void MtpBlockQ<Ffn>::step(RadCtx* c, const RadBatch* batch) const {
                 !calib_write_to(c, draft_head_calib.h, draft_head_calib.K, draft_head_calib_rows,
                                 "mtp.draft_head", 0, w.calib_dir))
                 rad_step_fail(c, "failed to write the MTP draft-head RADGRAM2 calibration");
+            if (draft_head_calib_rows == w.calib_tokens &&
+                !draft_head_calib.write_rows(c, w.calib_dir, "mtp.draft_head"))
+                rad_step_fail(c, "failed to write the MTP draft-head calibration rows");
         }
         return;  /* calib-corpus needs the head input, not a speculative proposal */
     }

@@ -33,6 +33,11 @@ struct LoraConfig {
      * for the weights to hold none), kMergeAuto (only a combination the slot would truncate). */
     static constexpr int kMergeOff = 0, kMergeOn = 1, kMergeAuto = 2;
     int merge = kMergeOff;
+    /* A generator's edit adapter (--edit-lora NAME or NAME:SCALE): every /v1/images/edits
+     * request runs with it alone, and plain generations without it. Empty: edits are like
+     * generations. */
+    std::string edit;
+    double      edit_scale = 1.0;
     static constexpr int kDefaultRank = 16, kDefaultGenRank = 64;
     int rank(bool generator) const {
         return max_rank > 0 ? max_rank : generator ? kDefaultGenRank : kDefaultRank;

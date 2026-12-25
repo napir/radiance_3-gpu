@@ -481,4 +481,47 @@ TEST(pack_mod_groups_pad_tag_audio_reads_the_audio_projection) {
     CHECK(grp.col == std::vector<int>({ 0, 1, 2 }));
 }
 
+TEST(pack_continuation_keyframe_with_last_frame_and_refs) {
+    /* Rolling-window continuation: a multi-frame paired video+audio keyframe at frame 0, a
+     * last_frame anchor at the end of the window, a reference photo, and prompt vision pads.
+     * Continuation video/audio rows must share exact rotary coordinates with the window's head,
+     * and distinct modulation cells must stay within the 5 cells H3's table holds. */
+    const Ref2VAGeom g{ 37, 16, 16, 207 };
+    const int64_t fpp = (g.latent_h / 2) * (g.latent_w / 2);
+    const int text_len = 24;
+    const std::vector<Ref2VAKeyframe> kfs = { { 0, 12, 65 }, { 123, 1, 0 } };
+    const std::vector<Ref2VARef> refs = { { kR2VRefImage, 16, 16, 1, 0 } };
+    Ref2VAPack p;
+    REQUIRE_EQ(ref2va_build(text_len, g, kfs, refs, &p), 0);
+    REQUIRE_EQ(p.segs.size(), 7u);
+    CHECK_EQ(p.segs[0].kind, kR2VText);
+    CHECK_EQ(p.segs[1].kind, kR2VCond);
+    CHECK_EQ(p.segs[1].end - p.segs[1].start, 12 * fpp);
+    CHECK_EQ(p.segs[2].kind, kR2VCondAudio);
+    CHECK_EQ(p.segs[2].end - p.segs[2].start, (int64_t)2 * 65);
+    CHECK_EQ(p.segs[3].kind, kR2VCond);
+    CHECK_EQ(p.segs[3].end - p.segs[3].start, fpp);
+    CHECK_EQ(p.segs[4].kind, kR2VRefImg);
+    CHECK_EQ(p.segs[5].kind, kR2VAudio);
+    CHECK_EQ(p.segs[6].kind, kR2VVideo);
+    for (int axis = 0; axis < 3; ++axis) {
+        const auto base = p.pos.begin() + axis * p.rows;
+        /* Continuation video rows align bit-for-bit with the first 12 target latent frames. */
+        CHECK(std::equal(base + p.segs[1].start, base + p.segs[1].end, base + p.segs[6].start));
+        /* Continuation audio rows align bit-for-bit with each channel's first 65 target latents. */
+        for (int ch = 0; ch < 2; ++ch) {
+            const int64_t c0 = p.segs[2].start + (int64_t)ch * 65;
+            const int64_t a0 = p.segs[5].start + (int64_t)ch * g.audio_t;
+            CHECK(std::equal(base + c0, base + c0 + 65, base + a0));
+        }
+    }
+    const int64_t S = 20;
+    Ref2VAModGroups grp;
+    ref2va_mod_groups(p, S, { Ref2VATagRun{ 2, 6, 0 }, Ref2VATagRun{ 10, 14, 0 } }, &grp);
+    CHECK_EQ(grp.md.size(), 5u);
+    CHECK_EQ(grp.bound.front(), 0);
+    CHECK_EQ(grp.bound.back(), p.rows);
+    CHECK(grp.col.size() == grp.bound.size() - 1);
+}
+
 RAD_TEST_MAIN()

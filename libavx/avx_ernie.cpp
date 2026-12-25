@@ -116,6 +116,16 @@ bool index_cache_ok(const RadTensor& c, int64_t n, int64_t bs) {
            c.stride[0] % 4 == 0 && ((uintptr_t)c.data & 3) == 0;
 }
 
+/* Smallest power of two >= x (x >= 0, finite) from its IEEE-754 bits. */
+inline float dsa_ceil_pow2_bits(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, 4);
+    u = (u + 0x7FFFFFu) & 0x7F800000u;
+    float r;
+    std::memcpy(&r, &u, 4);
+    return r;
+}
+
 /* libref's dsa_key_f32: an order-preserving key, 0 for a dead slot or a non-finite score. */
 uint32_t dsa_key(float v, int32_t slot) {
     if (slot < 0 || !std::isfinite(v)) return 0u;
@@ -659,37 +669,111 @@ AVX_KERNEL(hca_attn) {
 
 /* ------------------------------------------------------------------ dsa_index_store */
 AVX_KERNEL(dsa_index_store) {
-    if (!rad_args_have(a, 4)) return RAD_E_INVAL;
     const RadTensor *k = rad_arg_in(a, 0), *ks = rad_arg_in(a, 1), *sm = rad_arg_in(a, 2),
-                    *cache = rad_arg_in(a, 3);
-    if (!k || !ks || !sm || !cache) return RAD_E_INVAL;
-    if (k->dtype != RAD_F8E4M3 || ks->dtype != RAD_F32 || sm->dtype != RAD_I32 ||
-        cache->dtype != RAD_U8)
-        return RAD_E_DTYPE;
+                    *cache = rad_arg_in(a, 3), *nw = rad_arg_in(a, 4), *nb = rad_arg_in(a, 5),
+                    *gin = rad_arg_in(a, 6), *gout = rad_arg_in(a, 7);
+    if (!k || !sm || !cache) return RAD_E_INVAL;
+    if (sm->dtype != RAD_I32 || cache->dtype != RAD_U8) return RAD_E_DTYPE;
+
+    const bool fused = k->dtype == RAD_BF16;
+    if (!fused && k->dtype != RAD_F8E4M3) return RAD_E_DTYPE;
+    if (!fused) {
+        if (!ks || nw || nb || gin || gout) return RAD_E_INVAL;
+        if (ks->dtype != RAD_F32) return RAD_E_DTYPE;
+    } else {
+        if (ks || !nw || ((gin != nullptr) != (gout != nullptr))) return RAD_E_INVAL;
+        if (nw->dtype != RAD_F32 || (nb && nb->dtype != RAD_F32)) return RAD_E_DTYPE;
+        if (gin && (gin->dtype != RAD_BF16 || gout->dtype != RAD_F32)) return RAD_E_DTYPE;
+    }
+
     const int64_t M_t = sm->rank >= 1 ? sm->shape[0] : 0, M_p = p_int(a, "M", M_t),
                   M = std::min(M_t, M_p), n = p_int(a, "n", 0),
                   bs = p_int(a, "block_size", 0);
     if (M_t < 1 || M_p < 1 || M < 1 || n < 4 || n % 4 != 0 || bs < 1) return RAD_E_SHAPE;
-    if (k->rank != 2 || k->shape[0] < M || k->shape[1] != n || k->stride[1] != 1 ||
-        k->stride[0] < n)
-        return RAD_E_SHAPE;
-    if (ks->rank == 1) {
-        if (ks->shape[0] < M || ks->stride[0] < 1) return RAD_E_SHAPE;
-    } else if (ks->rank == 2) {
-        if (ks->shape[0] < M || ks->shape[1] != 1 || ks->stride[0] < 1) return RAD_E_SHAPE;
-    } else {
-        return RAD_E_SHAPE;
-    }
     if (sm->rank != 1 || sm->shape[0] < M || sm->stride[0] < 1) return RAD_E_SHAPE;
     if (!index_cache_ok(*cache, n, bs)) return RAD_E_SHAPE;
     const int64_t pages = cache->shape[0], cp = cache->stride[0], ct = cache->stride[2];
-    /* Serial, as libref: two rows naming one slot must leave the later one. */
+
+    if (!fused) {
+        if (k->rank != 2 || k->shape[0] < M || k->shape[1] != n || k->stride[1] != 1 ||
+            k->stride[0] < n)
+            return RAD_E_SHAPE;
+        if (ks->rank == 1) {
+            if (ks->shape[0] < M || ks->stride[0] < 1) return RAD_E_SHAPE;
+        } else if (ks->rank == 2) {
+            if (ks->shape[0] < M || ks->shape[1] != 1 || ks->stride[0] < 1) return RAD_E_SHAPE;
+        } else {
+            return RAD_E_SHAPE;
+        }
+        /* Serial, as libref: two rows naming one slot must leave the later one. */
+        for (int64_t m = 0; m < M; ++m) {
+            const int64_t slot = ((const int32_t*)sm->data)[m * sm->stride[0]];
+            if (slot < 0 || slot >= pages * bs) continue;
+            uint8_t* dst = (uint8_t*)cache->data + (slot / bs) * cp + (slot % bs) * ct;
+            std::memcpy(dst, (const uint8_t*)k->data + m * k->stride[0], (size_t)n);
+            const float sc = ((const float*)ks->data)[m * ks->stride[0]];
+            std::memcpy(dst + n, &sc, 4);
+        }
+        return RAD_OK;
+    }
+
+    const float eps = p_f32(a, "eps", 1e-6f);
+    if (!std::isfinite(eps) || eps < 0.0f) return RAD_E_SHAPE;
+    if (k->rank != 2 || k->shape[0] < M || k->shape[1] < n || k->stride[1] != 1 ||
+        k->stride[0] < k->shape[1])
+        return RAD_E_SHAPE;
+    if (nw->rank != 1 || nw->shape[0] < n || nw->stride[0] != 1) return RAD_E_SHAPE;
+    if (nb && (nb->rank != 1 || nb->shape[0] < n || nb->stride[0] != 1)) return RAD_E_SHAPE;
+    int64_t gate_cols = 0;
+    if (gin) {
+        if (gin->rank != 2 || gout->rank != 2 || gin->shape[0] < M || gout->shape[0] < M ||
+            gin->shape[1] < 1 || gout->shape[1] != gin->shape[1] || gin->stride[1] != 1 ||
+            gin->stride[0] < gin->shape[1] || gout->stride[1] != 1 ||
+            gout->stride[0] < gout->shape[1])
+            return RAD_E_SHAPE;
+        gate_cols = gin->shape[1];
+    }
+
+    const float* nwp = (const float*)nw->data;
+    const float* nbp = nb ? (const float*)nb->data : nullptr;
+    float* row = scratch_f32((size_t)n);
+
+    /* Serial, keeping libref's scalar order for exact FP8 codes/scales and duplicate-slot order. */
     for (int64_t m = 0; m < M; ++m) {
+        if (gin) {
+            const uint16_t* gp = (const uint16_t*)gin->data + m * gin->stride[0];
+            float* op = (float*)gout->data + m * gout->stride[0];
+            for (int64_t j = 0; j < gate_cols; ++j) op[j] = rad_bf16_to_f32(gp[j]);
+        }
+
         const int64_t slot = ((const int32_t*)sm->data)[m * sm->stride[0]];
         if (slot < 0 || slot >= pages * bs) continue;
+
+        const uint16_t* xp = (const uint16_t*)k->data + m * k->stride[0];
+        float sum = 0.0f;
+        for (int64_t i = 0; i < n; ++i) sum += rad_bf16_to_f32(xp[i]);
+        const float mean = sum / (float)n;
+        float ss = 0.0f;
+        for (int64_t i = 0; i < n; ++i) {
+            const float d = rad_bf16_to_f32(xp[i]) - mean;
+            ss += d * d;
+        }
+        const float inv_std = 1.0f / std::sqrt(ss / (float)n + eps);
+
+        float amax = 0.0f;
+        for (int64_t i = 0; i < n; ++i) {
+            float v = (rad_bf16_to_f32(xp[i]) - mean) * inv_std * nwp[i];
+            if (nbp) v += nbp[i];
+            const float y = rad_bf16_to_f32(rad_f32_to_bf16(v));
+            row[i] = y;
+            amax = std::max(amax, std::fabs(y));
+        }
+
+        const float sc = dsa_ceil_pow2_bits(amax / 448.0f);
+        const float inv = sc == 0.0f ? 0.0f : 1.0f / sc;
         uint8_t* dst = (uint8_t*)cache->data + (slot / bs) * cp + (slot % bs) * ct;
-        std::memcpy(dst, (const uint8_t*)k->data + m * k->stride[0], (size_t)n);
-        const float sc = ((const float*)ks->data)[m * ks->stride[0]];
+        for (int64_t i = 0; i < n; ++i)
+            dst[i] = rad_f32_to_fp8e4m3(std::clamp(row[i] * inv, -448.0f, 448.0f));
         std::memcpy(dst + n, &sc, 4);
     }
     return RAD_OK;

@@ -60,10 +60,10 @@ inline bool rad_gpu_ar_link_bottleneck(const std::string& root, const std::strin
     RadGpuArLink h;
     h.bdf = p;
     h.gts = std::strtod(rad_gpu_ar_sysfs_line(devs + p + "/current_link_speed").c_str(), nullptr);
-    /* Idle GPUs under AMD DPM park at PCIe Gen 1 (2.5 GT/s) and retrain to max speed on first
-     * workload; read max_link_speed when current_link_speed reports Gen 1 so startup AR init
-     * does not misclassify an idle Gen4/Gen5 card as a 4 GB/s bottleneck. */
-    if (h.gts > 0.0 && h.gts <= 2.51) {
+    /* Idle GPUs under AMD DPM park below max speed (Gen 1 2.5 GT/s or Gen 4 16 GT/s on Gen 5
+     * x8 links) and retrain on first workload; always compare against max_link_speed so startup
+     * AR init weights cards by their active link capability. */
+    if (h.gts > 0.0) {
       const double max_gts = std::strtod(rad_gpu_ar_sysfs_line(devs + p + "/max_link_speed").c_str(), nullptr);
       if (max_gts > h.gts) h.gts = max_gts;
     }

@@ -96,6 +96,10 @@ struct Request {
     bool                 inpaint = false;
     Pixels               inp_src;
     std::vector<float>   inp_mask;
+    /* Below 1, the image starts from the repainted picture (inpaint, mask all 1 without one)
+     * noised to the schedule's point at `strength`, as ComfyUI's denoise: `steps` steps over the
+     * end of a schedule of steps / strength; a fixed schedule's last strength part. */
+    double               strength = 1.0;
     /* The runtime LoRA slot every pass of the request runs with (Engine::gen_lora_acquire), -1
      * for none, and the hold that keeps the slot's adapters in it until the request is done. */
     int32_t              lora_slot = -1;
@@ -115,6 +119,19 @@ std::vector<float> schedule(const RadGeneratorDecl& d, const std::vector<double>
 /* The mu of RadGeneratorDecl::shift_empirical_mu for an image of `tokens` latent tokens made in
  * `steps` steps. */
 double empirical_mu(int64_t tokens, int32_t steps);
+
+/* ================================================================== the beta schedule */
+/* The n + 1 sigmas of a flow-matching model's `beta` scheduler, the last 0: ComfyUI's
+ * beta_scheduler over the decl's sigma_grid table (timestep k at time_snr_shift(shift, (k + 1) /
+ * sigma_grid), as ModelSamplingDiscreteFlow builds it): ts_i = rint(ppf_beta(1 - i / steps,
+ * 0.6, 0.6) * (sigma_grid - 1)) in f64, consecutive repeats dropped, the table read at each.
+ * `steps` 0 takes the decl's default. */
+std::vector<float> schedule_flow_beta(const RadGeneratorDecl& d, int32_t steps);
+/* ComfyUI's percent_to_sigma for a flow model: time_snr_shift(shift, 1 - percent) in f64, then
+ * f32, with ComfyUI's guards at percent <= 0 (1.0) and percent >= 1 (0.0) -- er_sde offsets its
+ * first sigma to percent_to_sigma(1e-4) when the schedule starts at 1
+ * (offset_first_sigma_for_snr; a flow model's model_sampling composes with CONST). */
+float flow_percent_to_sigma(double shift, double percent);
 
 /* ================================================================== a discrete-time schedule */
 /* The sigma table of a model trained on discrete timesteps (RadGeneratorDecl::train_steps), as

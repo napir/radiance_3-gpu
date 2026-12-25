@@ -74,7 +74,8 @@
  * pass's last layers as if the passes were one, and publishes them at once. The next trunk pass
  * adopts them when armed; an unarmed trunk pass publishes their host addresses again in
  * begin_pass, which the run phase calls before updating the weight tables. A draft pass in
- * between reads none of the trunk's layers and leaves them.
+ * between reads none of the trunk's layers and leaves them. They are the only thing the stager
+ * keeps in the ring between steps: whoever discards that memory calls forget_ring first.
  *
  * ---- trunk only --------------------------------------------------------------------------------
  *
@@ -123,6 +124,12 @@ public:
      * arms for, so this step's trunk pass stages that pass's first layers. */
     void set_next_prefill(bool more) { next_prefill_ = more; }
 
+    /* Between steps, before the ring's memory is given up (Engine::park discards the arena above
+     * its fixed region): the layers staged early go home, so the next pass stages them again
+     * instead of reading what the memory came back with. The caller drains the copies still on
+     * their way. */
+    void forget_ring();
+
     bool    enabled() const { return !layers_.empty(); }
     int64_t ring_bytes() const { return ring_; }
     /* The smallest pass, in tokens, the stager arms for; smaller steps read pooled experts in
@@ -142,6 +149,7 @@ private:
     std::vector<Layer>   layers_;      /* the routed layers, in first-op order */
     std::vector<int32_t> first_of_;    /* by op: the layer whose first op it is, or -1 */
     std::vector<int32_t> last_of_;     /* by op: the layer whose last op it is, or -1 */
+    std::vector<int32_t> span_of_;     /* by op: the layer whose [first op, last op] holds it, or -1 */
 
     /* One layer's place in the ring. [beg, end) is in bytes handed out since bring-up; the region
      * offset is beg modulo its size, and a place never straddles the region's end. */
@@ -308,6 +316,7 @@ private:
     int64_t              waits_ = 0;
     std::vector<Layer>   layers_;      /* the routed layers the stager covers, in first-op order */
     std::vector<int32_t> first_of_;    /* by op: the layer whose first op it is, or -1 */
+    std::vector<int32_t> span_of_;     /* by op: the layer whose [first op, last op] holds it, or -1 */
 
     Mover*   mover_ = nullptr;
     char*    buf_[2] = { nullptr, nullptr };
@@ -327,6 +336,7 @@ private:
     bool     pending_[2] = { false, false };     /* copies no stream has waited on yet */
     int32_t  holds_[2] = { -1, -1 };             /* the layer a buffer holds, or -1 */
     int32_t  cur_ = -1;                          /* the layer whose ops are being issued */
+    rad_op   cur_entry_ = RAD_NULL_HANDLE;       /* first op that entered cur_ */
 
     bool     armed_ = false;
     bool     first_op_ = false;
@@ -335,6 +345,7 @@ private:
     std::map<int32_t, int32_t> pass_last_;   /* by draft_pass: the last op such a pass issued */
     int64_t  whole_rows_ = 0;
     bool     whole_ = false;                 /* this pass reads every layer whole (whole_rows) */
+    bool     deposit_ = true;                /* false during pure prefill to avoid pool churn */
 
     bool will_issue(int32_t li) const;
     /* Whether layer `li` is read with counts, at its own trigger; otherwise it is read whole,

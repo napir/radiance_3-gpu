@@ -54,6 +54,7 @@ set(R4D_UNITS
   "r4d_attn_paged_h128_gqa8w|"
   # The same drafter at TP4: 4 queries per replicated KV head.
   "r4d_attn_paged_h128_gqa4w|"
+  "r4d_attn_paged_h128_gqa3|"
   # One query head per KV head at 128 wide: plain MHA, the Unlimited-OCR decoder (10 over 10).
   # Both legs, prefill and decode; see the file's header for why it is not a drafter-shaped unit.
   "r4d_attn_paged_h128_gqa1|"
@@ -100,6 +101,9 @@ set(R4D_UNITS
   # Unlimited-OCR's SAM tower: windowed attention with decomposed relative position.
   "r4d_sam_attn_bf16|"
   "r4d_nemotron_bf16|"
+  # NemoChonk-Nano's (mistrallarge5) elementwise ops: the clamped relu^2 between its expert GEMMs
+  # and the wide residual's read and write ports.
+  "r4d_nemochonk_elem_bf16|"
   # The image generator: attention over a paged prefix plus the pass's own rows, the causal
   # head_dim-128 dense form and the 1152-wide decoder head; plus the sampler, adaptive norm,
   # implicit-GEMM convolution and pixel ops.
@@ -125,6 +129,9 @@ set(R4D_UNITS
   "r4d_gdn_chunk_scan_k128_v128_c64_bf16|-mcumode"
   "r4d_gdn_kkt_solve_k128_c64_bf16|"
   "r4d_gdn_recurrent_update_k128_v128_bf16_fp32state|"
+  # NemoChonk's gated DeltaProduct: gdp_update (one wave a 32-row state slice) and gdp_chunk
+  # (the WY block with its exact-operand products on the matrix cores).
+  "r4d_gdp|"
   # The hyper-connection gated residual (in place of pre-norm plus residual add). hc_read is two
   # launches behind one entry point: the mix depends on every column of the low-rank waist, so it
   # needs a grid-wide barrier.
@@ -133,6 +140,10 @@ set(R4D_UNITS
   "r4d_mla|"
   "r4d_hca|"
   "r4d_ernie_dsa|"
+  # NemoChonk's sparse attention: the head_dim-256 MQA core over per-row slots (bf16 and the
+  # 528-byte FP8 row) and its power-of-two E4M3 quantisers.
+  "r4d_attn_mqa_sparse_h256|"
+  "r4d_quant_pow2_e4m3|"
   # Mamba-2's selective state update (Nemotron-H), the KDA kernel's register layout.
   # The all-reduce kernels share one instance (peer scratch, IPC-equivalent pointers, per-block
   # flags, device sequence counters) set up by one rendezvous across ranks, so all entry points
@@ -141,6 +152,7 @@ set(R4D_UNITS
   "r4d_ar_gather_2rank|"
   "r4d_ar_gather_Nrank|"
   "r4d_ar_oneshot_2rank_exact|"
+  "r4d_ar_wres_i8g|"
   "r4d_ar_oneshot_2rank_wht6|"
   "r4d_ar_oneshot_Nrank_exact|"
   "r4d_ar_twoshot_Nrank_exact|"
@@ -200,6 +212,7 @@ set(R4D_UNITS
   # Routed MoE: router, scatter, the grouped expert GEMM and gather, in one unit because
   # the other three only feed the GEMM.
   "r4d_moe|"
+  "r4d_router_sigmoid|"
   # Inkling 2 loop controller and plane-copy fusions (device-only).
   "r4d_inkling|"
   # The GEMMs over llama.cpp's native blocks (GGUF imports): gemm_nt_ggml, moe_gemm_ggml,

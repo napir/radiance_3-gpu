@@ -121,7 +121,7 @@ private:
     double  mean_     = 0.0;    /* the rejection reference */
 };
 
-/* Feedback controller for --mixed-step-target-ms. Completed mixed-step service time includes the
+/* Feedback controller for the scheduler mixed-step target. Completed mixed-step service time includes the
  * forward and drafter work, but not queueing or HTTP transport. Scale rows by target/observed when the
  * target is missed; grow only after three representative steps below 95% of the target and by at
  * most a quarter of the measured headroom. A one-quantum probe lets a conservative cap recover

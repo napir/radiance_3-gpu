@@ -10,7 +10,7 @@ using namespace avx;
 
 namespace {
 float softplus20(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
-enum class Score { Sigmoid, SqrtSoftplus, Softmax };
+enum class Score { Sigmoid, SigmoidLogit, SqrtSoftplus, Softmax };
 }
 
 AVX_KERNEL(ds41_vit_rope2d) {
@@ -107,6 +107,7 @@ AVX_KERNEL(router_scored_topk_vl) {
     const char* name = p_str(a, "score", "");
     Score score;
     if (!std::strcmp(name, "sigmoid")) score = Score::Sigmoid;
+    else if (!std::strcmp(name, "sigmoid_logit")) score = Score::SigmoidLogit;
     else if (!std::strcmp(name, "sqrtsoftplus")) score = Score::SqrtSoftplus;
     else if (!std::strcmp(name, "softmax")) score = Score::Softmax;
     else return RAD_E_UNSUPPORTED;
@@ -125,21 +126,23 @@ AVX_KERNEL(router_scored_topk_vl) {
         return RAD_E_SHAPE;
     for (int64_t r = 0; r < lg.shape[0]; ++r) {
         const RadTensor* bsel = ldi(&mask, r * laststride(&mask)) != 0 ? &vl : &bias;
-        float scores[512], ranked[512], chosen[512];
+        float raw[512], scores[512], ranked[512], chosen[512];
         int index[512];
         float mx = -INFINITY, den = 0;
         for (int64_t e = 0; e < ne; ++e) {
-            scores[e] = ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg));
+            raw[e] = scores[e] = ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg));
             mx = std::max(mx, scores[e]);
         }
         for (int64_t e = 0; e < ne; ++e) {
-            if (score == Score::Sigmoid) scores[e] = 1.0f / (1.0f + sc_exp(-scores[e]));
+            if (score == Score::Sigmoid || score == Score::SigmoidLogit)
+                scores[e] = 1.0f / (1.0f + sc_exp(-scores[e]));
             else if (score == Score::SqrtSoftplus) scores[e] = std::sqrt(softplus20(scores[e]));
             else { scores[e] = std::exp(scores[e] - mx); den += scores[e]; }
         }
         for (int64_t e = 0; e < ne; ++e) {
             if (score == Score::Softmax) scores[e] /= den;
-            ranked[e] = scores[e] + ldt(bsel, e * laststride(bsel));
+            ranked[e] = (score == Score::SigmoidLogit ? raw[e] : scores[e]) +
+                        ldt(bsel, e * laststride(bsel));
         }
         float total = 0;
         for (int64_t j = 0; j < k; ++j) {

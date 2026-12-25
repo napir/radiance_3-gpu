@@ -210,7 +210,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     d.image_cond = 1;
     d.max_lanes = kLanes;
     d.frames_out = m.rgb;
-    return rad_declare_video_generator(b, &d);
+    RAD_ARCH_TRY(rad_declare_video_generator(b, &d));
+    /* Around the reference's 50 steps at 5. */
+    return rad_gen_recommend(b, 30, 50, 4.0, 6.0);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {

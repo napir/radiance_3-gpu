@@ -1,0 +1,25 @@
+# nemochonk-nano-iq8r-head-tp4.recipe -- TP1/TP2/TP4-safe IQ8R trunk + int8 LM head recipe
+# (~55.3 GiB) for mistralai/NemoChonk-Nano-95B-A7B-Preview, keeping routed MXFP4 experts bit-exact.
+#
+# Why this differs from upstream `nemochonk-nano-iq8r-head.recipe`:
+# - Nano `gdp_out.weight` has K = 24 * 64 = 1536. At TP2 K/2 = 768 (divisible by 256), but at
+#   TP4 K/4 = 384, which is NOT divisible by 256 (`arch/common/rad_linear.h` rejects K % wg != 0).
+#   Using rotated `group=128` (`scale=bf16`) on `blk.*.gdp_out.weight` (384 % 128 == 0) keeps
+#   `gdp_out` at full rotated int8 (`i8a8h`) WMMA speed at TP1, TP2, AND TP4 (requires `GdpQ`
+#   per-linear `g8` probe on `gdp_o`, or leaving `gdp_out` BF16 on stock PR #1394).
+# - Includes `ffn_latent_out.weight` (K = 768 replicated, % 256 == 0) and `ffn_down_shexp.weight`
+#   (K = 4096 -> TP4 K/4 = 1024, % 256 == 0) once `NemoChonkMoe::declare_wire` wires `i8` pairs
+#   on `sff` and `ln`.
+
+blk.*.gdp_in.weight                 rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.gdp_out.weight                rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*blk.*.attn_qkv.weight              rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_output.weight           rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_idx_wq_b.weight         rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_up.weight                 rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_latent_in.weight         rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_latent_out.weight        rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_up_shexp.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_down_shexp.weight        rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+output.weight                       rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search

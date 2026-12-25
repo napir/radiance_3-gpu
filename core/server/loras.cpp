@@ -9,10 +9,7 @@
 namespace rad {
 namespace server {
 
-namespace {
-
-/* "name" or "name:strength" (the last ':' splits, so a name may hold one). */
-bool split_entry(const std::string& s, std::string* name, double* w) {
+bool split_lora(const std::string& s, std::string* name, double* w) {
     *w = 1.0;
     const size_t c = s.rfind(':');
     if (c != std::string::npos && c + 1 < s.size()) {
@@ -28,8 +25,6 @@ bool split_entry(const std::string& s, std::string* name, double* w) {
     return !name->empty();
 }
 
-}  /* namespace */
-
 int parse_loras(const Json& body, std::string* prompt,
                 std::vector<std::pair<std::string, double>>* out, std::string* field,
                 std::string* why) {
@@ -42,7 +37,7 @@ int parse_loras(const Json& body, std::string* prompt,
             std::string name;
             double w = 1.0;
             if (e.is_string()) {
-                if (!split_entry(e.get<std::string>(), &name, &w)) return false;
+                if (!split_lora(e.get<std::string>(), &name, &w)) return false;
             } else if (e.is_object()) {
                 if (!e.contains("name") || !e["name"].is_string()) return false;
                 name = e["name"].get<std::string>();
@@ -91,7 +86,7 @@ int parse_loras(const Json& body, std::string* prompt,
             if (close == std::string::npos) { p += prompt->substr(at); break; }
             std::string name;
             double w = 1.0;
-            if (!split_entry(prompt->substr(open + 6, close - open - 6), &name, &w)) {
+            if (!split_lora(prompt->substr(open + 6, close - open - 6), &name, &w)) {
                 *field = "prompt";
                 *why = "a <lora:...> tag names no adapter";
                 return RAD_E_INVAL;

@@ -473,12 +473,15 @@ struct DeviceBackend {
                                  int n_after, const RadEvent* done, int n_done, RadStream s);
     /* ---- rad_xp_after. Null where xp_list is, or RAD_E_UNSUPPORTED with nothing submitted. */
     int     (*xp_after)(int device, RadEvent ev);
-    /* ---- rad_event_dma_complete; null wherever event_dma is. Last, so a backend that fills this
-     * table by position leaves it null. */
+    /* ---- rad_event_dma_complete; null wherever event_dma is. */
     int     (*event_dma_complete)(RadEvent e, RadStream s);
     /* ---- HWS CP compute queue ceiling for pre-MES cards (e.g. RDNA2 gfx10* num_cp_queues);
      * 0 on MES/host/unknown backends where HWS runlist oversubscription does not apply. */
     int     (*hws_queue_cap)(int device);
+    /* ---- dev_trim_idle. Null on a backend that keeps no idle card resources. */
+    bool    (*trim_idle)(int device);
+    /* Like vram_used, but only this process's allocations. Null without a process counter. */
+    int     (*process_vram)(int device, int64_t* out);
 };
 
 
@@ -502,6 +505,7 @@ int     dev_peer_access(int self, int peer);
 
 /* The current backend's DeviceBackend::vram_used. */
 int     dev_vram_used(int device, int64_t* out);
+int     dev_process_vram(int device, int64_t* out);
 
 /* The current backend's DeviceBackend::code_mark and code_runs. Without them the mark is 0 and
  * every plugin runs (1). */
@@ -536,10 +540,21 @@ extern std::atomic<int64_t> dev_stuck_exit_ms;
  * disarms: the phase the flag exempts is only the engine's first. */
 extern std::atomic<bool> dev_engine_ready;
 
-/* The NUMA node GPU-accessible pinned host memory prefers, -1 for the node nearest each card.
- * Set from `memory.pinned-numa-node` before serving (the fleet validates the number); the AQL
- * backend reads it wherever it pins. A reload moves only what it pins after. */
+/* The NUMA node GPU-accessible pinned host memory prefers or binds to, -1 for the node nearest
+ * each card. Set from `memory.pinned-numa-node` and `memory.pinned-numa-policy` before serving;
+ * the AQL backend reads them wherever it pins. A reload moves only what it pins after. */
 extern std::atomic<int> dev_pinned_numa_node;
+extern std::atomic<bool> dev_pinned_numa_bind;
+
+/* Residency summary of pinned host ranges recorded by the device backend (0/empty on host). */
+struct PinnedNumaStats {
+    int     target_node   = -1;
+    int     spilled_node  = -1;
+    int64_t total_bytes   = 0;
+    int64_t spilled_bytes = 0;
+    int     mbind_errno   = 0;
+};
+PinnedNumaStats dev_pinned_numa_stats();
 
 /* Longest run of dispatches a played tape leaves unordered. Of any kTapeOverlapRun + 1
  * consecutive packets on a queue one carries the barrier bit, so a launched packet still proves
@@ -574,6 +589,8 @@ struct HostCopy {
     void*       host = nullptr;   /* pinned, `bytes` rounded up to the direct-I/O block */
     int64_t     bytes = 0;
     std::string file;             /* the disk tier's copy, when written */
+    uint64_t    file_dev = 0;     /* st_dev recorded at creation, checked on load */
+    uint64_t    file_ino = 0;     /* st_ino recorded at creation, checked on load */
     bool        on_disk = false;  /* `file` holds exactly what `host` holds (or held) */
 
     int64_t ram() const { return host ? bytes : 0; }
@@ -731,6 +748,12 @@ struct PageOut {
     std::string dir;
     /* The elastic ranges (the KV cache) are dropped, not copied. */
     bool        discard_elastic = false;
+    /* Host memory, within host_budget, that sealed chunks of an allocation its owner refills
+     * (dev_page_refilled) may take as host copies instead of leaving with an unmap: the restore
+     * then copies them back over the link and hands nothing to the owner, and the copy is kept
+     * for the next park, which leaves by a swap. A chunk past it, or whose host memory cannot be
+     * had, leaves with an unmap as before. 0, the default, copies none of them. */
+    int64_t     refill_budget = 0;
 };
 struct PageResult {
     std::map<int, int64_t> freed;   /* bytes unmapped on each card */
@@ -827,6 +850,9 @@ inline bool dev_downgrade_high_priority(int open_queues, int hws_queue_cap, cons
     if (hp_env && hp_env[0] == '1') return false;
     return hws_queue_cap > 0 && open_queues + 1 >= hws_queue_cap;
 }
+/* Release cached queues, mappings and kernel code. Only after the last engine (including
+ * parked engines) has left, with placement excluded. False if work still needs to drain. */
+bool    dev_trim_idle(int device);
 /* The device this thread last selected with rad_dev_set. */
 int     dev_current();
 /* The container at `path`, by an id for dev_page_source (the same path gives the same id). */
@@ -861,7 +887,9 @@ int dev_page_in_cleared(int owner);
  * mappings with nothing of the engine in flight (Engine::run_quiet). Returns the bytes moved, 0
  * when none is left, or an error (no device memory for them: the rest stays in host memory). */
 int64_t dev_page_promote(int owner, int64_t max_bytes,
-                         const std::function<int(const std::function<int()>&)>& quiet);
+                         const std::function<int(const std::function<int()>&)>& quiet,
+                         const std::function<int(const std::function<int()>&)>& pause = {},
+                         const std::function<int(const std::function<int()>&)>& copy_guard = {});
 /* Bytes of `owner`'s chunks served from host memory in place, on `device` (-1: all). */
 int64_t dev_page_live_bytes(int owner, int device = -1);
 /* Host memory all parked and kept copies hold (they are host-backed mappings, not pinned
@@ -908,6 +936,8 @@ void rad_dev_flush_stamps(void);
  * but no card runs the host backend instead of failing at the first hipMalloc. Configure decides
  * which kernels are compiled; this decides whether there is a card to run them. */
 const DeviceBackend* hip_backend_if_present(void);
+/* Passive amdgpu counters, in bytes (DRM card total and KFD process allocation). */
+int     read_vram_counter(int fd, int64_t* out);
 /* The HIP backend with streams, events, copies and fills replaced by AQL packets the engine writes
  * itself (aql.cpp). Aborts with the reason on a machine it cannot run on. */
 const DeviceBackend* aql_backend_if_present(void);

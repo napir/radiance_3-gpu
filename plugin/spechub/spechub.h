@@ -140,15 +140,14 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_propose_row(const RadMtpCoupleP
             s.count = 0;
             for (int i = 0; i < 8; ++i) { s.ids[i] = -1; s.q[i] = 0; }
         }
-    } else {
-        /* Greedy row: keep idx[0] untouched and record top-8 Q at T=1 with status=2 so
-         * adaptive depth can read head confidence without enabling stochastic coupling. */
+    } else if ((s.draw.mode & 0xFFu) == 0u && s.draw.card == c.card[row]) {
+        /* Greedy row: keep argmax proposal untouched, attach T=1 shortlist confidence law
+         * (status 2) so --draft-depth adaptive can stop early while verify stays strictly greedy. */
         const float* val = c.val + row * c.ld_val;
-        if (s.draw.card == c.card[row] &&
-            rad_mtp_couple_build_q(idx, val, c.vocab, &s)) {
+        if (rad_mtp_couple_build_q(idx, val, c.vocab, &s)) {
+            s.x = idx[0];
             s.status = 2;
         } else {
-            s.status = 0;
             s.count = 0;
             for (int i = 0; i < 8; ++i) { s.ids[i] = -1; s.q[i] = 0; }
         }

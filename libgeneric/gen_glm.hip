@@ -4,6 +4,8 @@
 #include "gen_chain.h"
 #include <climits>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -92,6 +94,86 @@ __global__ void __launch_bounds__(128)
     if (CH::on) gen_chain_done();
 }
 
+inline bool pf_small_on() {
+    const char* v = std::getenv("RADIANCE_DS41_PF_SMALL");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+/* Prefill fast path for bf16 weights: 256 threads (8 warps) cover a 16x16 output tile as
+ * 2 row groups x 4 col groups, each warp keeping the old 8x4 register tile and lane k order.
+ * The x and bf16 w tiles for Kt=128 are staged once in LDS as float, so the four col groups
+ * share x and the two row groups share w instead of every wave reloading them from global. */
+template <class CH>
+__global__ __launch_bounds__(256) void
+    gemm_nt_f32_lds_kernel(const uint16_t* x, const void* w_raw, float* y, long xp, long wp,
+                           long yp, int m, int n, int k) {
+    if (CH::on) gen_chain_wait();
+    (void)n;
+    constexpr int BR = 16, BC = 16, BK = 128;
+    __shared__ float sx[BR][BK];
+    __shared__ float sw[BC][BK];
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int n0 = blockIdx.x * BC, r0 = blockIdx.y * BR;
+    const int srow = tid >> 4, soff = (tid & 15) * 8;
+    int xrow = r0 + srow;
+    if (xrow >= m) xrow = m - 1;
+    const uint16_t* w = (const uint16_t*)w_raw;
+    const int warp = tid >> 5, colg = warp & 3, rowg = warp >> 2;
+    const int c0 = n0 + colg * 4, rr0 = r0 + rowg * 8;
+    float sum[8][4];
+#pragma unroll
+    for (int q = 0; q < 8; ++q)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) sum[q][c] = 0.0f;
+    for (int kt = 0; kt < k; kt += BK) {
+        const uint4 xr = *reinterpret_cast<const uint4*>(x + (long)xrow * xp + kt + soff);
+        const uint4 wr = *reinterpret_cast<const uint4*>(w + (long)(n0 + srow) * wp + kt + soff);
+        sx[srow][soff + 0] = bf16_to_f32((uint16_t)(xr.x & 0xffffu));
+        sx[srow][soff + 1] = bf16_to_f32((uint16_t)(xr.x >> 16));
+        sx[srow][soff + 2] = bf16_to_f32((uint16_t)(xr.y & 0xffffu));
+        sx[srow][soff + 3] = bf16_to_f32((uint16_t)(xr.y >> 16));
+        sx[srow][soff + 4] = bf16_to_f32((uint16_t)(xr.z & 0xffffu));
+        sx[srow][soff + 5] = bf16_to_f32((uint16_t)(xr.z >> 16));
+        sx[srow][soff + 6] = bf16_to_f32((uint16_t)(xr.w & 0xffffu));
+        sx[srow][soff + 7] = bf16_to_f32((uint16_t)(xr.w >> 16));
+        sw[srow][soff + 0] = bf16_to_f32((uint16_t)(wr.x & 0xffffu));
+        sw[srow][soff + 1] = bf16_to_f32((uint16_t)(wr.x >> 16));
+        sw[srow][soff + 2] = bf16_to_f32((uint16_t)(wr.y & 0xffffu));
+        sw[srow][soff + 3] = bf16_to_f32((uint16_t)(wr.y >> 16));
+        sw[srow][soff + 4] = bf16_to_f32((uint16_t)(wr.z & 0xffffu));
+        sw[srow][soff + 5] = bf16_to_f32((uint16_t)(wr.z >> 16));
+        sw[srow][soff + 6] = bf16_to_f32((uint16_t)(wr.w & 0xffffu));
+        sw[srow][soff + 7] = bf16_to_f32((uint16_t)(wr.w >> 16));
+        __syncthreads();
+        const int xb = rowg * 8, wb = colg * 4;
+#pragma unroll 1
+        for (int t = 0; t < 4; ++t) {
+            const int kk = lane + 32 * t;
+            float vx[8], vw[4];
+#pragma unroll
+            for (int q = 0; q < 8; ++q) vx[q] = sx[xb + q][kk];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) vw[c] = sw[wb + c][kk];
+#pragma unroll
+            for (int q = 0; q < 8; ++q)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) sum[q][c] = fmaf(vx[q], vw[c], sum[q][c]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int q = 0; q < 8; ++q)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) sum[q][c] = gen_wave_sum32(sum[q][c]);
+    if (lane == 0)
+#pragma unroll
+        for (int q = 0; q < 8; ++q)
+            if (rr0 + q < m)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) y[(long)(rr0 + q) * yp + c0 + c] = sum[q][c];
+    if (CH::on) gen_chain_done();
+}
+
 template <int R, int C, int U = 1, bool WBF16 = false>
 int gemm_f32_tile(RadStream stream, const RadTensor& x, const RadTensor& w, const RadTensor& y,
                   long n, long k, bool chain) {
@@ -102,6 +184,71 @@ int gemm_f32_tile(RadStream stream, const RadTensor& x, const RadTensor& w, cons
                     dim3((unsigned)((n + 4 * C - 1) / (4 * C)), (unsigned)((m + R - 1) / R)),
                     dim3(128), 0, (const uint16_t*)x.data, w.data, (float*)y.data, x.stride[0],
                     w.stride[0], y.stride[0], (int)m, (int)n, (int)k);
+}
+
+// V adjacent original lanes per physical lane. Preserve per-column,
+// per-token 160-step FP32 FMA order, then use exactly the XOR tree in
+// gen_wave_sum32. The final log2(V) steps use local registers.
+template <int V, int R, int C, int U, class CH>
+__global__ __launch_bounds__(128) void router_pair_kernel(const uint16_t* __restrict__ x,
+                                                          const uint16_t* __restrict__ w,
+                                                          float* __restrict__ y, int xp, int wp, int yp) {
+    static_assert((V == 2 || V == 4) && 6 % R == 0 && 384 % (4 * V * C) == 0 && 160 % U == 0);
+    using Vec = uint32_t __attribute__((ext_vector_type(V / 2)));
+    constexpr int W = 32 / V;
+    const uint32_t lane = threadIdx.x % W;
+    const uint32_t c0 = (blockIdx.x * (4 * V) + threadIdx.x / W) * C;
+    const uint32_t r0 = blockIdx.y * R;
+    if (CH::on) gen_chain_wait();
+    float out[R][C][V] = {};
+#pragma unroll 1
+    for (unsigned i = 0; i < 160; i += U) {
+        Vec b[U][C], a[U][R];
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+#pragma unroll
+            for (int c = 0; c < C; c++)
+                b[u][c] = *(const Vec*)(w + (c0 + c) * wp + V * lane + 32u * (i + u));
+#pragma unroll
+            for (int r = 0; r < R; r++)
+                a[u][r] = *(const Vec*)(x + (r0 + r) * xp + V * lane + 32u * (i + u));
+        }
+#pragma unroll
+        for (int u = 0; u < U; u++)
+#pragma unroll
+            for (int j = 0; j < V; j++)
+#pragma unroll
+                for (int r = 0; r < R; r++)
+#pragma unroll
+                    for (int c = 0; c < C; c++)
+                        out[r][c][j] =
+                            fmaf(bf16_to_f32(uint16_t(a[u][r][j / 2] >> (16 * (j & 1)))),
+                                 bf16_to_f32(uint16_t(b[u][c][j / 2] >> (16 * (j & 1)))), out[r][c][j]);
+    }
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+#pragma unroll
+        for (int c = 0; c < C; c++) {
+#pragma unroll
+            for (int mask = W / 2; mask; mask /= 2)
+#pragma unroll
+                for (int j = 0; j < V; j++)
+                    out[r][c][j] += __shfl_xor(out[r][c][j], mask, 32);
+#pragma unroll
+            for (int mask = V / 2; mask; mask /= 2)
+#pragma unroll
+                for (int j = 0; j < mask; j++)
+                    out[r][c][j] += out[r][c][j + mask];
+            if (!lane) y[(r0 + r) * yp + c0 + c] = out[r][c][0];
+        }
+    }
+    if (CH::on) gen_chain_done();
+}
+template <int V, int R, int C, int U, class CH>
+int router_pair(RadStream stream, const RadTensor& x, const RadTensor& w, const RadTensor& y) {
+    return GEN_EMIT(stream, (router_pair_kernel<V, R, C, U, CH>), dim3(384u / (4 * V * C), 6u / R),
+                    dim3(128), 0, (const uint16_t*)x.data, (const uint16_t*)w.data, (float*)y.data,
+                    (int)x.stride[0], (int)w.stride[0], (int)y.stride[0]);
 }
 
 int gemm_f32_body(const RadArgs* a, RadStream stream) {
@@ -125,7 +272,23 @@ int gemm_f32_body(const RadArgs* a, RadStream stream) {
         return RAD_E_SHAPE;
     const long rows = x.shape[0];
     const bool chain = gen_geti_or(a, "chain", 0) != 0;
+    if (w_bf16 && rows == 6 && n == 384 && k == 5120 && x.stride[0] <= 65536 && y.stride[0] <= 65536 &&
+        w.stride[0] <= 65536 && !(x.stride[0] % 4) && !(w.stride[0] % 4) && !(uintptr_t(x.data) & 7) &&
+        !(uintptr_t(w.data) & 7)) {
+        return chain ? router_pair<2, 2, 2, 16, r4dchain>(stream, x, w, y)
+                     : router_pair<2, 2, 2, 16, GenUnchained>(stream, x, w, y);
+    }
     if (w_bf16) {
+        const bool pf = pf_small_on() && rows >= 64 && (n % 16) == 0 && (k % 128) == 0 &&
+                        (x.stride[0] % 8) == 0 && (w.stride[0] % 8) == 0 &&
+                        (((uintptr_t)x.data) & 15) == 0 && (((uintptr_t)w.data) & 15) == 0;
+        if (pf)
+            return GEN_EMIT(stream,
+                            (chain ? gemm_nt_f32_lds_kernel<r4dchain>
+                                   : gemm_nt_f32_lds_kernel<GenUnchained>),
+                            dim3((unsigned)(n / 16), (unsigned)((rows + 15) / 16)), dim3(256), 0,
+                            (const uint16_t*)x.data, w.data, (float*)y.data, x.stride[0],
+                            w.stride[0], y.stride[0], (int)rows, (int)n, (int)k);
         if (n <= 8) return gemm_f32_tile<4, 1, 1, true>(stream, x, w, y, n, k, chain);
         if (rows <= 16 || (rows < 64 && n < 128))
             return gemm_f32_tile<2, 2, 16, true>(stream, x, w, y, n, k, chain);
@@ -255,35 +418,39 @@ int clamped_body(const RadArgs* a, RadStream stream, bool step = false) {
                     limit, rows);
 }
 
+template <class CH = GenUnchained>
 __global__ void __launch_bounds__(256)
     swiglu_clamped_quant_kernel(const uint16_t* gu, uint16_t* y, uint8_t* q, float* s, long gp,
-                                long yp, long qp, long sp, int n, int nkb, float limit) {
-    const long r = blockIdx.x;
+                                long yp, long qp, long sp, int n, int nkb, float limit, long rows) {
+    if constexpr (CH::on) gen_chain_wait_vec();
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
-    for (int kb = wave; kb < nkb; kb += (int)(blockDim.x >> 5)) {
-        const int c0 = kb * 128 + lane * 4;
-        float v[4], m = 0.0f;
+    for (long r = blockIdx.x; r < rows; r += gridDim.x) {
+        for (int kb = wave; kb < nkb; kb += (int)(blockDim.x >> 5)) {
+            const int c0 = kb * 128 + lane * 4;
+            float v[4], m = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int c = c0 + j;
-            v[j] = 0.0f;
-            if (c < n) {
-                const float g = fminf(bf16_to_f32(gu[r * gp + c]), limit);
-                const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + c]), -limit), limit);
-                const uint16_t h = f32_to_bf16((g / (1.0f + expf(-g))) * u);
-                if (y) y[r * yp + c] = h;
-                v[j] = bf16_to_f32(h);
+            for (int j = 0; j < 4; ++j) {
+                const int c = c0 + j;
+                v[j] = 0.0f;
+                if (c < n) {
+                    const float g = fminf(bf16_to_f32(gu[r * gp + c]), limit);
+                    const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + c]), -limit), limit);
+                    const uint16_t h = f32_to_bf16((g / (1.0f + expf(-g))) * u);
+                    if (y) y[r * yp + c] = h;
+                    v[j] = bf16_to_f32(h);
+                }
             }
-        }
 #pragma unroll
-        for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[j]));
-        m = gen_wave_max32(m);
-        const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
-        if (!lane) s[r * sp + kb] = sc;
-        const float inv = 1.0f / sc;
-        const uint32_t pk = gen_q8_pack4<false>(v[0], v[1], v[2], v[3], inv);
-        if (c0 < n) *(uint32_t*)(q + r * qp + c0) = pk;
+            for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[j]));
+            m = gen_wave_max32(m);
+            const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
+            if (!lane) s[r * sp + kb] = sc;
+            const float inv = 1.0f / sc;
+            const uint32_t pk = gen_q8_pack4<false>(v[0], v[1], v[2], v[3], inv);
+            if (c0 < n) __builtin_memcpy(q + r * qp + c0, &pk, sizeof(pk));
+        }
     }
+    if constexpr (CH::on) gen_chain_done();
 }
 
 int clamped_quant_body(const RadArgs* a, RadStream stream) {
@@ -297,18 +464,25 @@ int clamped_quant_body(const RadArgs* a, RadStream stream) {
         return RAD_E_DTYPE;
     if (gen_geti_or(a, "group", 128) != 128 || n < 4 || n % 4 || n > INT_MAX / 2 ||
         !std::isfinite(limit) || limit <= 0 || !gu.data || !q.data || !sc.data || gu.rank != 2 ||
-        q.rank != 2 || sc.rank != 2 || gu.shape[0] < 1 || gu.shape[0] > 65535 ||
-        gu.shape[1] != 2 * n || q.shape[0] != gu.shape[0] || q.shape[1] != n ||
-        sc.shape[0] != gu.shape[0] || sc.shape[1] != nkb || gu.stride[1] != 1 || q.stride[1] != 1 ||
-        sc.stride[1] != 1 || gu.stride[0] < 2 * n || q.stride[0] < n || sc.stride[0] < nkb ||
+        q.rank != 2 || sc.rank != 2 || gu.shape[0] < 1 || gu.shape[1] != 2 * n ||
+        q.shape[0] != gu.shape[0] || q.shape[1] != n || sc.shape[0] != gu.shape[0] ||
+        sc.shape[1] != nkb || gu.stride[1] != 1 || q.stride[1] != 1 || sc.stride[1] != 1 ||
+        gu.stride[0] < 2 * n || q.stride[0] < n || sc.stride[0] < nkb ||
         (y && (y->rank != 2 || y->shape[0] != gu.shape[0] || y->shape[1] != n ||
                y->stride[1] != 1 || y->stride[0] < n)))
         return RAD_E_SHAPE;
+    const long rows = gu.shape[0];
     const unsigned thr = (unsigned)(nkb < 8 ? nkb : 8) * 32u;
-    return GEN_EMIT(stream, swiglu_clamped_quant_kernel, dim3((unsigned)gu.shape[0]), dim3(thr), 0,
+    const dim3 grid((unsigned)(rows < kSwiRowsGrid ? rows : kSwiRowsGrid));
+    if (gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(rows))
+        return GEN_EMIT(stream, swiglu_clamped_quant_kernel<r4dchain>, grid, dim3(thr), 0,
+                        (const uint16_t*)gu.data, y ? (uint16_t*)y->data : (uint16_t*)nullptr,
+                        (uint8_t*)q.data, (float*)sc.data, gu.stride[0], y ? (long)y->stride[0] : 0L,
+                        q.stride[0], sc.stride[0], (int)n, (int)nkb, limit, rows);
+    return GEN_EMIT(stream, swiglu_clamped_quant_kernel<GenUnchained>, grid, dim3(thr), 0,
                     (const uint16_t*)gu.data, y ? (uint16_t*)y->data : (uint16_t*)nullptr,
                     (uint8_t*)q.data, (float*)sc.data, gu.stride[0], y ? (long)y->stride[0] : 0L,
-                    q.stride[0], sc.stride[0], (int)n, (int)nkb, limit);
+                    q.stride[0], sc.stride[0], (int)n, (int)nkb, limit, rows);
 }
 
 __global__ void swiglu_oss_kernel(const uint16_t* gu, uint16_t* y, long gp, long yp, int n,

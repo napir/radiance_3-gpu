@@ -590,8 +590,38 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
     const ojson& msgs = alias_reasoning(messages, &aliased) ? aliased : messages;
 
     common_chat_templates_inputs in;
+    auto parse_messages = [&](const ojson& input) {
+        auto parsed = common_chat_msgs_parse_oaicompat(input);
+        // The DeepSeek template reserves IMG for structured image blocks.
+        // Preserve quoted diagnostics in history without creating media slots.
+        static const std::string marker = "<｜deepseek_image｜>";
+        if (impl_->src.find(marker) != std::string::npos &&
+            impl_->src.find("Message content contains image special token") != std::string::npos) {
+            auto escape = [](std::string& text) {
+                auto pos = text.find(marker);
+                if (pos == std::string::npos) return;
+                std::string out;
+                size_t start = 0;
+                do {
+                    out.append(text, start, pos - start);
+                    out += R"(\u003c)";
+                    start = pos + 1;
+                    pos = text.find(marker, start);
+                } while (pos != std::string::npos);
+                out.append(text, start);
+                text.swap(out);
+            };
+            for (auto& msg : parsed) {
+                escape(msg.content);
+                escape(msg.reasoning_content);
+                for (auto& part : msg.content_parts)
+                    if (part.type == "text") escape(part.text);
+            }
+        }
+        return parsed;
+    };
     try {
-        in.messages = common_chat_msgs_parse_oaicompat(msgs);
+        in.messages = parse_messages(msgs);
         if (tools.is_array() && !tools.empty())
             in.tools = common_chat_tools_parse_oaicompat(tools);
         in.tool_choice = common_chat_tool_choice_parse_oaicompat(opt.tool_choice);
@@ -637,7 +667,7 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
         bool served = false;
         if (lead_system(msgs, &merged)) {
             try {
-                in.messages = common_chat_msgs_parse_oaicompat(merged);
+                in.messages = parse_messages(merged);
                 p = common_chat_templates_apply(impl_->tmpls.get(), in);
                 served = true;
                 static std::atomic<bool> said{ false };

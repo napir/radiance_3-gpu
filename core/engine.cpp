@@ -21,6 +21,7 @@
 #include "gen_config.h"
 #include "kvstream/bringup.h"
 #include "kvstream/stage.h"
+#include "runtime/xprefetch.h"
 #include "sample/accept.h"
 #include "sched/scheduler.h"
 #include "server/bridges.h"
@@ -54,35 +55,32 @@
 
 namespace rad {
 
-/* Writer-preferring per-card step/remap gate: concurrent TP=1 engines take shared locks and run
- * in parallel, TP>=2 engines and TpCardPause take exclusive locks in ascending card order, and
- * waiting writers block new readers so continuous traffic never starves VMem remaps. */
+/* Fair FIFO per-card step/remap gate: every GPU step (TP=1 and TP>=2) and every TpCardPause
+ * acquires its cards' gates exclusively in ascending card order. Serializing per-card GPU steps
+ * prevents concurrent HSA compute/copy queues on the same card from triggering MES CWSR wave
+ * preemption (which exposes gfx1201 CWSR state-restore hazards) and prevents refill_weights'
+ * host-pinned KFD maps from colliding with co-resident kernels. Strict FIFO tickets prevent any
+ * starvation between TP=1, TP>=2, and VMem remaps, while single-model workloads stay uncontended
+ * (`waiting == 0`) and keep ahead-pipelining with zero per-step lock overhead. */
 struct CardGate {
     std::mutex mu;
     std::condition_variable cv;
-    int readers = 0;
-    int writers_waiting = 0;
-    bool writer = false;
+    uint64_t next_ticket = 0;
+    uint64_t serving = 0;
+    std::atomic<int> waiting{0};
 
-    void lock_shared() {
+    void lock() {
         std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [&] { return !writer && writers_waiting == 0; });
-        ++readers;
+        const uint64_t my = next_ticket++;
+        if (my != serving) {
+            waiting.fetch_add(1, std::memory_order_release);
+            cv.wait(lk, [&] { return my == serving; });
+            waiting.fetch_sub(1, std::memory_order_acq_rel);
+        }
     }
-    void unlock_shared() {
+    void unlock() {
         std::lock_guard<std::mutex> lk(mu);
-        if (--readers == 0 && writers_waiting > 0) cv.notify_all();
-    }
-    void lock_exclusive() {
-        std::unique_lock<std::mutex> lk(mu);
-        ++writers_waiting;
-        cv.wait(lk, [&] { return !writer && readers == 0; });
-        --writers_waiting;
-        writer = true;
-    }
-    void unlock_exclusive() {
-        std::lock_guard<std::mutex> lk(mu);
-        writer = false;
+        ++serving;
         cv.notify_all();
     }
 };
@@ -146,8 +144,19 @@ bool tp_gate_contended(const std::vector<int>& cards) {
         }
         auto pit = g_tp_pause.find(c);
         if (pit != g_tp_pause.end() && pit->second > 0) return true;
+        auto git = g_tp_card_gate.find(c);
+        if (git != g_tp_card_gate.end() && git->second &&
+            git->second->waiting.load(std::memory_order_acquire) > 0)
+            return true;
     }
     return false;
+}
+
+static std::vector<int> all_active_cards_locked() {
+    std::vector<int> out;
+    for (const auto& [card, cnt] : g_card_active)
+        if (cnt > 0) out.push_back(card);
+    return out;
 }
 
 TpStepLock::TpStepLock(const std::vector<int>& cards, bool acquire) {
@@ -163,23 +172,13 @@ TpStepLock::TpStepLock(const std::vector<int>& cards, bool acquire) {
             gates.push_back(p.get());
         }
     }
-    /* TP>=2 engines lock exclusively to prevent cross-GPU spin-wait all-reduce deadlocks;
-     * single-card engines take a shared lock so concurrent TP=1 engines keep running in
-     * parallel and only pause when TpCardPause takes an exclusive lock for VMem remaps. */
-    exclusive = sorted.size() > 1;
-    for (CardGate* g : gates) {
-        if (exclusive) g->lock_exclusive();
-        else           g->lock_shared();
-    }
+    for (CardGate* g : gates) g->lock();
     ++t_tp_step_lock_depth;
 }
 
 TpStepLock::~TpStepLock() {
     if (gates.empty()) return;
-    for (size_t i = gates.size(); i-- > 0;) {
-        if (exclusive) gates[i]->unlock_exclusive();
-        else           gates[i]->unlock_shared();
-    }
+    for (size_t i = gates.size(); i-- > 0;) gates[i]->unlock();
     --t_tp_step_lock_depth;
 }
 
@@ -189,13 +188,15 @@ TpCardPause::TpCardPause(const std::vector<int>& c) {
                 "skipping pause to avoid self-deadlock");
         return;
     }
-    const std::vector<int> sorted = sorted_unique_cards(c);
-    if (sorted.empty()) return;
+    /* Pause every active card in the process (not just `c`), because dev_settle_maps() and
+     * pinned host alloc/free (hsa_amd_memory_lock_to_pool / unlock) modify KFD page tables and
+     * flush TLBs across all cards in G().dev. Empty `c` explicitly requests pausing all active
+     * cards. Always acquired in strictly ascending card order to match TpStepLock. */
+    std::vector<int> targets;
     {
         std::lock_guard<std::mutex> lk(g_tp_mu);
-        for (int card : sorted) {
-            auto it = g_card_active.find(card);
-            if (it == g_card_active.end() || it->second <= 0) continue;
+        targets = all_active_cards_locked();
+        for (int card : targets) {
             ++g_tp_pause[card];
             cards.push_back(card);
             auto& p = g_tp_card_gate[card];
@@ -203,11 +204,12 @@ TpCardPause::TpCardPause(const std::vector<int>& c) {
             gates.push_back(p.get());
         }
     }
-    for (CardGate* g : gates) g->lock_exclusive();
+    (void)c;
+    for (CardGate* g : gates) g->lock();
 }
 
 TpCardPause::~TpCardPause() {
-    for (size_t i = gates.size(); i-- > 0;) gates[i]->unlock_exclusive();
+    for (size_t i = gates.size(); i-- > 0;) gates[i]->unlock();
     gates.clear();
     if (cards.empty()) return;
     std::lock_guard<std::mutex> lk(g_tp_mu);
@@ -215,6 +217,21 @@ TpCardPause::~TpCardPause() {
         auto it = g_tp_pause.find(card);
         if (it != g_tp_pause.end() && it->second > 0) --it->second;
     }
+}
+
+int run_with_card_pause(const std::vector<int>& cards, const std::function<int()>& fn) {
+    TpCardPause pause(cards);
+    return fn ? fn() : RAD_OK;
+}
+
+int run_with_all_cards_pause(const std::function<int()>& fn) {
+    TpCardPause pause({});
+    return fn ? fn() : RAD_OK;
+}
+
+int run_with_step_lock(const std::vector<int>& cards, const std::function<int()>& fn) {
+    TpStepLock lock(cards, true);
+    return fn ? fn() : RAD_OK;
 }
 
 /* The operator's RADIANCE_* names, captured at construction for the diagnostics report. */
@@ -452,8 +469,11 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
      * the arena lent keeps the arena copied. */
     /* Reclaim can itself submit copies. Any failure aborts the handoff before paging or
      * discarding memory, and leaves the engine owned and charged for a fenced retry. */
-    auto refuse = [&](int status, const char* operation) {
-        memory_fence_status_.store(status, std::memory_order_release);
+    auto refuse = [&](int status, const char* operation, bool fence_failed = false) {
+        /* Only a failed device fence leaves the step loop unable to trust stream ordering and
+         * forces a fenced retry. Recall/slab/loan errors abort before paging or discarding any
+         * memory and leave the resident model serving after reattach. */
+        if (fence_failed) memory_fence_status_.store(status, std::memory_order_release);
         (void)xflex_settle();
         *why = std::string(operation) + "; memory remains owned";
         hold_release();
@@ -468,6 +488,9 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
                 if (const int rc = r->mover.reclaim(lender, 0, &r->heat); rc < 0)
                     return refuse(rc, "recalling expert slots failed");
         }
+        /* A prompt chunk cut here left the next chunk's first layers staged in the arena's top,
+         * which is discarded below. */
+        r->stager.forget_ring();
         if (r->heat.enabled())
             if (const int rc = r->mover.drop_slab(&r->heat, &spare); rc < 0)
                 return refuse(rc, "emptying the expert slab failed");
@@ -475,7 +498,8 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
         if (r->ctx.arena_base() && top > fixed && r->mover.loan_held(Mover::kLendArena) == 0)
             spare.push_back({ (const char*)r->ctx.arena_base() + fixed, top - fixed });
     }
-    if (const int rc = drain_streams(); rc < 0) return refuse(rc, "post-recall device fence failed");
+    if (const int rc = drain_streams(); rc < 0)
+        return refuse(rc, "post-recall device fence failed", true);
     int unback_rc = RAD_OK;
     const char* unback_op = nullptr;
     {
@@ -721,7 +745,7 @@ int64_t Engine::xflex_give(int64_t bytes) {
  * left fewer pages on one rank than the fleet's conservative maximum reports. Never skip those
  * pages just because another rank still has them. A failed grow keeps its partial backing
  * charged and its old loans unchanged; rolling back the whole range could unmap live experts. */
-int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory) {
+int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory, const std::vector<int>& cards) {
     if (bytes <= 0 || memory.rank_count() != ranks_.size()) return RAD_E_INVAL;
     int64_t missing = 0;
     for (size_t rank = 0; rank < ranks_.size(); ++rank) {
@@ -730,12 +754,12 @@ int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory) {
         missing = std::max(missing, bytes - range.committed_bytes(range.size() - bytes, bytes));
     }
     const bool granted = missing > 0;
-    if (granted && !broker_->flex_grow(rank_devices(), missing)) return RAD_E_FULL;
+    if (granted && !broker_->flex_grow(cards, missing)) return RAD_E_FULL;
     struct Reservation {
         VramBroker* broker;
         ~Reservation() { if (broker) broker->flex_done(); }
     } reservation{granted ? broker_ : nullptr};
-    TpCardPause pause(rank_devices());
+    TpCardPause pause(cards);
     for (size_t rank = 0; rank < ranks_.size(); ++rank) {
         int status = memory.select(rank);
         if (status >= 0) {
@@ -778,14 +802,13 @@ int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory) {
 }
 
 /* Every tenth of a second on the step loop. While recently busy, or restoring backing a
- * peer's recall removed, the slab grows a GiB at a time into memory the fleet says no model
+ * peer's recall removed, the slab grows by up to a GiB into memory the fleet says no model
  * holds. Idle restoration stops at its previous watermark and never advertises eviction demand.
- * The slab grows
- * again only once the units fill what it already has, leaving no more than the turnover slots and
+ * The slab grows again only once the units fill what it already has, leaving no more than the turnover slots and
  * half a step empty (an empty slot is VRAM nothing uses). A refusal is remembered, so the fleet
  * can make room for it (expert_flex_wanted), and asked again a second later; a backing that fails
  * waits five seconds. */
-void Engine::xflex_tick(bool busy) {
+void Engine::xflex_tick(bool busy, const std::vector<int>& cards) {
     if (xflex_cap_ <= 0 || !broker_) return;
     const uint64_t now = rad_mono_ns();
     if (busy) xflex_busy_ns_ = now;
@@ -809,10 +832,22 @@ void Engine::xflex_tick(bool busy) {
     if (now < xflex_retry_ns_ || (idle_restore && !xflex_restore_.ready(now))) return;
     const Mover& m0 = ranks_[0]->mover;
     const int64_t g = std::max<int64_t>(VMem::granularity(), 1);
-    const int64_t step = std::min<int64_t>(((int64_t)1 << 30) / g * g, limit - usable);
-    /* Still filling: what the loans offer and no unit holds, past the slots kept free for swaps. */
-    const int64_t kept = m0.turnover_bytes();
-    if (usable == cur && m0.flex_offered_bytes() - m0.flex_used_bytes() > kept + step / 2) return;
+    int64_t step = std::min<int64_t>(((int64_t)1 << 30) / g * g, limit - usable);
+    if (usable == cur) {
+        const int64_t spare = m0.flex_offered_bytes() - m0.flex_used_bytes() - m0.turnover_bytes();
+        if (spare > step / 2) return;
+        /* Fit the tail of the tightest card without remapping for every spare page. Only
+         * size ordinary growth here: a repair can need fewer pages than its loan delta.
+         * Room is a hint; flex_grow still reserves the exact bytes across all ranks. */
+        const int64_t chunk = align_up(int64_t{128} << 20, g);
+        if (step > chunk) {
+            const int64_t room = broker_->flex_room(cards);
+            if (room < step) {
+                step = room / chunk * chunk;
+                if (step > 0 && spare > step / 2) return;
+            }
+        }
+    }
     struct RankMemory final : ExpertMemoryOps {
         std::vector<std::unique_ptr<Rank>>& ranks;
         explicit RankMemory(std::vector<std::unique_ptr<Rank>>& r) : ranks(r) {}
@@ -821,7 +856,7 @@ void Engine::xflex_tick(bool busy) {
         int select(size_t rank) override { return rad_dev_set(ranks[rank]->device); }
     } memory(ranks_);
     const int64_t to = usable + step;
-    const int status = xflex_grow_to(to, memory);
+    const int status = step > 0 ? xflex_grow_to(to, memory, cards) : RAD_E_FULL;
     (void)rad_dev_set(ranks_[0]->device);
     if (status < 0) {
         if (status == RAD_E_FULL) {
@@ -861,14 +896,21 @@ int64_t Engine::release_host_spare() {
     ck_slot_   = ck_store_.slot_bytes();
     ck_cap_    = ck_store_.cap_bytes();
     ck_pinned_ = ck_store_.pinned_bytes();
-    ck_store_.close();
+    {
+        TpCardPause pause(rank_devices());
+        ck_store_.close();
+    }
     ck_released_.store(true, std::memory_order_release);
     return ck_pinned_;
 }
 
 int Engine::repin_host_spare(std::string* why) {
     if (!ck_released_.load()) return RAD_OK;
-    const int rc = ck_store_.open(ck_slot_, ck_cap_);
+    int rc = RAD_OK;
+    {
+        TpCardPause pause(rank_devices());
+        rc = ck_store_.open(ck_slot_, ck_cap_);
+    }
     if (rc != RAD_OK) {
         *why = "the checkpoint slots' " + humanb(ck_pinned_) +
                " of pinned host memory could not be pinned again: " + rad_strerror(rc);
@@ -886,22 +928,35 @@ int Engine::page_back_in(int64_t* left) {
         TpCardPause pause(rank_devices());
         if (const int rc = dev_page_in_begin(owner_, left, &refill); rc < 0) return rc;
     }
-    /* The refill's writes wait for the begin's clears of recycled chunks, which run beside its
-     * first read. Run refill without holding TpCardPause so co-resident models keep serving
-     * during disk I/O, then pause active GPU steps on the cards for elastic VMem commits and
-     * page-table swaps/flushes. */
-    const int frc = refill_weights(refill, "restore", [this] { return dev_page_in_cleared(owner_); });
+    /* Hold the card gate across all active cards while refill_weights() pins host staging buffers
+     * and issues async GPU copy blits, so neither its KFD host-pin lock/unlock nor its GPU copy
+     * stream collides with a co-resident model's active compute kernels. */
+    int frc = RAD_OK;
+    {
+        std::vector<int> hold_cards = rank_devices();
+        {
+            std::lock_guard<std::mutex> lk(g_tp_mu);
+            const std::vector<int> active = all_active_cards_locked();
+            hold_cards.insert(hold_cards.end(), active.begin(), active.end());
+        }
+        TpStepLock gpu_active(hold_cards, true);
+        frc = refill_weights(refill, "restore", [this] { return dev_page_in_cleared(owner_); });
+    }
     int erc = RAD_OK;
     std::string elastic_why;
     int irc = RAD_OK;
     {
         TpCardPause pause(rank_devices());
-        erc = dev_page_in_elastic(owner_);
-        if (erc < 0) {
-            const char* w = rad_dev_last_error();
-            elastic_why = w && *w ? w : rad_strerror(erc);
-        }
+        /* Drain in-flight page-in copies and swap their mappings BEFORE committing elastic VMem
+         * ranges and settling page tables on the same cards. */
         irc = dev_page_in_end(owner_);
+        if (frc >= 0 && irc >= 0) {
+            erc = dev_page_in_elastic(owner_);
+            if (erc < 0) {
+                const char* w = rad_dev_last_error();
+                elastic_why = w && *w ? w : rad_strerror(erc);
+            }
+        }
     }
     if (frc < 0) {
         device_set_error("the weights paged back empty could not be read from the container again (%s)",
@@ -1433,7 +1488,8 @@ void Engine::tiering_dispatch(Rank& r, int step) {
         /* A bank can hold several passes (a draft head reports once per pass into one bank), so
          * weight it by the report count, or the layer's experts are underpriced and drained. */
         const int reps = r.ctx.last_histogram_reports(hr.layer, hr.bank);
-        r.heat.observe(hr.layer, hr.h, n_ex, reps > 1 ? (float)reps : 1.0f);
+        const bool pf = r.ctx.last_histogram_prefill(hr.layer, hr.bank);
+        r.heat.observe(hr.layer, hr.h, n_ex, reps > 1 ? (float)reps : 1.0f, pf);
         /* The row is in cache now. */
         if (xs) xstats_credit(xs, r.ctx, hr.layer, hr.bank, hr.h);
         r.heat_seen[(size_t)hr.layer] = r.ctx.last_histogram_step(hr.layer, hr.bank);
@@ -1581,6 +1637,15 @@ void Engine::rank_loop(int index) {
              * more later. An encoder pass is not a step of the token stream. */
             if (xstats_ && what != kIssueSampler && b->enc == 0)
                 if (XsTally* xs = xstats_->tally(index)) xs->issued(*b);
+            if (what != kIssueSampler && r.ctx.xp_on()) {
+                const uint64_t ep = r.mover.pool_ranges_epoch();
+                if (ep != r.xp_pool_epoch) {
+                    uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
+                    const int n = r.mover.pool_ranges(lo, hi, st, kXpMaxPools);
+                    r.ctx.xp_update_pools(lo, hi, st, n);
+                    r.xp_pool_epoch = ep;
+                }
+            }
             int s = what == kIssueSampler ? RAD_OK : r.ctx.run_step(b);
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
@@ -1782,6 +1847,8 @@ int Engine::step_loop() {
                     fatal("step loop: refusing to unwind stack buffers or release TP gate after "
                           "a failed device drain");
                 gpu_work_pending = false;
+                self->sched_.flush_tps_pending();
+                self->reclaim_tps_events();
             }
             tp_lock.reset();
         }
@@ -1807,6 +1874,8 @@ int Engine::step_loop() {
                     fatal("step loop: refusing to release card gate after a failed device drain (%s)",
                           rad_strerror(drc));
                 gpu_work_pending = false;
+                sched_.flush_tps_pending();
+                reclaim_tps_events();
             }
             tp_lock.reset();
         }
@@ -1835,6 +1904,8 @@ int Engine::step_loop() {
             if (gpu_work_pending) {
                 if (const int rc = drain_streams(); rc < 0) return fail_loop(rc);
                 gpu_work_pending = false;
+                sched_.flush_tps_pending();
+                reclaim_tps_events();
             }
             tp_lock.reset();
             /* Streams are confirmed drained; any cooling LoRA slot is now safe to reuse. */
@@ -1883,7 +1954,7 @@ int Engine::step_loop() {
             }
             expire_tick(rad_mono_ns());
             loan_tick(/*idle=*/true);
-            xflex_tick(/*busy=*/false);
+            xflex_tick(/*busy=*/false, tp_cards);
             /* A request (or a cancel, a park, a quiet call) wakes the wait at once; otherwise it
              * lengthens, up to 20 ms, which the periodic idle work above tolerates. Polling at
              * 1 ms woke an idle engine a thousand times a second. */
@@ -2129,8 +2200,25 @@ int Engine::step_loop() {
         if (st < 0) return fail_loop(st);
         st = tgate_pid_probe_issue(b, so);
         if (st < 0) return fail_loop(st);
+        /* For a non-final prefill chunk (no sampled row, so collect_step will not wait on
+         * step_end_), arm a local event on rank 0's stream so Scheduler::step_finished can credit
+         * its tokens when the GPU finishes the chunk rather than at enqueue time. */
+        RadEvent step_tps_ev = nullptr;
+        if (!embedding_ && so.n_rows <= 0) {
+            reclaim_tps_events();
+            if (prefill_ev_free_n_ == 0) {
+                sched_.poll_tps_pending();
+                reclaim_tps_events();
+            }
+            if (prefill_ev_free_n_ > 0)
+                step_tps_ev = prefill_ev_free_[--prefill_ev_free_n_];
+        }
         st = mark_step_end(b, so);
         if (st < 0) return fail_loop(st);
+        if (step_tps_ev) {
+            st = rad_event_record(step_tps_ev, ranks_[0]->ctx.stream());
+            if (st < 0) return fail_loop(st);
+        }
         /* Then the next step's forward pass, before this step is read back. Its rows continue from
          * the card's acceptance and verify the new drafts; its sampler waits for this step's
          * commit. The card runs straight on while the host waits, commits and stages.
@@ -2242,6 +2330,18 @@ int Engine::step_loop() {
             res.first_row = so.first_row.data();
         }
         res.path = so.path.empty() ? nullptr : so.path.data();
+        /* Snapshot the fields tgate_pid_probe_take reads from plan.e[].req before commit():
+         * commit may finish/cancel and release Requests, and the probe runs after it. */
+        tgate_pid_rows_.clear();
+        tgate_pid_rows_.reserve(plan.e.size());
+        for (const StepEntry& e : plan.e) {
+            TgatePidRow row{};
+            row.slot = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : -1);
+            row.id = e.req ? e.req->id : 0;
+            row.use_control_vector = e.req && e.req->sp.use_control_vector;
+            row.is_prefill = e.is_prefill;
+            tgate_pid_rows_.push_back(row);
+        }
         st = sched_.commit(res);
         if (t_on) phase_mark(PH_COMMIT);
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
@@ -2291,8 +2391,16 @@ int Engine::step_loop() {
         /* --draft-depth-load: the step's time and tokens, for the rule's rate and prices. */
         if (depth_load_on_) depth_step_note(b, so);
         /* The step ends here, after its draft rounds, so step timing includes them
-         * (Scheduler::step_finished). */
-        sched_.step_finished();
+         * (Scheduler::step_finished). Non-final prefill chunks that did not sync with the device
+         * pass their completion event so prefill_tps credits them on real GPU completion. */
+        const bool step_synced = embedding_ || so.n_rows > 0 || !gpu_work_pending;
+        if (step_synced) {
+            if (step_tps_ev) prefill_ev_free_[prefill_ev_free_n_++] = step_tps_ev;
+            sched_.step_finished();
+        } else {
+            sched_.step_finished(step_tps_ev, /*synced=*/false);
+        }
+        reclaim_tps_events();
         tier_tick();
         loan_tick(/*idle=*/false);
         if (xflex_cap_ > 0 && broker_ && !ahead) {
@@ -2303,10 +2411,12 @@ int Engine::step_loop() {
                         fatal("step loop: refusing to release card gate after a failed device drain (%s)",
                               rad_strerror(drc));
                     gpu_work_pending = false;
+                    sched_.flush_tps_pending();
+                    reclaim_tps_events();
                 }
                 tp_lock.reset();
             }
-            xflex_tick(/*busy=*/true);
+            xflex_tick(/*busy=*/true, tp_cards);
         }
         const uint64_t now = rad_mono_ns();
         arena_tick(now);
@@ -2420,6 +2530,13 @@ int Engine::stream_probe_issue(const RadBatch* b) {
                     rad_dev_last_error());
             return RAD_E_STATE;
         }
+        /* The copy above already captured this step's overflow latch. Clear it right behind the
+         * copy, before issue_ahead() can enqueue the next resolve on the same stream; clearing it
+         * later in stream_probe_take() would erase an ahead step's overflow before its copy. */
+        if (rad_memset_async(sv->ctl + 3, 0, 4, st) < 0) {
+            RAD_ERR("kv streaming: could not clear the overflow latch: %s", rad_dev_last_error());
+            return RAD_E_STATE;
+        }
     }
     return RAD_OK;
 }
@@ -2432,7 +2549,6 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
     if (!b || !stream_ctl_p_ || b->n_kv_groups <= 0) return RAD_OK;
     const size_t n = (size_t)b->n_kv_groups;
     if (stream_prev_.size() < n) stream_prev_.assign(n, StreamRead{});
-    RadStream st = ranks_[0]->ctx.stream();
     bool       overflowed = false;
     std::string overflow_why;
     for (size_t i = 0; i < n; ++i) {
@@ -2479,7 +2595,11 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         (void)sched_.fail_prefilling(overflow_why.c_str());
         for (size_t i = 0; i < n; ++i) {
             const RadKVStream* sv = b->kv[i].stream;
-            if (sv && sv->ctl) (void)rad_memset_async(sv->ctl + 3, 0, 4, st);
+            if (sv && sv->ctl) {
+                /* The card latch was already cleared in stream_probe_issue() behind this step's
+                 * copy; clear the host edge detector with it so a later overflow is reported. */
+                stream_prev_[i].overflow = false;
+            }
         }
     }
     return RAD_OK;
@@ -2497,6 +2617,13 @@ void Engine::stream_report(const char* when, const StreamRead& r, const StreamRe
              (long long)r.misses, (long long)(r.misses - prev.misses), (long long)r.slots,
              (long long)r.max_union, (long long)r.max_misses, (long long)r.max_claims,
              r.overflow ? "LATCHED" : "no");
+}
+
+void Engine::reclaim_tps_events() {
+    const int room = Scheduler::kTpsPendingCap - prefill_ev_free_n_;
+    if (room <= 0) return;
+    const int n = sched_.take_retired_tps_events(prefill_ev_free_ + prefill_ev_free_n_, room);
+    prefill_ev_free_n_ += n;
 }
 
 int Engine::mark_step_end(const RadBatch* b, StepOut& so) {
@@ -2923,14 +3050,14 @@ void Engine::tgate_pid_probe_take(const StepPlan& plan, const StepOut& so) {
     const int64_t n_gates = std::min<int64_t>(cvec_.tgate_n_gates, RAD_CONTROL_VECTOR_MAX_TOKEN_GATES);
     if (cvec_.tgate_pid_cfg.size() < (size_t)(n_gates * 5)) return;
 
-    for (size_t i = 0; i < plan.e.size(); ++i) {
-        const StepEntry& e = plan.e[i];
-        const Request* r = e.req;
-        const int32_t slot = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : -1);
+    const size_t n_rows = std::min(plan.e.size(), tgate_pid_rows_.size());
+    for (size_t i = 0; i < n_rows; ++i) {
+        const TgatePidRow& e = tgate_pid_rows_[i];
+        const int32_t slot = e.slot;
         if (slot < 0 || (int64_t)slot >= tgate_pid_max_slots_) continue;
         TgatePidSlot& ss = tgate_pid_slots_[(size_t)slot];
 
-        if (!r || !r->sp.use_control_vector) {
+        if (!e.use_control_vector || e.id == 0) {
             ss = TgatePidSlot{};
             continue;
         }
@@ -2939,9 +3066,9 @@ void Engine::tgate_pid_probe_take(const StepPlan& plan, const StepOut& so) {
             ss = TgatePidSlot{};
             continue;
         }
-        if (ss.req_id != r->id) {
+        if (ss.req_id != e.id) {
             ss = TgatePidSlot{};
-            ss.req_id = r->id;
+            ss.req_id = e.id;
         }
         if (e.is_prefill) {
             /* Prefill chunks reset PID history; wait for the first decode step to populate u. */
@@ -3426,7 +3553,7 @@ void Engine::loan_tick(bool idle) {
     const int64_t spare = lead.kv.spare_tokens();
     const int64_t chunk = std::max<int64_t>(cfg_.max_tok, 1);
     int64_t offer = cur;
-    if (spare < cur || spare >= cur + chunk) offer = spare;
+    if (spare < cur || (spare >= cur + chunk && (idle || !sched_.prefill_active_locked()))) offer = spare;
     int64_t held = 0;
     for (auto& r : ranks_) held = std::max(held, r->mover.loan_held(Mover::kLendKV));
 
@@ -3786,11 +3913,23 @@ void Engine::tier_tick() {
 void Engine::expire_tick(uint64_t now_ns) {
     if (cfg_.prefix_cache_ttl <= 0 || now_ns - expire_last_ns_ < 1000000000ull) return;
     expire_last_ns_ = now_ns;
+    /* --prefix-cache-ttl-stop: normal expiry still discards older entries; only the last cached
+     * entry is kept, and the fleet stops the idle model gracefully so --prefix-cache-save keeps
+     * it. Without that switch the last entry expires like every other one. */
     PrefixCache& pc = ranks_[0]->prefix;
-    if (!pc.enabled() && cfg_.vision_cache_mib <= 0) return;
+    if (!pc.enabled()) {
+        prefix_ttl_stop_pending_.store(false, std::memory_order_release);
+        if (cfg_.vision_cache_mib <= 0) return;
+        const auto lk = sched_.hold();
+        sched_.expire_vision_locked();
+        return;
+    }
     const auto lk = sched_.hold();
     sched_.expire_vision_locked();
-    if (pc.enabled()) (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull);
+    bool stopped = false;
+    (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull,
+                    cfg_.prefix_cache_ttl_stop, &stopped);
+    prefix_ttl_stop_pending_.store(stopped, std::memory_order_release);
 }
 
 bool Engine::flush_copies() {

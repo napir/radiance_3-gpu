@@ -569,7 +569,6 @@ extern "C" int r2d_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
     QPlan pl;
     int rc = q_plan(a, n, rows, Q, S, &pl);
     if (rc != RAD_OK) return R2D_NO(rc);
-    if (pl.sub != kSub) return R2D_NO(RAD_E_UNSUPPORTED);
     long long gp = 0, yp = 0;
     /* The packed plane is [M, 2n] at one pitch; the codes are [M, n]. */
     if ((rc = q_bf16_plane(GU, 2 * n, rows, &gp)) != RAD_OK) return R2D_NO(rc);
@@ -579,12 +578,17 @@ extern "C" int r2d_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
     long long work = 0;
     q_grid(pl, rows, &grid, &work);
     const hipStream_t hs = (hipStream_t)stream;
-#define R2D_GATED(A, WO)                                                                            \
-    gated_had_quant_kernel<A, WO, kSub><<<grid, kThr, 0, hs>>>(                                            \
+#define R2D_GATED(A, WO, SUB)                                                                       \
+    gated_had_quant_kernel<A, WO, SUB><<<grid, kThr, 0, hs>>>(                                      \
         (const uint16_t*)GU->data, OB ? (uint16_t*)OB->data : nullptr, (signed char*)Q->data,        \
         (float*)S->data, (int)n, (int)pl.nkb, (int)gp, (int)yp, (int)pl.qp, (int)pl.sp, work)
-    if (act == 0) { if (OB) R2D_GATED(0, true); else R2D_GATED(0, false); }
-    else          { if (OB) R2D_GATED(1, true); else R2D_GATED(1, false); }
+    if (pl.sub == 1) {
+        if (act == 0) { if (OB) R2D_GATED(0, true, 1); else R2D_GATED(0, false, 1); }
+        else          { if (OB) R2D_GATED(1, true, 1); else R2D_GATED(1, false, 1); }
+    } else {
+        if (act == 0) { if (OB) R2D_GATED(0, true, kSub); else R2D_GATED(0, false, kSub); }
+        else          { if (OB) R2D_GATED(1, true, kSub); else R2D_GATED(1, false, kSub); }
+    }
 #undef R2D_GATED
     return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
 }
@@ -613,7 +617,6 @@ extern "C" int r2d_rad_gate_had_quant_i8g(const RadArgs* a, RadStream stream) {
     QPlan pl;
     int rc = q_plan(a, n, rows, Q, S, &pl);
     if (rc != RAD_OK) return R2D_NO(rc);
-    if (pl.sub != kSub) return R2D_NO(RAD_E_UNSUPPORTED);
     long long gp = 0, xp = 0, yp = 0;
     if ((rc = q_bf16_plane(G, n, rows, &gp)) != RAD_OK) return R2D_NO(rc);
     if ((rc = q_bf16_plane(X, n, rows, &xp)) != RAD_OK) return R2D_NO(rc);
@@ -623,13 +626,18 @@ extern "C" int r2d_rad_gate_had_quant_i8g(const RadArgs* a, RadStream stream) {
     long long work = 0;
     q_grid(pl, rows, &grid, &work);
     const hipStream_t hs = (hipStream_t)stream;
-#define R2D_GATE(A, WO)                                                                             \
-    gate_had_quant_kernel<A, WO, kSub><<<grid, kThr, 0, hs>>>(                                             \
+#define R2D_GATE(A, WO, SUB)                                                                        \
+    gate_had_quant_kernel<A, WO, SUB><<<grid, kThr, 0, hs>>>(                                       \
         (const uint16_t*)G->data, (const uint16_t*)X->data,                                          \
         OB ? (uint16_t*)OB->data : nullptr, (signed char*)Q->data, (float*)S->data, (int)pl.nkb,      \
         (int)gp, (int)xp, (int)yp, (int)pl.qp, (int)pl.sp, work)
-    if (act == 0) { if (OB) R2D_GATE(0, true); else R2D_GATE(0, false); }
-    else          { if (OB) R2D_GATE(1, true); else R2D_GATE(1, false); }
+    if (pl.sub == 1) {
+        if (act == 0) { if (OB) R2D_GATE(0, true, 1); else R2D_GATE(0, false, 1); }
+        else          { if (OB) R2D_GATE(1, true, 1); else R2D_GATE(1, false, 1); }
+    } else {
+        if (act == 0) { if (OB) R2D_GATE(0, true, kSub); else R2D_GATE(0, false, kSub); }
+        else          { if (OB) R2D_GATE(1, true, kSub); else R2D_GATE(1, false, kSub); }
+    }
 #undef R2D_GATE
     return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
 }

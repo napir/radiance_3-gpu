@@ -36,7 +36,7 @@
 #include "rad_block_ernie_dspark.h"
 #include "rad_calib_ernie_exp.h"
 #include <arch/rad_calib_full.h>
-#include <arch/rad_expert_split.h>
+#include <rad_expert_split.h>
 #include "chat.h"
 #include <algorithm>
 #include <cstdio>

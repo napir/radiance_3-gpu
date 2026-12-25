@@ -50,6 +50,9 @@ public:
     /* With latent upscaling, the size the first evaluations run at and the evaluations after the
      * upscale; zero without. */
     std::atomic<int32_t> small_width{0}, small_height{0}, refine{0};
+    /* The rolling windows the video runs in, `steps` their evaluations together; with latent
+     * upscaling only the first is upscaled. */
+    std::atomic<int32_t> windows{1};
     /* Usage, written by the driver before finish(): prompt tokens, rows a step and per-phase
      * times (t_small_ns the last small step done, t_upscaled_ns the upscale; zero without). */
     int64_t in_tokens = 0;

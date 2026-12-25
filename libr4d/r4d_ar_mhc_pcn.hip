@@ -1,6 +1,6 @@
 // r4d_ar_mhc_pcn.hip -- ar_mhc_post_collapse_rmsnorm: four-rank exact all-reduce fused with
 // DeepSeek-V4.1's mhc_post_collapse_rmsnorm (`mhc_post -> mhc_collapse -> rmsnorm`) in one launch.
-// The exact-wire form also runs at three ranks (r4d_ar_mhc_pcn_3rank), same kernels at WS = 3.
+// The exact-wire form also instantiates the same kernels at three and six ranks.
 //
 // Why this exists: DeepSeek-V4.1 runs `all_reduce(x)` immediately before `mhc_post_collapse_rmsnorm`
 // 84 times per forward pass (after attention and after MoE in every layer). `out` ([M, hc*n]) is
@@ -684,6 +684,10 @@ extern "C" int r4d_ar_mhc_pcn_4rank(long peer_scratch0, long peer_scratch1, long
     const long ps[3] = { peer_scratch0, peer_scratch1, peer_scratch2 };
     const long pf[3] = { peer_flags0, peer_flags1, peer_flags2 };
     return ar_mhc_pcn_launch<4>(ps, pf, R4D_AMP_REST_PASS);
+}
+
+extern "C" int r4d_ar_mhc_pcn_6rank(const long* ps, const long* pf, R4D_AMP_REST_DECL) {
+    return ar_mhc_pcn_launch<6>(ps, pf, R4D_AMP_REST_PASS);
 }
 
 extern "C" int r4d_ar_mhc_pcn_3rank(long peer_scratch0, long peer_scratch1, long peer_flags0,

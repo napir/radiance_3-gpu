@@ -418,6 +418,12 @@ HttpResponse Server::handle_tokenizer_info(const HttpRequest& req) {
 /* ================================================================== capabilities */
 std::string Server::capabilities_json() const { return capabilities().dump(); }
 
+void Server::recommended_caps(json& caps, const char* kind, const Program::GenRecommended& r) {
+    const std::string k(kind);
+    if (r.min_steps > 0) caps[k + "_recommended_steps"] = { r.min_steps, r.max_steps };
+    if (r.min_cfg >= 0) caps[k + "_recommended_guidance"] = { r.min_cfg, r.max_cfg };
+}
+
 json Server::capabilities() const {
     json caps;
     const bool rerank = is_reranker(deps_.embed);
@@ -439,6 +445,7 @@ json Server::capabilities() const {
     caps["video"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Video);
     caps["audio"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Audio);
     caps["logprobs"]  = opt_.supports_logprobs;
+    caps["documents"] = !rerank && deps_.chat && docs_ != nullptr;
     /* An image or video request may name adapters in `loras`, and GET /v1/loras lists them. */
     caps["loras"]     = opt_.gen_lora_acquire != nullptr;
     /* How many adapter combinations it holds at once and the rank each is sized for. */
@@ -450,6 +457,10 @@ json Server::capabilities() const {
     caps["image_edit"]       = deps_.images != nullptr && deps_.images->info().max_refs > 0;
     caps["image_edit_mask"]  = deps_.images != nullptr && deps_.images->info().max_refs > 0 &&
                                (deps_.images->info().cond_opts & RAD_GEN_COND_INPAINT);
+    caps["image_edit_mask_feather"] = caps["image_edit_mask"].get<bool>();
+    caps["image_edit_mask_crop"] = caps["image_edit_mask"].get<bool>();
+    caps["image_edit_strength"] = deps_.images != nullptr && deps_.images->info().max_refs > 0 &&
+                                  (deps_.images->info().cond_opts & RAD_GEN_COND_INIT);
     if (deps_.images) {
         const ImageGenInfo& info = deps_.images->info();
         caps["image_max_batch"] = info.max_lanes;
@@ -458,21 +469,35 @@ json Server::capabilities() const {
         caps["image_size_multiple"] = info.size_multiple;
         caps["image_transparent"] = info.pixel_channels >= 4;
         /* A negative prompt counts only under guidance: true when the model runs guided by
-         * default (its card's scale past the off value). A request may still raise the scale. */
+         * default (its card's scale past the off value, image_guidance_off). A request may still
+         * raise the scale. */
         const bool guided = info.default_cfg > info.cfg_off();
         caps["image_negative_prompt"] = guided;
         if (guided) caps["image_default_guidance"] = info.default_cfg;
+        caps["image_guidance_off"] = info.cfg_off();
+        caps["image_default_size"] = std::to_string(info.default_width) + "x" +
+                                     std::to_string(info.default_height);
         if (info.fixed_schedule) {
             caps["image_fixed_steps"] = info.fixed_steps;
         } else {
             caps["image_default_steps"] = info.default_steps;
             caps["image_max_steps"] = ImageGenInfo::max_steps;
         }
+        recommended_caps(caps, "image", info.recommended);
+        /* The values `rebalance` takes, where the model has it. */
+        if (info.cond_opts & RAD_GEN_COND_REBALANCE) {
+            json rb = { false, true, kRebalancePresets[0] };
+            if (info.cond_opts & RAD_GEN_COND_REBALANCE_PRESET)
+                for (size_t i = 1; i < std::size(kRebalancePresets); ++i) rb.push_back(kRebalancePresets[i]);
+            caps["image_rebalance"] = rb;
+        }
     }
     caps["audio_generation"] = deps_.audio != nullptr;
     caps["video_generation"] = deps_.videos != nullptr;
     caps["shape_generation"] = deps_.shapes != nullptr;
-    caps["image_upscale"]    = deps_.filter != nullptr;
+    const bool mask = deps_.filter && deps_.filter->info().mask();
+    caps["image_upscale"]    = deps_.filter != nullptr && !mask;
+    caps["image_mask"]       = mask;
     /* A restoration model that declares clips upscales them on /v1/videos, which a build that
      * cannot decode and encode H.264 refuses. */
     const bool clips = deps_.restoration && mm::h264_roundtrip_available();
@@ -480,10 +505,11 @@ json Server::capabilities() const {
     /* The decision protocol /v1/systemone serves (ServerOptions::decision_type), so a proxy can
      * route to a decision model without trying a generation; null when it serves none. */
     caps["decision"] = opt_.decision_type.empty() ? json(nullptr) : json(opt_.decision_type);
+    if (deps_.audio) audio_caps(caps);
     /* What a video request may carry. */
     if (deps_.videos) video_caps(caps, deps_.videos);
     if (deps_.shapes) shape_caps(caps, deps_.shapes);
-    if (deps_.filter) {
+    if (deps_.filter && !mask) {
         /* What an upscale request may carry: the scales and strength levels the model serves. */
         const gen::FilterInfo& fi = deps_.filter->info();
         json sc = json::array();

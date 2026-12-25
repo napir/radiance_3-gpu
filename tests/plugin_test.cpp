@@ -1114,6 +1114,8 @@ TEST(libr4d_resolves_the_fused_mhc_collapse_at_three_ranks_on_the_exact_wire_onl
     };
     r.set_device_fact(RAD_FACT_P2P, 1);
     CHECK_EQ(band_names(bands(3, 0)), "32:ar_mhc_post_collapse_rmsnorm_3rank ");
+    CHECK_EQ(band_names(bands(6, 0)), "32:ar_mhc_post_collapse_rmsnorm_6rank ");
+    for (const Band& b : bands(6, 6)) CHECK(!b.dom[RAD_DOMAIN_DEVICE]);
     CHECK(band_names(bands(4, 0)).find("3rank") == std::string::npos);
     CHECK(band_names(bands(4, 0)).find("ar_mhc_post_collapse_rmsnorm_4rank") != std::string::npos);
     for (const Band& b : bands(3, 6)) CHECK(!b.dom[RAD_DOMAIN_DEVICE]);

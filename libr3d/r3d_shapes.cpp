@@ -39,6 +39,7 @@
 
 #include "r3d_plugin.h"
 #include "../kernelcommon/rad_gpu_shapes.h"
+#include "rad_kv_fp8.h"
 
 namespace {
 
@@ -270,6 +271,24 @@ int r3d_shape_softmax(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     return unary_shape(p, n_p, operand, out);
 }
 
+/* NemoChonk's wide residual (r3d_nemochonk_elem_bf16.hip), as libref describes it (ref_shapes.cpp):
+ * the streams [M, streams n] and one logit a stream for each of the port's weights. */
+int r3d_shape_wres_read(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), s = gi(p, n_p, "streams", 3);
+    if (M <= 0 || n <= 0 || s <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = { opd(D, M, s * n), opd((uint32_t)RAD_F32, s), opd(D, M, n) };
+    R3D_PICK(list);
+}
+int r3d_shape_wres_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), s = gi(p, n_p, "streams", 3);
+    if (M <= 0 || n <= 0 || s <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = { opd(D, M, n), opd(D, M, n), opd((uint32_t)RAD_F32, s),
+                                opd((uint32_t)RAD_F32, s), opd(D, M, s * n) };
+    R3D_PICK(list);
+}
+
 /* y = x * s with `s` a single broadcast element. */
 int r3d_shape_scale(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
@@ -481,6 +500,17 @@ int r3d_shape_quant_act_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc*
     R3D_PICK(list);
 }
 
+/* scale_rows: x [M, n], one scalar a row -- [M] or [M, 1], the extent is the row count either
+ * way -- an optional [M, n] add, and y [M, n]. Mirrors the shared description (kernelcommon's
+ * shape_scale_rows), hand-written here like its neighbours. */
+int r3d_shape_scale_rows(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = { opd(D, M, n), opd(D, M), opd(D, M, n), opd(D, M, n) };
+    R3D_PICK(list);                                                  /* x, s, add, y */
+}
+
 /* The per-group int8 the i8a8 GEMM reads: the fp8 quantiser's extents with int8 codes. */
 /* The Hadamard-rotated int8: the same three planes as quant_act_i8 (x, q, scale), no row sums. */
 
@@ -512,6 +542,33 @@ int r3d_shape_gated_had_quant_fp8(const RadParam* p, int n_p, int operand, RadOp
     const RadOpdDesc list[] = { opd(D, M, 2 * n), opd((uint32_t)RAD_F8E4M3, M, n),
                                 opd((uint32_t)RAD_F32, M, ng), opd(D, M, n) };
     R3D_PICK(list);
+}
+
+/* gate_quant_fp8 (libhalo/halo_fused_quant_fp8.hip's gate section): the shared kernelcommon description
+ * (rad_gpu_shapes.h's shape_gate_quant_fp8, non-r4d branch) hand-written here, as the other quant
+ * hooks of this file are -- r3d_shapes.cpp includes the header without RAD_SHAPES_PFX, so only
+ * the common branch exports. Operands: [0] gate [1] x [2] q [3] scale [4] out_bf16?. */
+int r3d_shape_gate_quant_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0);
+    const int64_t n = gi(p, n_p, "n", 0);
+    const int64_t g = gi(p, n_p, "group", R3D_FP8_BLOCK);
+    const uint32_t D = act_dt(p, n_p);
+    /* 128, or IQ8R's 256 for the rotated form (r3dh_args.h's R3DH_I8_GROUP_WIDE). */
+    if (g != R3D_FP8_BLOCK && g != 256) return RAD_E_UNSUPPORTED;
+    const int64_t xg = gi(p, n_p, "x_groups", 1);
+    if (xg < 1 || n % xg != 0 || (xg > 1 && (n / xg) % g != 0)) return RAD_E_UNSUPPORTED;
+    /* A row is a (token, head) pair: `M` is tokens * n_head and `n` is head_dim, so the gate is a
+     * fixed stride inside the [q|gate] projection and the scale plane lands where the out
+     * projection reads it. In the engine the gate is a column slice; described flat. With
+     * x_groups > 1, x holds x_groups stacked [M, n/x_groups] planes from parallel group GEMMs. */
+    const RadOpdDesc l[] = {
+        opd(D, M, n),
+        opd(D, xg * M, n / xg),
+        opd((uint32_t)RAD_F8E4M3, M, n),
+        opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
+        opd(D, M, n),
+    };
+    R3D_PICK(l);
 }
 
 /* The column fp8: x [M, n], y [M, n] E4M3, scale [n] (one per column). */
@@ -885,7 +942,15 @@ int r3d_shape_attn_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
 
     const RadOpdDesc list[] = {
         opd(Q,  S * M, nh, hd),                                 /* q */
-        opd(KV, max_blocks, kvh, bs, 2 * hd),                   /* kv_cache */
+        /* an int8 cache's row is 2 * head_dim + 4 (K codes, V codes, an f16 scale each), as
+         * r3d_shape_attn_paged_i8 declares it; a rotated i4r / i6r cache's row is rad_kvr_row_bytes'
+         * (abi/rad_kv_i4r.h): head_dim + 4 and 1.5 head_dim + 4 -- K's and V's codes packed, the
+         * two f16 scales at the end (the gate_quant rows over those caches reach this hook through
+         * their delegation of operands 0..7) */
+        opd(KV, max_blocks, kvh, bs,
+            kv == (uint32_t)RAD_I8  ? 2 * hd + 4
+          : kv == (uint32_t)RAD_I4R ? hd + 4
+          : kv == (uint32_t)RAD_I6R ? hd * 3 / 2 + 4 : 2 * hd), /* kv_cache */
         opd_idx(S, max_blocks, -1, 0, max_blocks),              /* block_table: indexes blocks,
                                                                    may repeat -- a page table */
         opd_idx(S, 0, ctx),                                     /* seqused: a constant, not a draw */
@@ -990,6 +1055,51 @@ int r3d_shape_attn_paged_i8_tree(const RadParam* p, int n_p, int operand, RadOpd
     R3D_PICK(list);
 }
 
+
+/* attn_paged_rel (Inkling 2's attention, r3dh_attn_rel.hip): attn_paged's operands, then r
+ * [q_len, n_head, d_rel] at q's dtype, rel_proj [d_rel, extent] f32 and sinks [q_len, n_head] f32,
+ * then out. (libr4d's and libhalo's, as shared, in this file's own helpers.) */
+int r3d_shape_attn_paged_rel(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (operand < 7) {
+        const uint32_t kv = rad_dtype_parse(gs(p, n_p, "kv_dtype"));
+        return kv == (uint32_t)RAD_I8 ? r3d_shape_attn_paged_i8(p, n_p, operand, out)
+                                      : r3d_shape_attn_paged(p, n_p, operand, out);
+    }
+    if (operand == 10) return r3d_shape_attn_paged(p, n_p, 7, out);
+    const int64_t q_len = gi(p, n_p, "q_len", 0);
+    const int64_t nh    = gi(p, n_p, "n_head", 0);
+    const int64_t dr    = gi(p, n_p, "d_rel", 0);
+    const int64_t ext   = gi(p, n_p, "extent", 0);
+    if (q_len <= 0 || nh <= 0 || dr <= 0 || ext <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t Q = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
+        opd(Q, q_len, nh, dr),
+        opd((uint32_t)RAD_F32, dr, ext),
+        opd((uint32_t)RAD_F32, q_len, nh)
+    };
+    R3D_PICK(list);
+}
+
+/* attn_paged_sink (libhalo's windowed kernels with the sink folded in): attn_paged's operands with
+ * the sink logits -- one f32 per query head, which the kernel reads at [kv_head * gqa + g] --
+ * before the output. Operands 0..6 are attn_paged's, at the cache's own row width; 8 is the
+ * output at q's dtype. (libr4d's and libhalo's, as shared, in this file's own helpers.) */
+int r3d_shape_attn_paged_sink(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (operand < 7) {
+        const uint32_t kv = rad_dtype_parse(gs(p, n_p, "kv_dtype"));
+        return kv == (uint32_t)RAD_I8 ? r3d_shape_attn_paged_i8(p, n_p, operand, out)
+                                      : r3d_shape_attn_paged(p, n_p, operand, out);
+    }
+    if (operand == 8) return r3d_shape_attn_paged(p, n_p, 7, out);
+    const int64_t nh = gi(p, n_p, "n_head", 0);
+    if (nh <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
+        opd((uint32_t)RAD_F32, nh)
+    };
+    R3D_PICK(list);
+}
 /* attn_paged_gate_had_quant (r3d_attn_decode_h256.hip's ghq entries): r3d_shape_attn_paged_i8's
  * eight operands, then the gate and the quantiser's two outputs over the same (token, head) rows. */
 int r3d_shape_attn_paged_ghq_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
@@ -1022,7 +1132,8 @@ int r3d_shape_attn_paged_ghq_i8(const RadParam* p, int n_p, int operand, RadOpdD
     };
     R3D_PICK(list);
 }
-/* The same over a bf16 cache (the gqa 12 bf16kv ghq entry): a token's row is 2 * head_dim elements
+/* The same over a bf16 cache (the gqa 8 page-4 bf16kv ghq entry; #860 adds the same for gqa 12;
+ * the gqa 6 and 4 page-4 bf16kv ghq entries take it too): a token's row is 2 * head_dim elements
  * in the activation dtype, as r3d_shape_attn_paged_tree's. */
 int r3d_shape_attn_paged_ghq_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M   = gi(p, n_p, "q_len", 0);
@@ -1051,6 +1162,29 @@ int r3d_shape_attn_paged_ghq_bf16(const RadParam* p, int n_p, int operand, RadOp
         opd(Q,  S * M, nh, hd),                                 /* gate */
         opd((uint32_t)RAD_I8, S * M, nh, hd),                   /* q8 */
         opd((uint32_t)RAD_F32, S * M, nh, ng)                   /* q8_scale */
+    };
+    R3D_PICK(list);
+}
+/* attn_paged_gate_quant -- attn_paged's operands, then gate_quant_fp8's gate, codes and scales,
+ * flat as gate_quant_fp8 describes them: one row per (token, head) pair, `head_dim` columns. The
+ * shared kernelcommon description (rad_gpu_shapes.h's shape_attn_paged_gate_quant) over libr3d's
+ * attn_paged operands 0..7 and this plugin's group symbol; the codes are E4M3, the gate_quant
+ * domain (the int8-coded form is gate_had_quant's, described by the ghq hooks above). */
+int r3d_shape_attn_paged_gate_quant(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (operand < 8) return r3d_shape_attn_paged(p, n_p, operand, out);
+    const int64_t q_len = gi(p, n_p, "q_len", 0);
+    const int64_t hd    = gi(p, n_p, "head_dim", 0);
+    const int64_t nh    = gi(p, n_p, "n_head", 0);
+    const int64_t g     = gi(p, n_p, "group", R3D_FP8_BLOCK);
+    if (q_len <= 0 || hd <= 0 || nh <= 0 || g != R3D_FP8_BLOCK) return RAD_E_UNSUPPORTED;
+    const uint32_t Q = act_dt(p, n_p);
+    const int64_t  M = q_len * nh;
+    const RadOpdDesc list[] = {
+        opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
+        opd_none(),
+        opd(Q, M, hd),                                          /* gate */
+        opd((uint32_t)RAD_F8E4M3, M, hd),                       /* q8 */
+        opd((uint32_t)RAD_F32, M, scale_groups(hd, g))          /* q8_scale */
     };
     R3D_PICK(list);
 }
@@ -1099,8 +1233,8 @@ int r3d_shape_row_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     const uint32_t D = act_dt(p, n_p);
     const RadOpdDesc list[] = {
         opd(D, M, N), opd((uint32_t)RAD_I32, M, R), opd((uint32_t)RAD_F32, M, R),
-        opd((uint32_t)RAD_F32, M, R, 2)
-    };                                                          /* x, idx, val, pairs */
+        opd((uint32_t)RAD_F32, M, R, 2), opd_none()
+    };                                                          /* x, idx, val, pairs, ids */
     R3D_PICK(list);
 }
 /* Group-limited sigmoid routing: the group form of router_sigmoid_topk. The geometry's bounds are
@@ -1257,4 +1391,825 @@ int r3d_shape_sample_typical(const RadParam* p, int n_p, int o, RadOpdDesc* out)
 }
 int r3d_shape_sample_xtc(const RadParam* p, int n_p, int o, RadOpdDesc* out) {
     return r3d_shape_narrow(p, n_p, o, out);
+}
+
+/* ==================================================================== r3d_inkling.hip
+ *
+ * Inkling 2's drafter-side fusions, ported from libr4d: the same descriptions as libr4d's
+ * (kernelcommon/rad_gpu_shapes.h's r4d block, transcribed here because libhalo also includes that
+ * header and its gate must not move). M and the others read as the band's bound, as everywhere.
+ */
+
+extern "C" {
+
+int r3d_shape_loop_ctl(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), rank = gi(p, n_p, "rank", 0);
+    if (M <= 0 || n <= 0 || rank <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(dt, M, n),          /* x */
+        opd(dt, M, n),          /* msg */
+        opd(dt, rank, 2 * n),   /* w_down */
+        opd(dt, n, rank),       /* w_gain */
+        opd(dt, n, rank),       /* w_forget */
+        opd(dt, M, n),          /* y */
+    };
+    R3D_PICK(l);
+}
+
+int r3d_shape_loop_ctl_blend(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(dt, M, n),          /* x */
+        opd(dt, M, n),          /* msg */
+        opd(dt, M, n),          /* gp */
+        opd(dt, M, n),          /* fp */
+        opd(dt, M, n),          /* y */
+    };
+    R3D_PICK(l);
+}
+
+int r3d_shape_plane_copy(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(dt, M, n),          /* src */
+        opd(dt, M, n),          /* ref */
+        opd(dt, M, n),          /* dst */
+    };
+    R3D_PICK(l);
+}
+
+int r3d_shape_kv_clip_norm_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "M", 0);
+    const int64_t HD  = gi(p, n_p, "head_dim", 0);
+    const int64_t KVH = gi(p, n_p, "n_head_kv", 0);
+    const int64_t BS  = gi(p, n_p, "block_size", 0);
+    if (M <= 0 || HD <= 0 || KVH <= 0 || BS <= 0) return RAD_E_UNSUPPORTED;
+    bool is_i8 = false;
+    for (int i = 0; i < n_p; ++i)
+        if (std::strcmp(p[i].key, "kv_dtype") == 0 && p[i].kind == RAD_P_STR && p[i].sval)
+            is_i8 = std::strcmp(p[i].sval, "i8") == 0;
+    const int64_t kv_cols = is_i8 ? (2 * HD + 4) : (2 * HD);
+    const uint32_t kv_dt  = is_i8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_BF16;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_BF16, M, KVH * HD),   /* k */
+        opd((uint32_t)RAD_BF16, M, KVH * HD),   /* v */
+        opd((uint32_t)RAD_I32, M),              /* slot_mapping */
+        opd(kv_dt, 4, KVH, BS, kv_cols),        /* kv_cache */
+    };
+    R3D_PICK(l);
+}
+
+int r3d_shape_qr_l2_clip(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t nq = gi(p, n_p, "nq", 0);
+    const int64_t nr = gi(p, n_p, "nr", 0);
+    if (M <= 0 || nq <= 0 || nr <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(dt, M, nq),             /* xq */
+        opd(dt, nq),                /* wq */
+        opd(dt, M, nr),             /* xr */
+        opd(dt, nr),                /* wr */
+        opd(dt, M, nq),             /* yq */
+        opd(dt, M, nr),             /* yr */
+        opd((uint32_t)RAD_I32, M),  /* positions */
+    };
+    R3D_PICK(l);
+}
+
+}  /* extern "C" */
+
+/* ==================================================================== r3d_mla.hip
+ *
+ * mla_attn's operand description, as libr4d's (kernelcommon/rad_gpu_shapes.h's r4d block,
+ * transcribed here because libhalo includes that header too and its gate must not move): the
+ * cache is the query's dtype unless `kv_dtype` names another. The i4r/i6r rotated-cache branches
+ * are libr4d's too; no r3d row declares them, and a geometry that does is declined.
+ */
+
+extern "C" {
+
+int r3d_shape_mla_attn(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), D = gi(p, n_p, "latent_dim", 0),
+                  H = gi(p, n_p, "heads", 0);
+    const int64_t B = gi(p, n_p, "blocks", 0), bs = gi(p, n_p, "block_size", 0);
+    const int64_t pages = std::max((int64_t)2, B * M);
+    const uint32_t dt = act_dt(p, n_p);
+    const char* kvs = gs(p, n_p, "kv_dtype");
+    uint32_t kv = dt;
+    if (kvs) {
+        const uint32_t k = rad_dtype_parse(kvs);
+        kv = k == (uint32_t)RAD_DT_INVALID ? (uint32_t)RAD_BF16 : k;
+    }
+    if (kv == (uint32_t)RAD_I4R) return RAD_E_UNSUPPORTED;
+    int64_t row = D + (kv == (uint32_t)RAD_I8 ? 4 : 0);
+    if (kv == (uint32_t)RAD_I6R) {
+        if ((D & 1) || !rad_kv_i4r_hd_ok(D / 2)) return RAD_E_UNSUPPORTED;
+        row = rad_kvr_row_bytes(D / 2, 6);
+    }
+    /* libr3d's opd_idx is (d0, idx_max, konst, flags, d1): the page table [M, B] draws in
+     * [0, pages), the length [M] fills with the whole capacity, as libref describes them. */
+    const RadOpdDesc l[] = { opd(dt, M, H, D), opd(kv, pages, 1, bs, row),
+                             opd_idx(M, pages, -1, 0, B), opd_idx(M, 0, B * bs, 0, 0),
+                             opd(dt, M, H, D) };
+    R3D_PICK(l);
+}
+
+/* The decompressed chain's expand, gate and pack ops (libr4d's r4d_shapes.cpp, transcribed to
+ * libr3d's opd_idx order (d0, idx_max, konst, flags, d1)). */
+extern "C" int r3d_shape_mla_expand_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), h = gi(p, n_p, "heads", 0), L = gi(p, n_p, "latent_dim", 0),
+                  R = gi(p, n_p, "rope_dim", 0), bs = gi(p, n_p, "block_size", 0),
+                  off = gi(p, n_p, "offset", 0), ns = gi(p, n_p, "n_seq", 1);
+    if (M <= 0 || h <= 0 || L <= 0 || R <= 0 || bs <= 0 || off < 0 || ns <= 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t blocks = (off + M + bs - 1) / bs;
+    const int64_t pages = ns * ((M + bs - 1) / bs);
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, blocks, 1, bs, L + R),
+                             opd_idx(ns, blocks, -1, 0, blocks),
+                             opd_idx(ns, 0, off + M, 0, 0),
+                             opd((uint32_t)RAD_BF16, h * 256, L),
+                             opd((uint32_t)RAD_BF16, pages, h, bs, 512),
+                             opd_idx(2, 0, off + M, 0, 0),
+                             opd_idx(ns, 0, M, 0, 0) };
+    R3D_PICK(l);
+}
+extern "C" int r3d_shape_mla_gate_slice(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), h = gi(p, n_p, "heads", 0), d = gi(p, n_p, "in_dim", 0);
+    if (M <= 0 || h <= 0 || d <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, h, d), opd_none(),
+                             opd((uint32_t)RAD_BF16, M, h, 128) };
+    R3D_PICK(l);
+}
+extern "C" int r3d_shape_mla_q_pack(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), h = gi(p, n_p, "heads", 0);
+    if (M <= 0 || h <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, h * 128),
+                             opd((uint32_t)RAD_BF16, M, h * 64),
+                             opd((uint32_t)RAD_BF16, M, h * 256) };
+    R3D_PICK(l);
+}
+extern "C" int r3d_shape_mla_expand_rows(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), h = gi(p, n_p, "heads", 0), L = gi(p, n_p, "latent_dim", 0),
+                  R = gi(p, n_p, "rope_dim", 0), bs = gi(p, n_p, "block_size", 16),
+                  ns = gi(p, n_p, "n_seq", 1);
+    if (M <= 0 || h <= 0 || L <= 0 || R <= 0 || bs <= 0 || ns <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t pages = ns * ((M + bs - 1) / bs);
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, L + R),
+                             opd((uint32_t)RAD_BF16, h * 256, L),
+                             opd_idx(ns + 1, M, -1, RAD_OPD_F_IDX_CU, 0),
+                             opd((uint32_t)RAD_BF16, pages, h, bs, 512),
+                             opd_idx(ns, pages, -1, 0, pages) };
+    R3D_PICK(l);
+}
+
+/* The Lightning Indexer and sparse MLA hooks (libr4d's rad_gpu_shapes.h R4D block, transcribed
+ * to libr3d's opd_idx order (d0, idx_max, konst, flags, d1)). */
+extern "C" int r3d_shape_dsa_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), H = gi(p, n_p, "heads", 0);
+    const int64_t B = gi(p, n_p, "blocks", 0), S = gi(p, n_p, "seqs", 0), pages = S * B;
+    if (M < 1 || n < 1 || H < 1 || B < 1 || S < 1) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_F8E4M3, M, H, n),
+                             opd((uint32_t)RAD_F32, M, H),
+                             opd((uint32_t)RAD_F32, M, H),
+                             opd((uint32_t)RAD_F8E4M3, pages, n),
+                             opd((uint32_t)RAD_F32, pages),
+                             opd_idx(S, pages, -1, 0, B),
+                             opd_idx(S + 1, M, -1, RAD_OPD_F_IDX_CU, 0),
+                             opd_idx(S, 0, B, 0, 0),
+                             opd((uint32_t)RAD_F32, M, B),
+                             opd_none() };
+    R3D_PICK(l);
+}
+extern "C" int r3d_shape_dsa_index_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), bs = gi(p, n_p, "block_size", 0);
+    if (M < 1 || n < 4 || (n % 4) != 0 || bs < 1) return RAD_E_UNSUPPORTED;
+    const int64_t pages = (M + bs - 1) / bs + 2;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F8E4M3, M, n),
+        opd((uint32_t)RAD_F32, M),
+        opd_idx(M, pages * bs, -1, RAD_OPD_F_IDX_UNIQUE, 0),
+        opd((uint32_t)RAD_U8, pages, 1, bs, n + 4),
+        /* the fused BF16 mode's norm_w, norm_b, gate_in and gate_out */
+        opd_none(), opd_none(), opd_none(), opd_none(),
+    };
+    R3D_PICK(l);
+}
+extern "C" int r3d_shape_dsa_token_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), H = gi(p, n_p, "heads", 0);
+    const int64_t win = gi(p, n_p, "window", 0), bs = gi(p, n_p, "block_size", 0),
+                  S = gi(p, n_p, "seqs", 0);
+    if (M < 1 || n < 4 || (n % 4) != 0 || H < 1 || H > 64 || win < 0 || bs < 1 || S < 1)
+        return RAD_E_UNSUPPORTED;
+    const int64_t ctx = std::max<int64_t>(M, win + bs + 16);
+    const int64_t blocks = (ctx + bs - 1) / bs, cols = blocks * bs,
+                  pages = std::max<int64_t>(1, S * blocks);
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F8E4M3, M, H, n),
+        in_unit(opd((uint32_t)RAD_F32, M, H)),
+        opd((uint32_t)RAD_F32, M, H),
+        opd((uint32_t)RAD_U8, pages, 1, bs, n + 4),
+        opd_idx(S, pages, -1, 0, blocks),
+        opd_idx(M, cols, -1, 0, 0),
+        opd_idx(S + 1, M, -1, RAD_OPD_F_IDX_CU, 0),
+        opd((uint32_t)RAD_F32, M, cols),
+        opd_none(),
+    };
+    R3D_PICK(l);
+}
+extern "C" int r3d_shape_dsa_token_select(const RadParam* p, int n_p, int operand,
+                                          RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), topk = gi(p, n_p, "topk", 0);
+    const int64_t win = gi(p, n_p, "window", 0), bs = gi(p, n_p, "block_size", 0),
+                  S = gi(p, n_p, "seqs", 0);
+    if (M < 1 || topk < 1 || win < 0 || bs < 1 || S < 1) return RAD_E_UNSUPPORTED;
+    const int64_t ctx = std::max<int64_t>(M, topk + win + bs);
+    const int64_t blocks = (ctx + bs - 1) / bs, cols = blocks * bs,
+                  pages = std::max<int64_t>(1, S * blocks);
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F32, M, cols),
+        opd_idx(S, pages, -1, 0, blocks),
+        opd_idx(M, cols, -1, 0, 0),
+        opd_idx(S + 1, M, -1, RAD_OPD_F_IDX_CU, 0),
+        opd((uint32_t)RAD_I32, M, topk + win),
+        opd((uint32_t)RAD_I32, M),
+    };
+    R3D_PICK(l);
+}
+extern "C" int r3d_shape_mla_attn_sparse(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t DT = act_dt(p, n_p);
+    const char* kv_s  = gs(p, n_p, "kv_dtype");
+    uint32_t KV = DT;
+    if (kv_s && *kv_s) {
+        const uint32_t k = rad_dtype_parse(kv_s);
+        if (k != (uint32_t)RAD_DT_INVALID) KV = k;
+    }
+    const int64_t M = gi(p, n_p, "M", 0), h = gi(p, n_p, "heads", 0), L = gi(p, n_p, "latent_dim", 0),
+                  R = gi(p, n_p, "rope_dim", 0), bs = gi(p, n_p, "block_size", 0);
+    if (KV == (uint32_t)RAD_DT_INVALID || M < 1 || h < 1 || L < 1 || R < 0 || bs < 1 ||
+        (KV == (uint32_t)RAD_I8 && (L + R) % 2 != 0))
+        return RAD_E_UNSUPPORTED;
+    const int64_t max_sel = std::max<int64_t>(16, bs * 2);
+    const int64_t pages = std::max<int64_t>(2, (max_sel + bs - 1) / bs + 1);
+    const RadOpdDesc l[] = {
+        opd(DT, M, h, L),
+        R > 0 ? opd(DT, M, h, R) : opd_none(),
+        opd(KV, pages, 1, bs, L + R + (KV == (uint32_t)RAD_I8 ? 4 : 0)),
+        opd_idx(M, pages * bs, -1, 0, max_sel),
+        opd_idx(M, 0, max_sel, 0, 0),
+        opd((uint32_t)RAD_F32, h),
+        opd(DT, M, h, L),
+    };
+    R3D_PICK(l);
+}
+
+/* The DSpark walk (libr4d's r4d_ds41_walk_shapes.inc, transcribed to libr3d's opd_idx order).
+ * Random keys are legal input: a key decodes to some id, and an id outside [0, n_vocab)
+ * contributes zeros. */
+extern "C" int r3d_shape_dspark_walk_step(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), steps = gi(p, n_p, "steps", 0), R = gi(p, n_p, "rank", 0);
+    const int64_t V = gi(p, n_p, "n_vocab", 0), N = gi(p, n_p, "N", 0), voff = gi(p, n_p, "vocab_off", 0);
+    const int64_t world = gi(p, n_p, "world", 0), astr = gi(p, n_p, "anchor_stride", 1);
+    const int64_t succ_sharded = gi(p, n_p, "succ_sharded", 0);
+    if (M <= 0 || steps <= 0 || R <= 0 || V <= 0 || N <= 0 || voff < 0 || voff + N > V || world <= 0 || astr < 1)
+        return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F32, M * steps, N),           /* logits, this rank's shard */
+        opd_idx((M - 1) * astr + 1, V, -1, 0, 0),       /* anchor */
+        opd((uint32_t)RAD_F32, M, 4 * world),           /* prev, gathered key slots */
+        opd((uint32_t)RAD_BF16, V, R),                  /* pred */
+        opd((uint32_t)RAD_BF16, succ_sharded ? N : V, R), /* succ */
+        opd((uint32_t)RAD_F32, M, 4),                   /* keys, one slot a sequence */
+        opd_idx(M, V, -1, 0, steps),                    /* tokens */
+        opd((uint32_t)RAD_F32, 4),                      /* mm_r, optional multimax boundaries */
+        opd((uint32_t)RAD_F32, 4),                      /* mm_t, optional multimax coefficients */
+    };
+    R3D_PICK(l);
+}
+
+/* ---- DeepSeek-V4.1's elem ops (libr4d's r4d_ds41_elem_shapes.inc, transcribed to libr3d's
+ * opd_idx order: (d0, idx_max, konst, flags, d1)). Each is libref's ref_<op>_shape operand for
+ * operand, extents, dtypes and index ranges, with the same declines. ---- */
+
+extern "C" int r3d_shape_token_map(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), nv = gi(p, n_p, "n_vocab", 0);
+    if (M <= 0 || nv < 1) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd_idx(M, nv, -1, 0, 0),          /* ids */
+        opd_idx(nv, nv, -1, 0, 0),         /* table */
+        opd((uint32_t)RAD_I32, M),         /* mapped */
+    };
+    R3D_PICK(l);
+}
+
+extern "C" int r3d_shape_rope_rows(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), nh = gi(p, n_p, "n_head", 0), hd = gi(p, n_p, "head_dim", 0);
+    const int64_t rot = gi(p, n_p, "rot", 0), off = gi(p, n_p, "off", -1);
+    if (M <= 0 || nh < 1 || rot < 2 || (rot & 1) || off < 0 || off + rot > hd)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(D, M, nh * hd),                /* x, rotated in place */
+        opd((uint32_t)RAD_F32, M, rot),    /* cos_sin: a rope_table plane of M rows */
+        opd_idx(M, M, -1, 0, 0),           /* positions */
+    };
+    R3D_PICK(l);
+}
+
+extern "C" int r3d_shape_softmax_pool(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), ratio = gi(p, n_p, "ratio", 0);
+    if (M <= 0 || n < 1 || ratio < 1 || ratio > 64) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F32, M * ratio, 2 * n),  /* stage: values then scores */
+        opd(act_dt(p, n_p), M, n),                 /* out */
+        opd_idx(M, M, -1, 0, 0),                   /* page, optional: negative skips the entry */
+    };
+    R3D_PICK(l);
+}
+
+extern "C" int r3d_shape_entry_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), bs = gi(p, n_p, "block_size", 0);
+    if (M <= 0 || n < 1 || bs < 1 || n % bs) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    /* format: an E4M3 entry is its rad_kv_fp8.h bytes */
+    const int f = rad_kvf_parse(gs(p, n_p, "format"));
+    const int64_t ne = f > 0 ? rad_kvf_bytes(f, n) : n;
+    if (f < 0 || ne < 1 || ne % bs) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, n),                                            /* x */
+        opd_idx(M, M, -1, RAD_OPD_F_IDX_UNIQUE, 0),              /* page: distinct blocks */
+        opd(f > 0 ? (uint32_t)RAD_F8E4M3 : D, M, 1, bs, ne / bs), /* cache */
+    };
+    R3D_PICK(l);
+}
+
+/* The planes as a host tool draws them: i8 codes (no table), a scale per `group` of a row. */
+extern "C" int r3d_shape_embed_lookup_planes(const RadParam* p, int n_p, int operand,
+                                             RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0);
+    const int64_t ne = gi(p, n_p, "n_embd", 0), nv = gi(p, n_p, "n_vocab", 0);
+    const int64_t G = gi(p, n_p, "group", 0), vo = gi(p, n_p, "vocab_offset", 0);
+    if (M <= 0 || ne <= 0 || nv <= 0 || G <= 0 || ne % G || vo < 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd_idx(M, vo + nv, -1, 0, 0),  /* tokens */
+        opd((uint32_t)RAD_I8, nv, ne),  /* codes */
+        opd(D, nv, ne / G),             /* scale */
+        opd_none(),                     /* table: optional */
+        opd(D, M, ne),                  /* x */
+    };
+    R3D_PICK(l);
+}
+
+/* ---- ds41_vit_rope2d / ds41_pack3x3 (the tower's own geometry) ---- */
+
+extern "C" int r3d_shape_ds41_vit_rope2d(const RadParam* p, int n_p, int operand,
+                                         RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), hd = gi(p, n_p, "head_dim", 0), nh = gi(p, n_p, "n_head", 0);
+    if (M <= 0 || hd <= 0 || (hd % 4) || nh < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(D, M, 3 * nh * hd),        /* qkv, rotated in place */
+        opd_idx(2, 80, -1, 0, M),      /* coord: row and column of each patch */
+    };
+    R3D_PICK(l);
+}
+
+extern "C" int r3d_shape_ds41_pack3x3(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), m = gi(p, n_p, "merge", 3);
+    if (M <= 0 || n <= 0 || m < 2 || m > 8) return RAD_E_UNSUPPORTED;
+    /* No M % merge^2 test. The band is resolved at its upper bound, and issue re-runs this
+     * function at the real M: a grid of h*w patches is not a multiple of merge^2, and the
+     * kernel pads. The output row count comes from the coordinates, which a shape probe does
+     * not have, so the description only has to admit the input. */
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(D, M, n),                    /* h: M patches of n */
+        opd_idx(4, 80, -1, 0, M),        /* coord: origin, grid height, grid width */
+        opd(D, M, m * m * n),            /* packed: at most one row a patch */
+    };
+    R3D_PICK(l);
+}
+
+extern "C" int r3d_shape_ds41_span_rows(const RadParam* p, int n_p, int operand,
+                                        RadOpdDesc* out) {
+    const int64_t n = gi(p, n_p, "n", 0);
+    if (n < 1 || n > 16384) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc l[] = { opd(D, n), opd(D, n), opd(D, n), opd(D, 4, n) };
+    R3D_PICK(l);
+}
+
+/* ---- The mHC family (libr4d's r4d_ds41_elem_shapes.inc, worker H's ledger). ---- */
+
+extern "C" int r3d_shape_mhc_mix(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    if (M <= 0 || n <= 0 || hc < 2 || hc > 8) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),                              /* h */
+        opd((uint32_t)RAD_F32, hc * (hc + 2), hc * n),  /* fn */
+        opd((uint32_t)RAD_F32, 3),                      /* scale */
+        opd((uint32_t)RAD_F32, hc * (hc + 2)),          /* base */
+        opd((uint32_t)RAD_F32, M, hc),                  /* pre */
+        opd((uint32_t)RAD_F32, M, hc),                  /* post */
+        opd((uint32_t)RAD_F32, M, hc * hc),             /* comb */
+    };
+    R3D_PICK(l);
+}
+
+extern "C" int r3d_shape_mhc_collapse(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    if (M <= 0 || n <= 0 || hc < 2 || hc > 8) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc l[] = { opd(D, M, hc * n), opd((uint32_t)RAD_F32, M, hc), opd(D, M, n) };
+    R3D_PICK(l);
+}
+
+extern "C" int r3d_shape_mhc_collapse_rmsnorm(const RadParam* p, int n_p, int operand,
+                                              RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    if (M <= 0 || n <= 0 || hc < 2 || hc > 8) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),                 /* h */
+        opd((uint32_t)RAD_F32, M, hc),     /* pre */
+        opd(D, M, n),                      /* x */
+        opd((uint32_t)RAD_F32, n),         /* w */
+        opd(D, M, n),                      /* y */
+    };
+    R3D_PICK(l);
+}
+
+extern "C" int r3d_shape_mhc_post_collapse_rmsnorm(const RadParam* p, int n_p, int operand,
+                                                   RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    if (M <= 0 || n <= 0 || hc < 2 || hc > 8) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(D, M, n),                      /* x */
+        opd(D, M, hc * n),                 /* h */
+        opd((uint32_t)RAD_F32, M, hc),     /* post */
+        opd((uint32_t)RAD_F32, M, hc * hc), /* comb */
+        opd(D, M, hc * n),                 /* out */
+        opd((uint32_t)RAD_F32, M, hc),     /* pre */
+        opd(D, M, n),                      /* xc */
+        opd((uint32_t)RAD_F32, n),         /* w */
+        opd(D, M, n),                      /* y */
+    };
+    R3D_PICK(l);
+}
+
+/* ---- DeepSeek-V4.1's sparse indexer (libr4d's r4d_ds41_sparse_shapes.inc, worker H's ledger;
+ * transcribed to libr3d's opd_idx order). Each is libref's description operand for operand: one
+ * sequence, window blocks of 4 slots covering every position a row may hold, one compressed or
+ * index entry a block. ---- */
+
+/* index_candidates' keep words a row: a bit a block of `block` positions over `width`. */
+static int64_t keep_words(int64_t width, int64_t block) {
+    return block < 1 || width < 1 ? 0 : ((width + block - 1) / block + 31) / 32;
+}
+
+extern "C" int r3d_shape_attn_sparse_sink(const RadParam* p, int n_p, int operand,
+                                          RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), H = gi(p, n_p, "heads", 0), Dm = gi(p, n_p, "dim", 0);
+    const int64_t win = gi(p, n_p, "window", 0), ratio = gi(p, n_p, "ratio", 0);
+    const int64_t topk = gi(p, n_p, "topk", 0);
+    if (M <= 0 || H < 1 || Dm < 2 || win < 1 || ratio < 0 ||
+        (ratio > 0 && (topk < 1 || Dm % ratio)))
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t bs = 4, nb = (M + bs - 1) / bs + 1, ncb = M + 1;
+    const bool comp = ratio > 0;
+    const int lf = rad_kvf_parse(gs(p, n_p, "latent_format"));
+    const int64_t cslots = lf > 0 ? rad_kvf_bytes(lf, Dm) : Dm;
+    if (lf < 0 || cslots < 1 || (comp && cslots % ratio)) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, H * Dm),                                  /* q */
+        opd(D, nb, 1, bs, Dm),                              /* window cache */
+        opd_idx(1, nb, -1, 0, nb),                          /* window block table */
+        opd_idx(1, M + 1),                                  /* window tokens held from the table's start */
+        comp ? opd(lf > 0 ? (uint32_t)RAD_F8E4M3 : D, ncb, 1, ratio, cslots / ratio)
+             : opd_none(),                                  /* compressed cache: an entry a block */
+        comp ? opd_idx(1, ncb, -1, 0, ncb) : opd_none(),    /* compressed block table */
+        comp ? opd_idx(M, ncb, -1, 0, topk) : opd_none(),   /* selected compressed positions */
+        opd_idx(M, M),                                      /* positions */
+        opd_idx(2, M, -1, (uint32_t)RAD_OPD_F_IDX_CU),      /* cu_seqlens */
+        opd((uint32_t)RAD_F32, H),                          /* sinks */
+        opd(D, M, H * Dm),                                  /* out */
+    };
+    R3D_PICK(l);
+}
+
+extern "C" int r3d_shape_index_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), H = gi(p, n_p, "heads", 0), Dm = gi(p, n_p, "dim", 0);
+    const int64_t ratio = gi(p, n_p, "ratio", 0), C = gi(p, n_p, "width", 0);
+    if (M <= 0 || H < 1 || Dm < 1 || ratio < 1 || Dm % ratio || C < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t ncb = C + 1;
+    /* key_format: an E4M3 entry is its rad_kv_fp8.h bytes */
+    const int kf = rad_kvf_parse(gs(p, n_p, "key_format"));
+    const int64_t kslots = kf > 0 ? rad_kvf_bytes(kf, Dm) : Dm;
+    if (kf < 0 || kslots < 1 || kslots % ratio) return RAD_E_UNSUPPORTED;
+    /* A run (row_part p) scores rows [p M, p M + M) of a step that holds them. */
+    const int64_t part = gi(p, n_p, "row_part", -1), Mq = part > 0 ? (part + 1) * M : M;
+    const RadOpdDesc l[] = {
+        opd(D, Mq, H * Dm),                                 /* q */
+        opd(D, Mq, H),                                      /* head weights */
+        opd(kf > 0 ? (uint32_t)RAD_F8E4M3 : D, ncb, 1, ratio, kslots / ratio),  /* index cache: an entry a block */
+        opd_idx(1, ncb, -1, 0, ncb),                        /* block table */
+        opd_idx(Mq, Mq, -1, 0, 0),                          /* positions */
+        opd_idx(2, Mq, -1, (uint32_t)RAD_OPD_F_IDX_CU, 0),  /* cu_seqlens */
+        opd((uint32_t)RAD_F32, M, C),                       /* score */
+    };
+    R3D_PICK(l);
+}
+
+extern "C" int r3d_shape_index_candidates(const RadParam* p, int n_p, int operand,
+                                          RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), C = gi(p, n_p, "width", 0), block = gi(p, n_p, "block", 0);
+    if (M <= 0 || C < 1 || block < 1 || gi(p, n_p, "topk_blocks", 0) < 1 || gi(p, n_p, "ratio", 0) < 1)
+        return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F32, M, C),                       /* score */
+        opd_idx(M, M, -1, 0, 0),                            /* positions */
+        opd((uint32_t)RAD_I32, M, keep_words(C, block)),    /* keep: a bit a block */
+    };
+    R3D_PICK(l);
+}
+
+extern "C" int r3d_shape_index_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), C = gi(p, n_p, "width", 0), k = gi(p, n_p, "topk", 0);
+    const int64_t block = gi(p, n_p, "block", 0);
+    if (M <= 0 || C < 1 || k < 1 || gi(p, n_p, "ratio", 0) < 1) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F32, M, C),                       /* score */
+        /* keep, optional: with `block`, index_candidates' bits (any word is a valid mask) */
+        block > 0 ? opd_idx(M, 0x7fffffff, -1, 0, keep_words(C, block)) : opd_none(),
+        opd_idx(M, M, -1, 0, 0),                            /* positions */
+        opd((uint32_t)RAD_I32, M, k),                       /* sel */
+    };
+    R3D_PICK(l);
+}
+
+}  /* extern "C" */
+/* ==================================================================== DeepSeek-V4.1's elem ops
+ *
+ * Worker G-tail's ledger (libr4d's r4d_ds41_elem_shapes.inc), r3d_ds41_elem_g.hip's rows. Each is
+ * libref's ref_<op>_shape (libref/ref_shapes.cpp) operand for operand, extents, dtypes and index
+ * ranges, with the same declines, since rad-kbench fills both kernels from one description. Batch
+ * D1: stream_gate_add; D2/D3 add the roundtrip and router descriptions. */
+
+int r3d_shape_vha_postmix(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M     = gi(p, n_p, "M", 0);
+    const int64_t heads = gi(p, n_p, "heads", 0);
+    const int64_t hd    = gi(p, n_p, "head_dim", 0);
+    const int64_t rk    = gi(p, n_p, "rank", 0);
+    const uint32_t D    = act_dt(p, n_p);
+    if (M <= 0 || heads <= 0 || hd <= 0 || rk <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, heads, hd),
+        opd(D, heads, rk),
+        opd(D, heads, rk),
+        opd(D, M, heads, hd),
+    };
+    R3D_PICK(l);
+}
+
+int r3d_shape_vha_postmix_partial(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M     = gi(p, n_p, "M", 0);
+    const int64_t heads = gi(p, n_p, "heads", 0);
+    const int64_t hd    = gi(p, n_p, "head_dim", 0);
+    const int64_t rk    = gi(p, n_p, "rank", 0);
+    const uint32_t D    = act_dt(p, n_p);
+    if (M <= 0 || heads <= 0 || hd <= 0 || rk <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, heads, hd),
+        opd(D, heads, rk),
+        opd((uint32_t)RAD_F32, M, rk, hd),
+    };
+    R3D_PICK(l);
+}
+
+int r3d_shape_vha_postmix_finish(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M     = gi(p, n_p, "M", 0);
+    const int64_t heads = gi(p, n_p, "heads", 0);
+    const int64_t hd    = gi(p, n_p, "head_dim", 0);
+    const int64_t rk    = gi(p, n_p, "rank", 0);
+    const uint32_t D    = act_dt(p, n_p);
+    if (M <= 0 || heads <= 0 || hd <= 0 || rk <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, heads, hd),
+        opd(D, heads, rk),
+        opd((uint32_t)RAD_F32, M, rk, hd),
+        opd(D, M, heads, hd),
+    };
+    R3D_PICK(l);
+}
+
+int r3d_shape_hca_compress(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M     = gi(p, n_p, "M", 0);
+    const int64_t n     = gi(p, n_p, "n", 0);
+    const int64_t ratio = gi(p, n_p, "ratio", 0);
+    const int64_t bs    = gi(p, n_p, "block_size", ratio);
+    const int64_t rot   = gi(p, n_p, "rotary_dim", 0);
+    const int64_t roff  = gi(p, n_p, "rotary_offset", 0);
+    const uint32_t D    = act_dt(p, n_p);
+    if (M <= 0 || n <= 0 || ratio <= 0 || bs != ratio) return RAD_E_UNSUPPORTED;
+    if (rot < 0 || (rot & 1) || roff < 0 || roff + rot > n) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M * ratio, 2 * n),
+        opd((uint32_t)RAD_F32, ratio, n),
+        opd((uint32_t)RAD_F32, n),
+        opd_none(),
+        opd_idx(M, 0, M * ratio),
+        opd(D, M, n),
+    };
+    R3D_PICK(l);
+}
+
+int r3d_shape_hca_attn(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M     = gi(p, n_p, "M", 0);
+    const int64_t heads = gi(p, n_p, "heads", 0);
+    const int64_t D     = gi(p, n_p, "latent_dim", 0);
+    const int64_t ratio = gi(p, n_p, "ratio", 0);
+    const int64_t win   = gi(p, n_p, "window", 0);
+    const int64_t bs    = gi(p, n_p, "block_size", 0);
+    const uint32_t DT   = act_dt(p, n_p);
+    if (M <= 0 || heads <= 0 || D <= 0 || ratio < 0 || win <= 0 || bs <= 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t ctx         = M > ratio + bs ? M : ratio + bs;
+    const int64_t comp_blocks = ratio > 0 ? (ctx / ratio > 1 ? ctx / ratio : 1) : 1;
+    const int64_t raw_blocks  = (ctx + bs - 1) / bs;
+    /* ratio 0 has no compressed entries and passes neither comp operand. */
+    const RadOpdDesc l[] = {
+        opd(DT, M, heads, D),
+        ratio > 0 ? opd(DT, comp_blocks, D) : opd_none(),
+        ratio > 0 ? opd_idx(1, comp_blocks, comp_blocks) : opd_none(),
+        opd(DT, raw_blocks, 1, bs, D),
+        opd_idx(1, raw_blocks, raw_blocks),
+        opd_none(),                              /* raw_used: absent, an absolute table */
+        opd_idx(M, 0, ctx),
+        opd_idx(2, 0, M, -1, RAD_OPD_F_IDX_CU),
+        opd((uint32_t)RAD_F32, heads),
+        opd(DT, M, heads, D),
+    };
+    R3D_PICK(l);
+}
+
+int r3d_shape_stream_gate_add(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    if (M <= 0 || n < 1 || hc < 1 || hc > 16) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),                 /* h */
+        opd(D, M, hc * n),                 /* k */
+        opd(D, M, n),                      /* v */
+        opd((uint32_t)RAD_F32, hc * n),    /* w */
+        opd(D, M, hc * n),                 /* out */
+        opd((uint32_t)RAD_I32, M),         /* mask: 1 shuts the gate on that row */
+    };
+    R3D_PICK(l);
+}
+
+/* quant_roundtrip: one operand, the row it quantises and dequantises in place (r4d verbatim). */
+int r3d_shape_quant_roundtrip(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), block = gi(p, n_p, "block", 0);
+    if (M <= 0 || n < 1 || block < 1 || n % block) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd(act_dt(p, n_p), M, n) };
+    R3D_PICK(l);
+}
+
+/* rope_rows_roundtrip: x in place, the cos_sin table, the positions (r4d verbatim; the r3d
+ * opd_idx spelling of r4d's opd_idx(M, 0, M) is (d0, idx_max, konst, flags, d1)). */
+int r3d_shape_rope_rows_roundtrip(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), nh = gi(p, n_p, "n_head", 0), hd = gi(p, n_p, "head_dim", 0);
+    const int64_t rot = gi(p, n_p, "rot", 0), off = gi(p, n_p, "off", -1), block = gi(p, n_p, "block", 0);
+    if (M <= 0 || nh < 1 || rot < 2 || (rot & 1) || off < 0 || off + rot > hd || block < 1 ||
+        (nh * hd) % block)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(D, M, nh * hd),                /* x, in place */
+        opd((uint32_t)RAD_F32, M, rot),    /* cos_sin */
+        opd_idx(M, M, -1, 0, 0),           /* positions */
+    };
+    R3D_PICK(l);
+}
+
+/* DeepSeek-V4.1's router rows, batch D3 (r4d verbatim; r4d's opd_idx(M, k, ne) -- rank 2 [M][k],
+ * indices in [0, ne) -- is the r3d spelling opd_idx(M, ne, -1, 0, k)). */
+int r3d_shape_router_scored_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), ne = gi(p, n_p, "n_expert", 0), k = gi(p, n_p, "top_k", 0);
+    if (M < 1 || ne < 1 || ne > 512 || k < 1 || k > ne) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc l[] = { opd(D, M, ne), opd((uint32_t)RAD_F32, ne), opd_idx(M, ne, -1, 0, k),
+                             opd(D, M, k) };
+    R3D_PICK(l);
+}
+
+int r3d_shape_router_scored_topk_vl(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), ne = gi(p, n_p, "n_expert", 0), k = gi(p, n_p, "top_k", 0);
+    if (M < 1 || ne < 1 || ne > 512 || k < 1 || k > ne) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc l[] = { opd(D, M, ne), opd((uint32_t)RAD_F32, ne), opd((uint32_t)RAD_F32, ne),
+                             opd((uint32_t)RAD_I32, M), opd_idx(M, ne, -1, 0, k), opd(D, M, k) };
+    R3D_PICK(l);
+}
+
+/* ==================================================================== wave 2 (worker F)
+ *
+ * The Inkling 2 residuals and the ERNIE-5.5 HCA/VHA rows' hooks, ported from
+ * kernelcommon/rad_gpu_shapes.h's r4d instantiations: the same operand lists, read through this
+ * file's gi/act_dt helpers (rad_gpu_shapes.h exports pi/dt_act only to its prefixed includes).
+ */
+
+int r3d_shape_attn_res_mix3(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t n  = gi(p, n_p, "n", 0);
+    const int64_t nS = gi(p, n_p, "n_state", 0);
+    if (M <= 0 || n <= 0 || nS < 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(dt, nS > 0 ? nS : 1, M, n), /* states */
+        opd(dt, M, n),                   /* cur */
+        opd((uint32_t)RAD_F32, n),       /* q0 */
+        opd((uint32_t)RAD_F32, n),       /* q1 */
+        opd((uint32_t)RAD_F32, n),       /* q2 */
+        opd(dt, M, n),                   /* y0 */
+        opd(dt, M, n),                   /* y1 */
+        opd(dt, M, n),                   /* y2 */
+        opd((uint32_t)RAD_F32, n),       /* w0 */
+        opd((uint32_t)RAD_F32, n),       /* w1 */
+        opd((uint32_t)RAD_F32, n),       /* w2 */
+    };
+    R3D_PICK(l);
+}
+
+int r3d_shape_attn_res_mix4(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t n  = gi(p, n_p, "n", 0);
+    const int64_t nS = gi(p, n_p, "n_state", 0);
+    if (M <= 0 || n <= 0 || nS < 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(dt, nS > 0 ? nS : 1, M, n), /* states */
+        opd(dt, M, n),                   /* cur */
+        opd((uint32_t)RAD_F32, n),       /* q0 */
+        opd((uint32_t)RAD_F32, n),       /* q1 */
+        opd((uint32_t)RAD_F32, n),       /* q2 */
+        opd((uint32_t)RAD_F32, n),       /* q3 */
+        opd(dt, M, n),                   /* y0 */
+        opd(dt, M, n),                   /* y1 */
+        opd(dt, M, n),                   /* y2 */
+        opd(dt, M, n),                   /* y3 */
+    };
+    R3D_PICK(l);
+}
+
+/* z o gain | q scale out_bf16 (r3d_gdp.hip). */
+extern "C" int r3d_shape_gdp_gate_norm_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                     RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 128);
+    if (M < 1 || n < 1 || g < 1 || n % g) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, n), opd((uint32_t)RAD_BF16, M, n),
+                             opd((uint32_t)RAD_F32, n), opd((uint32_t)RAD_I8, M, n),
+                             opd((uint32_t)RAD_F32, M, n / g), opd((uint32_t)RAD_BF16, M, n) };
+    R3D_PICK(l);
+}
+
+/* x | q scale out_bf16 active_rows (r3d_nemochonk_elem_bf16.hip). */
+extern "C" int r3d_shape_relu2_clamped_quant_fp8(const RadParam* p, int n_p, int operand,
+                                                 RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 32);
+    if (M < 1 || n < 1 || g < 1) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, n), opd((uint32_t)RAD_F8E4M3, M, n),
+                             opd((uint32_t)RAD_F32, M, (n + g - 1) / g), opd((uint32_t)RAD_BF16, M, n),
+                             opd((uint32_t)RAD_I32, 1) };
+    R3D_PICK(l);
+}
+
+/* x | q scale out_bf16, and s r w | q scale out_bf16 (r3d_nemochonk_elem_bf16.hip). */
+extern "C" int r3d_shape_relu2_clamped_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                     RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 128);
+    if (M < 1 || n < 1 || g < 1 || n % g) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, n), opd((uint32_t)RAD_I8, M, n),
+                             opd((uint32_t)RAD_F32, M, n / g), opd((uint32_t)RAD_BF16, M, n) };
+    R3D_PICK(l);
+}
+extern "C" int r3d_shape_wres_read_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                 RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), s = gi(p, n_p, "streams", 0),
+                  g = gi(p, n_p, "group", 128);
+    if (M < 1 || n < 1 || s < 1 || g < 1 || n % g) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, s * n), opd((uint32_t)RAD_F32, s),
+                             opd((uint32_t)RAD_F32, n), opd((uint32_t)RAD_I8, M, n),
+                             opd((uint32_t)RAD_F32, M, n / g), opd((uint32_t)RAD_BF16, M, n) };
+    R3D_PICK(l);
 }

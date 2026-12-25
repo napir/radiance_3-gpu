@@ -41,7 +41,8 @@ __device__ __forceinline__ unsigned int halo_g_load_acq(const unsigned int* p) {
 // and saves a transpose launch. `dp16` is the output's row pitch in words: 2 * row16 for a tight
 // [rows][2][row16], more when the gathered rows are the leading columns of a wider buffer.
 __device__ __forceinline__ int halo_g_dst(int k, int row16, int n16, int who, int dp16) {
-  if (row16 <= 0 || row16 >= n16) return who * dp16 + k;
+  if (row16 <= 0) return who * (dp16 > 0 ? dp16 : n16) + k;
+  if (row16 >= n16) return who * n16 + k;
   const int m = k / row16, c = k - m * row16;
   return m * dp16 + who * row16 + c;
 }

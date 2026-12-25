@@ -440,14 +440,17 @@ as `qwen35_fp8`'s `w8a8_fwht128` claims do), and imports keep their plugin.
   `Glm5Next`, `Pixtral`, `Radio`, `MuseGlimmer`, `Inkling2` and `DeepSeek41`) chosen by the
   container's `vision_config.model_type` and owning-model checks. A vision model with another
   pipeline needs a core change.
-  Audio goes through one of three feature extractors (`Gemma4`, `Qwen3ASR` Whisper, and
-  `Gemma4Unified`), chosen by `audio_config.model_type`.
+  Audio goes through one of four feature extractors (`Gemma4`, `Qwen3ASR` Whisper, `CohereAsr` and
+  `Gemma4Unified`), chosen by `audio_config.model_type` or, for Cohere Transcribe 2, by
+  `encoder_config.model_type`.
 - **A speech model says how it hears**, through the optional
   `const RadAudioFormat* rad_arch_audio_format(const RadModelMeta*)` (`RAD_ARCH_AUDIO_FORMAT`): the
   tokens around a clip when its config names none, the turn a transcription is asked in, how a
   language is forced and named, and where the transcript starts in the reply. That is all
   `/v1/audio/transcriptions` knows about a model, so a new speech model is a plugin, not a server
   change. Like `rad_arch_chat_format`, the struct grows only at its end, behind its `struct_size`.
+  It also says whether a model told its language by a token of its own wants that token when the
+  request names none (`language_auto`), which is how Cohere Transcribe 2's `<|unklang|>` is served.
 - **Weights the checkpoint lacks.** An architecture can declare weights its release does not hold,
   such as an adapter trained later. They ship as a weight sidecar of additions rather than a
   rewritten container: `rad-sidecar model.rad -o extra.rad --add extra.safetensors` writes each
@@ -458,6 +461,12 @@ as `qwen35_fp8`'s `w8a8_fwht128` claims do), and imports keep their plugin.
   serve without them or to say what is missing. An addition is never an expert's entry. A sidecar
   of additions alone is not bound to the container it was written from, so it can serve every
   container of the model with the same architecture id; one that also replaces entries is bound.
+- **A model that times words says how** (`rad_arch_align_words(lang, text)`): `RAD_ALIGN_WORDS_SPACE`
+  cuts a transcript at the whitespace the reference's pre-tokeniser splits on, and
+  `RAD_ALIGN_WORDS_TOKEN` takes the text model's own pieces, for a language written without spaces.
+  Absent, every whitespace-separated piece is a word. The plugin owns this because only it knows
+  what its alignment vocabulary's word rule is; the cut, the CTC alignment and the boundary
+  refinement are the core's (`core/mm/align.cpp`).
 
 ---
 

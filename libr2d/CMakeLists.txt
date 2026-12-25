@@ -37,6 +37,10 @@ set(R2D_HIP_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_gemm_i8a8h.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_gemm_bias_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_gemm.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_i8.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_iqr.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_w4nl.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_ggml.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_attn_paged.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_attn_dense.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_attn_dense_q.hip
@@ -57,7 +61,24 @@ set(R2D_DECL_SRCS
   r2d_shapes.cpp
   r2d_layout.cpp
   r2d_layout_i8.cpp
+  r2d_iqr_layout.cpp
+  r2d_w4nl_layout.cpp
 )
+
+# Native GGUF-block grouped expert GEMM (moe_gemm_ggml: DeepSeek-V4.1 experts): layout hooks use
+# libquant's one definition of the blocks when built inside radiance's tree.
+set(R2D_GGML_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libquant)
+if(EXISTS ${R2D_GGML_DIR}/lq_ggml_planes.cpp)
+  list(APPEND R2D_DECL_SRCS
+    r2d_ggml_layout.cpp
+    ${R2D_GGML_DIR}/lq_ggml_planes.cpp
+    ${R2D_GGML_DIR}/lq_ggml_dequant.cpp
+    ${R2D_GGML_DIR}/lq_ggml_tables.cpp
+  )
+  set(R2D_HAVE_GGML 1)
+else()
+  list(REMOVE_ITEM R2D_HIP_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_ggml.hip)
+endif()
 
 rad_add_plugin(libr2d kernels
   SOURCES     ${R2D_DECL_SRCS}
@@ -66,6 +87,10 @@ rad_add_plugin(libr2d kernels
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
 
 target_include_directories(libr2d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
+if(R2D_HAVE_GGML)
+  target_compile_definitions(libr2d PRIVATE R2D_HAVE_GGML=1)
+  target_include_directories(libr2d PRIVATE ${R2D_GGML_DIR})
+endif()
 
 string(REPLACE ";" " " R2D_BUILD_TARGET "${R2D_GPU_TARGETS}")
 target_compile_definitions(libr2d PRIVATE R2D_BUILD_TARGET="${R2D_BUILD_TARGET}")

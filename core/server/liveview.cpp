@@ -259,6 +259,14 @@ std::string LiveView::render_line(const LiveSnapshot& s) const {
             o += " demo=" + std::to_string(s.experts.demotions);
             o += " readmit=" + std::to_string(s.experts.readmits);
         }
+        if (s.experts.pool_claims || s.experts.pool_returns || s.experts.pool_starved_full ||
+            s.experts.pool_squeezes) {
+            o += " arena claims=" + std::to_string(s.experts.pool_claims);
+            o += " returns=" + std::to_string(s.experts.pool_returns);
+            o += " starved_full=" + std::to_string(s.experts.pool_starved_full);
+            o += " squeezes=" + std::to_string(s.experts.pool_squeezes);
+            o += " arena_gap=" + std::to_string(s.experts.pool_gap_bytes) + " B";
+        }
     }
     /* Link traffic by consumer (collective, mover, MoE GEMM streaming, KV streaming), cumulative
      * so a `| tee` of these lines can be differenced into rates. */

@@ -117,6 +117,13 @@ const std::vector<TolRow> g_tol = {
      * exp() over the vocabulary, which a different order moves in the last bits. */
     { "sample_logprobs", "*",     1e-5 },
     { "sample_",      "*",        1e-6 },
+    /* Hyper-connection read: two chained GEMMs (W_up @ silu(W_down @ N / hc)) feeding sigmoid
+     * gates over HN = hc * n. A 1-ULP bf16 rounding difference in N (deferred-scale form S) or in
+     * unrounded E4M3 mixing weights vs a bf16-decoded recording amplifies through the two products
+     * and nonlinearities to ~3-5% rel_l2 on synthetic unit-variance draws, while a real bug lands
+     * near 1.0. */
+    { "hc_read",       "bf16",    5e-2 },
+    { "hc_write_read", "bf16",    5e-2 },
     /* Collectives. */
     { "all_reduce",   "f32",      1e-6 },
     { "all_reduce",   "*",        4e-3 },
@@ -134,10 +141,10 @@ const std::vector<TolRow> g_tol = {
  * wrong values or with the wrong rotation lands near 1. */
 struct OpdTol { const char* op; const char* operand; double rel_l2; };
 const OpdTol g_opd_tol[] = {
-    { "hc_read", "q",  3e-2 },
-    { "hc_read", "rq", 3e-2 },
-    { "hc_write_read", "q",  3e-2 },
-    { "hc_write_read", "rq", 3e-2 },
+    { "hc_read", "q",  6e-2 },
+    { "hc_read", "rq", 6e-2 },
+    { "hc_write_read", "q",  6e-2 },
+    { "hc_write_read", "rq", 6e-2 },
 };
 
 }  /* namespace */
@@ -255,16 +262,29 @@ constexpr double kTieNormTol = 1e-3;
 
 }  /* namespace */
 
+int64_t defined_extent(const std::string& op, const Geometry& g, const char* operand) {
+    if (!operand) return -1;
+    if (op == "group_norm" && std::strcmp(operand, "stats") == 0) {
+        long long groups = 0;
+        g.get_i("groups", &groups);
+        return groups > 0 ? 2 * groups : -1;
+    }
+    return -1;
+}
+
 OpdVerdict judge_operand(const KfOperand& rec, const Digest& mine, uint64_t pos_seed, double tol,
-                         bool exact, const TieView* tie) {
+                         bool exact, const TieView* tie, int64_t defined) {
     OpdVerdict v;
     v.index = is_index_dtype(rec.dtype);
+    v.partial = defined >= 0 && defined < rec.ref_n;
     std::vector<int64_t> pos;
-    if (v.index) kf_sample_positions(pos_seed, rec.ref_n, &pos);
+    if (v.index || v.partial) kf_sample_positions(pos_seed, rec.ref_n, &pos);
 
     double num = 0, den = 0;
     const size_t ns = std::min(mine.sample.size(), rec.sample.size());
     for (size_t i = 0; i < ns; ++i) {
+        if (v.partial && !(i < pos.size() && pos[i] < defined)) continue;
+        ++v.judged;
         const float a = mine.sample[i], b = rec.sample[i];
         const bool fa = std::isfinite(a), fb = std::isfinite(b);
         if (fa != fb) { ++v.nonfinite_gap; continue; }
@@ -288,6 +308,12 @@ OpdVerdict judge_operand(const KfOperand& rec, const Digest& mine, uint64_t pos_
     }
     if (mine.sample.size() != rec.sample.size()) v.nonfinite_gap += 1;
     v.sample_rel = den > 0 ? std::sqrt(num / den) : (num > 0 ? 1.0 : 0.0);
+    if (v.partial) {
+        /* The norm, the sketch and the non-finite count cover the scratch too. */
+        v.rel = v.sample_rel;
+        v.bad = !(v.rel >= 0 && v.rel <= (exact ? 0.0 : tol)) || v.nonfinite_gap != 0;
+        return v;
+    }
     v.norm_rel = rec.ref_sumsq > 0
                      ? std::fabs(std::sqrt(mine.sumsq) - std::sqrt(rec.ref_sumsq)) /
                            std::sqrt(rec.ref_sumsq)

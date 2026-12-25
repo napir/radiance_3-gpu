@@ -53,7 +53,9 @@ struct Common {
     const void*     sinks;   /* [heads] f32 or bf16, or null */
     long q_r, q_h, qr_r, qr_h, o_r, o_h, sk_s;
     float scale;             /* the op's, natural-log domain */
+    uint32_t pad_ = 0;
 };
+static_assert(sizeof(Common) == 4 * 8 + 7 * 8 + 2 * 4, "r4d_lmqa::Common carries no padding");
 
 template <int HEADS, int ROPE> struct Geo {
     static_assert(HEADS == 16 || HEADS == 32 || HEADS == 48 || HEADS == 64,

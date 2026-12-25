@@ -228,6 +228,105 @@ int ref_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
     return ref_router_topk_scatter(&fa, s);
 }
 
+/* ------------------------------------------------------ router_sigmoid_gemm_topk_scatter */
+/* BF16/F32 router GEMM producing F32 logits, followed by sigmoid correction-bias top-k selection,
+ * stable counting sort and optional inverse permutation table in one op. */
+int ref_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStream s) {
+    if (!a || !a->t || a->n_t < 9) return RAD_E_INVAL;
+    for (int i : {0, 1, 3, 4, 5, 6, 7, 8})
+        if (!a->t[i].data) return RAD_E_INVAL;
+    const bool has_bias = a->t[2].data != nullptr;
+    const bool has_inv  = a->n_t > 9 && a->t[9].data != nullptr;
+
+    const int64_t ne   = p_int(a, "n_expert", 0);
+    const int64_t nl   = p_int(a, "n_local", ne);
+    const int64_t k    = p_int(a, "top_k", 1);
+    const int64_t K    = p_int(a, "K", 0);
+    const int64_t norm = p_int(a, "norm", 0);
+    const int64_t base = p_int(a, "expert_base", 0);
+    const float scale  = p_f32(a, "route_scale", 0.0f);
+    if (ne <= 0 || k <= 0 || k > ne || nl <= 0 || nl > ne || K <= 0 || base < 0 ||
+        base + nl > ne || !std::isfinite(scale) || scale <= 0.0f)
+        return RAD_E_SHAPE;
+
+    const RadTensor &x = a->t[0], &w = a->t[1], &lg = a->t[3], &ids = a->t[4], &ew = a->t[5];
+    const RadTensor &sorted = a->t[6], &off = a->t[7], &cnt = a->t[8];
+    if (x.rank != 2 || w.rank != 2 || lg.rank != 2 || ids.rank != 2 || ew.rank != 2)
+        return RAD_E_SHAPE;
+    const int64_t M = x.shape[0];
+    if (M <= 0 || x.shape[1] != K || w.shape[0] != ne || w.shape[1] != K ||
+        lg.shape[0] != M || lg.shape[1] != ne || ids.shape[0] != M || ids.shape[1] != k ||
+        ew.shape[0] != M || ew.shape[1] != k)
+        return RAD_E_SHAPE;
+    if (has_bias && (a->t[2].rank != 1 || a->t[2].shape[0] != ne)) return RAD_E_SHAPE;
+    const int64_t T = M * k;
+    if (numel(&sorted) < T || numel(&off) < nl + 1 || numel(&cnt) < nl) return RAD_E_SHAPE;
+    if (has_inv && numel(&a->t[9]) < T) return RAD_E_SHAPE;
+    if (lg.dtype != RAD_F32 || ew.dtype != RAD_F32 || ids.dtype != RAD_I32 ||
+        sorted.dtype != RAD_I32 || off.dtype != RAD_I32 || cnt.dtype != RAD_I32 ||
+        (has_bias && a->t[2].dtype != RAD_F32) || (has_inv && a->t[9].dtype != RAD_I32))
+        return RAD_E_DTYPE;
+
+#pragma omp parallel for schedule(static)
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t col = 0; col < ne; ++col) {
+            float sum = 0.0f;
+            for (int64_t j = 0; j < K; ++j)
+                sum += ldt(&x, r * x.stride[0] + j * x.stride[1]) *
+                       ldt(&w, col * w.stride[0] + j * w.stride[1]);
+            stt(&lg, r * lg.stride[0] + col * lg.stride[1], sum);
+        }
+
+    std::vector<float> zero_bias;
+    RadTensor bias_t{};
+    if (has_bias) {
+        bias_t = a->t[2];
+    } else {
+        zero_bias.assign((size_t)ne, 0.0f);
+        bias_t.data = zero_bias.data();
+        bias_t.dtype = RAD_F32;
+        bias_t.rank = 1;
+        bias_t.shape[0] = ne;
+        bias_t.stride[0] = 1;
+    }
+    const int64_t logit_bias = p_int(a, "logit_bias", 0);
+    const RadTensor st[] = { lg, bias_t, ids, ew };
+    int rc = RAD_OK;
+    if (logit_bias) {
+        const RadParam sp[] = { RAD_INT("n_expert", ne), RAD_INT("top_k", k),
+                                RAD_INT("norm", norm), RAD_F64("route_scale", (double)scale),
+                                RAD_STR("score", "sigmoid_logit"), RAD_STR("dtype", "f32") };
+        const RadArgs  sa{ st, 4, sp, 6, nullptr, 0, nullptr, a->rank, a->world_size };
+        rc = ref_router_scored_topk(&sa, s);
+    } else {
+        const RadParam sp[] = { RAD_INT("n_expert", ne), RAD_INT("top_k", k),
+                                RAD_INT("norm", norm), RAD_F64("route_scale", (double)scale),
+                                RAD_STR("dtype", "f32") };
+        const RadArgs  sa{ st, 4, sp, 5, nullptr, 0, nullptr, a->rank, a->world_size };
+        rc = ref_router_sigmoid_topk(&sa, s);
+    }
+    if (rc != RAD_OK) return rc;
+
+    const RadTensor sc_t[] = { ids, sorted, off, cnt };
+    const RadParam  sc_p[] = { RAD_INT("n_expert", nl), RAD_INT("top_k", k),
+                               RAD_INT("expert_base", base),
+                               RAD_STR("protect", p_str(a, "protect", nullptr)) };
+    const RadArgs   sc_a{ sc_t, 4, sc_p, 4, nullptr, 0, nullptr, a->rank, a->world_size };
+    const int sc_rc = ref_moe_scatter(&sc_a, s);
+    if (sc_rc != RAD_OK) return sc_rc;
+
+    if (has_inv) {
+        const RadTensor& inv = a->t[9];
+        for (int64_t i = 0; i < T; ++i) st_int(inv.dtype, inv.data, offlin(&inv, i), -1);
+        const int64_t total = ld_int(off.dtype, off.data, offlin(&off, nl));
+        for (int64_t p = 0; p < total; ++p) {
+            const int64_t slot = ld_int(sorted.dtype, sorted.data, offlin(&sorted, p));
+            if (slot >= 0 && slot < T) st_int(inv.dtype, inv.data, offlin(&inv, slot), p);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ moe_gemm, moe_gemm_q */
 /* y[i, :] = a[row(i), :] @ w[e]^T, e the expert whose offset range contains i. `a_order` picks
  * row(i): `sorted_tok[i] / top_k` for one activation row per token, i itself for one per
@@ -692,6 +791,86 @@ int ref_moe_gemm_q(const RadArgs* a, RadStream s) {
 }
 int ref_moe_gemm_q_mod4(const RadArgs* a, RadStream) { return moe_gemm_impl(a, true, 4); }
 
+/* ------------------------------------------------------------- moe_gemm_q_relu2_fp8 */
+/* Fused moe_gemm_q (parts = 1) + relu2_clamped + per-group E4M3 activation quantisation.
+ * Each GEMM output element is rounded to BF16, passed through max(limit * tanh(x / limit), 0)^2
+ * (with `round` 1 rounding the clamp to BF16 before squaring) and rounded to BF16 again, then
+ * quantised per `out_group` columns into E4M3 codes `q` and f32 scales `q_scale` (power-of-two
+ * ceil scales when `ue8m0` is nonzero). When `no_zero_tail` is nonzero, rows at or past
+ * expert_offset[n_expert] are left untouched; otherwise they receive zero codes and unit scales. */
+int ref_moe_gemm_q_relu2_fp8(const RadArgs* a, RadStream s) {
+    if (!a || !a->t || a->n_t < 10) return RAD_E_INVAL;
+    for (int i : { 0, 2, 3, 4, 5, 6, 7, 8, 9 })
+        if (!a->t[i].data) return RAD_E_INVAL;
+    const RadTensor* W   = &a->t[2];
+    const RadTensor* off = &a->t[5];
+    const RadTensor* q   = &a->t[8];
+    const RadTensor* qs  = &a->t[9];
+    if (q->dtype != RAD_F8E4M3 || qs->dtype != RAD_F32) return RAD_E_DTYPE;
+
+    const int64_t N0 = p_int(a, "N", W->rank >= 3 ? W->shape[1] : 0);
+    const int64_t N1 = p_int(a, "N_odd", N0);
+    const int64_t parts = p_int(a, "parts", 1);
+    const int64_t n_expert = p_int(a, "n_expert", W->rank >= 3 ? W->shape[0] : 0);
+    const float limit = p_f32(a, "limit", 0.0f);
+    const bool round = p_int(a, "round", 1) != 0;
+    const int64_t og_in = p_int(a, "out_group", 32);
+    const bool ue8m0 = p_int(a, "ue8m0", 1) != 0;
+    const bool no_zero_tail = p_int(a, "no_zero_tail", 0) != 0;
+    const int64_t N = N0 > N1 ? N0 : N1;
+    if (parts != 1 || N <= 0 || n_expert <= 0 || !std::isfinite(limit) || !(limit > 0.0f) ||
+        og_in <= 0)
+        return RAD_E_SHAPE;
+    const int64_t og = og_in > N ? N : og_in;
+    const int64_t ngrp = (N + og - 1) / og;
+    const int64_t T = numel(q) / N;
+    if (T <= 0 || numel(q) < T * N || numel(qs) < T * ngrp || numel(off) < n_expert + 1)
+        return RAD_E_SHAPE;
+
+    std::vector<uint16_t> y_buf((size_t)T * (size_t)N, 0);
+    RadTensor yt{};
+    yt.data = y_buf.data();
+    yt.dtype = RAD_BF16;
+    yt.rank = 2;
+    yt.shape[0] = T;
+    yt.shape[1] = N;
+    yt.stride[0] = N;
+    yt.stride[1] = 1;
+
+    RadTensor gt[9] = { a->t[0], a->t[1], a->t[2], a->t[3], a->t[4],
+                        a->t[5], a->t[6], a->t[7], yt };
+    RadArgs ga{ gt, 9, a->p, a->n_p, nullptr, 0, nullptr, a->rank, a->world_size };
+    const int rc = ref_moe_gemm_q(&ga, s);
+    if (rc != RAD_OK) return rc;
+
+    const int64_t row_lo = std::max<int64_t>(0, ld_int(off->dtype, off->data, offlin(off, 0)));
+    const int64_t row_hi = ld_int(off->dtype, off->data, offlin(off, n_expert));
+    const int64_t row_end = no_zero_tail ? std::min<int64_t>(std::max<int64_t>(row_lo, row_hi), T)
+                                         : T;
+
+    REF_PAR_FOR((row_end - row_lo) * N)
+    for (int64_t r = row_lo; r < row_end; ++r) {
+        std::vector<float> v((size_t)N);
+        const uint16_t* yr = y_buf.data() + (size_t)r * (size_t)N;
+        for (int64_t j = 0; j < N; ++j) {
+            const float x = bf16_to_f32(yr[(size_t)j]);
+            float t = limit * std::tanh(x / limit);
+            if (round) t = bf16_to_f32(f32_to_bf16(t));
+            if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
+            v[(size_t)j] = bf16_to_f32(f32_to_bf16(t * t));
+        }
+        const int64_t qb = rowoff(q, r, N), qst = laststride(q);
+        const int64_t sb = rowoff(qs, r, ngrp), sst = laststride(qs);
+        for (int64_t gi = 0; gi < ngrp; ++gi) {
+            const int64_t k0 = gi * og, k1 = (k0 + og < N) ? k0 + og : N;
+            const float sc = q8_group([&](int64_t i) { return v[(size_t)(k0 + i)]; },
+                                      k1 - k0, 448.0f, q, qb + k0 * qst, qst, ue8m0);
+            stt(qs, sb + gi * sst, sc);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ moe_gemm_w4a8, moe_gemm_w4a4 */
 /* moe_gemm_q dtypes w4a8 and w4a4: y[i, :] = a[sorted_tok[i] / top_k, :] @ w[e(i)]^T. The
  * two's-complement int4 experts (nibbles, -8..7) carry one bf16 scale per (row, 128 of K); the
@@ -924,6 +1103,8 @@ int ref_row_topk(const RadArgs* a, RadStream) {
      * [M, R, 2] plane an all_gather moves (int32 id bits in the first float slot, then the value).
      * Both absent is the single-rank top-R. */
     const RadTensor* pairs = t_in(a, 3);
+    /* `ids`: column c reports ids[c] (a shortlist head's token ids) in place of c + vocab_off. */
+    const RadTensor* ids = t_in(a, 4);
     const int64_t off = p_int(a, "vocab_off", 0);
     const int64_t N = p_int(a, "N", x->rank >= 2 ? x->shape[x->rank - 1] : 0);
     const int64_t R = p_int(a, "R", 1);
@@ -931,6 +1112,9 @@ int ref_row_topk(const RadArgs* a, RadStream) {
     const int64_t M = numel(x) / N;
     if (M <= 0 || numel(idx) < M * R || numel(val) < M * R) return RAD_E_SHAPE;
     if (pairs && (pairs->dtype != RAD_F32 || numel(pairs) < M * R * 2)) return RAD_E_SHAPE;
+    if (ids && (ids->dtype != RAD_I32 || numel(ids) < N || laststride(ids) != 1))
+        return RAD_E_SHAPE;
+    const int32_t* const tab = ids ? (const int32_t*)ids->data : nullptr;
 
     REF_PAR_FOR(M * N * R)
     for (int64_t m = 0; m < M; ++m) {
@@ -939,7 +1123,7 @@ int ref_row_topk(const RadArgs* a, RadStream) {
         int64_t pi = -1;
         for (int64_t r = 0; r < R; ++r) {
             const bool ok = topk_next(x, xb, xs, N, &pv, &pi);
-            const int64_t id = ok ? pi + off : -1;
+            const int64_t id = !ok ? -1 : tab ? (int64_t)tab[pi] : pi + off;
             st_int(idx->dtype, idx->data, rowoff(idx, m, R) + r * laststride(idx), id);
             stt(val, rowoff(val, m, R) + r * laststride(val), ok ? pv : -INFINITY);
             if (pairs) {

@@ -1,0 +1,19 @@
+# matilda-quokka-1-40b-iq8r.recipe -- Maincode's Matilda Quokka 1 (40B) from its bf16 release in
+# IQ8R by round to nearest, served by qwen35_w8a8.
+#
+#   rad-convert <Matilda-Quokka-1-40B> --recipe data/recipes/matilda-quokka-1-40b-iq8r.recipe \
+#       --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128 \
+#       -o matilda-quokka-1-40b-iq8r.rad
+#
+# The trunk and head take q38-27b-iq8r-rtn.recipe's formats, which q38-27b-iq8r.recipe describes.
+# The relay (`relay.weight`, `relay.bias`) matches no rule and stays f32, as the release keeps it.
+
+blk.*.attn_qg.weight                 rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_k.weight                  rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight                  rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight             rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ssm_inz.weight                 rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ssm_out.weight                 rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up.weight             rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down.weight                rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+output.weight                        rtn   codes=i8 group=128 scale=bf16 clamp=sym rule=search

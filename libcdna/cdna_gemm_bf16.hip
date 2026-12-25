@@ -464,6 +464,53 @@ extern "C" int64_t cdna_rad_gemm_nt_bf16_m16_scratch(const RadArgs* a)
     return 0;
 }
 
+/* M <= 16 rows against a bf16 weight, bound by its stream: a block of four waves takes 16 columns
+ * and every wave the 128-wide K chunks w, w + 4, ...; each lane loads 16 bytes of A and of B per 32
+ * of K (lane group g the 8 consecutive k at 8 g) and the chunk's four v_mfma_f32_16x16x8bf16 take
+ * its pairs 0..3, the same permutation on both sides, so every k is summed once in f32. The waves'
+ * partials meet in LDS. Requires K % 128 == 0 and 16-byte aligned rows. */
+__device__ __forceinline__ v2short s2_v2s(uint32_t u) { return __builtin_bit_cast(v2short, u); }
+__global__ void __launch_bounds__(kBlockThreads)
+gemm_bf16_s2_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
+                    uint16_t* __restrict__ y, int M, int N, int K, long long a_ld, long long y_ld)
+{
+    __shared__ float part[4][16][16];
+    const int lane = (int)threadIdx.x & (kWave - 1);
+    const int wid  = (int)threadIdx.x / kWave;
+    const int r = lane & 15, g = lane >> 4;
+    const int n0 = (int)blockIdx.x * 16;
+    const int n = n0 + r;
+    const bool a_live = r < M, b_live = n < N;
+    const uint16_t* arow = a + (long long)r * a_ld;
+    const uint16_t* brow = b + (long long)(b_live ? n : 0) * K;
+    v4float acc = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int nc = K / 128;
+    for (int c = wid; c < nc; c += 4) {
+        uint4 av[4], bv[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int k = c * 128 + q * 32 + 8 * g;
+            av[q] = a_live ? *(const uint4*)(arow + k) : make_uint4(0, 0, 0, 0);
+            bv[q] = b_live ? *(const uint4*)(brow + k) : make_uint4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            acc = mfma_bf16(s2_v2s(av[q].x), s2_v2s(bv[q].x), acc);
+            acc = mfma_bf16(s2_v2s(av[q].y), s2_v2s(bv[q].y), acc);
+            acc = mfma_bf16(s2_v2s(av[q].z), s2_v2s(bv[q].z), acc);
+            acc = mfma_bf16(s2_v2s(av[q].w), s2_v2s(bv[q].w), acc);
+        }
+    }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) part[wid][r][4 * g + e] = acc[e];
+    __syncthreads();
+    const int t = (int)threadIdx.x, c = t / 16, m = t % 16;
+    if (m < M && n0 + c < N) {
+        const float v = (part[0][c][m] + part[1][c][m]) + (part[2][c][m] + part[3][c][m]);
+        y[(long long)m * y_ld + n0 + c] = f32_to_bf16(v);
+    }
+}
+
 extern "C" int cdna_rad_gemm_nt_bf16_m16(const RadArgs* a, RadStream stream)
 {
     const RadTensor* A = cdna_opt(a, 0);
@@ -489,6 +536,19 @@ extern "C" int cdna_rad_gemm_nt_bf16_m16(const RadArgs* a, RadStream stream)
     CdnaGemmCfg cfg;
     cdna_cfg_gemm(a, &cfg);
     const int f16 = (A->dtype == RAD_F16);
+    /* gemm_bf16_s2_kernel against the skinny kernel below, MI100, M 1 / 4 / 16, us: N 768 K 3072
+     * 11 / 12 / 14 (25 / 31 / 54), N 3072 K 3072 27 / 29 / 34 (33 / 34 / 58), N 2048 K 8192 60 / 67
+     * / 88 (83 / 86 / 150). Past N 3072 the skinny kernel keeps the lead to M 8 (N 12288 K 2048: 60
+     * / 65 / 101 against 69 / 73 / 85), and below N 256 it is the faster at any M.
+     * CDNA_BF16_PATH=s2 or =skinny forces one for measuring. */
+    static const char* bf_path = getenv("CDNA_BF16_PATH");
+    const bool s2_pick = bf_path ? !strcmp(bf_path, "s2") : (N >= 256 && (N <= 3072 || M > 8));
+    if (!f16 && s2_pick && (K % 128) == 0 && (a_ld % 8) == 0) {
+        CDNA_KLAUNCH(CDNA_KNAME(gemm_bf16_s2_kernel), dim3((unsigned)((N + 15) / 16)), dim3(kBlockThreads),
+                     (hipStream_t)(uintptr_t)stream, (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B),
+                     (uint16_t*)cdna_p(Y), (int)M, (int)N, (int)K, a_ld, y_ld);
+        return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+    }
     const int nt  = cfg.nt ? 1 : 0;
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
 

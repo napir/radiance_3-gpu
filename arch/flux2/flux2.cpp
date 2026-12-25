@@ -535,7 +535,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_lat = decl_b(b, nm.f("dit.lat"), RAD_BF16, { NI, C });
     m.b_xc  = decl_b(b, nm.f("dit.xc"), RAD_BF16, { T, D });
     m.b_h   = decl_b(b, nm.f("dit.h"), RAD_BF16, { T, D });
-    m.op_randn   = dit_randn_lanes(b, NI, C, m.max_img, m.b_state);
+    m.op_randn   = dit_randn_lanes(b, NI, C, m.max_img, m.b_state, m.b_inp);
     m.op_lgather = dit_lane_gather(b, NI, C, m.max_img, m.b_state, m.b_lat);
     m.op_xi = gemm_op(b, NI, D, C, m.w_x, m.b_lat, m.b_xc);
     m.op_gtxt = rows_op(b, "gather_rows", T, D, { m.b_store }, { m.b_xc });
@@ -750,7 +750,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.slot_rows = 1;
         d.max_tokens = m.max_img;
         d.max_refs = m.max_refs;
-        d.cond_opts = RAD_GEN_COND_INPAINT;
+        d.cond_opts = RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT;
         d.ref_area = kRefArea;
         d.ref_shrink_only = 1;
         /* 1024 x 1024, or the largest square under --image-gen-max-pixels. */
@@ -773,6 +773,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.pad_positions = 1;
         d.pad_token = (int32_t)rad_meta_geti(meta, "pad_token_id", 151643);
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+        /* The distilled release at its trained steps without guidance; the base around its 50 at
+         * 4. */
+        if (m.distilled) RAD_ARCH_TRY(rad_gen_recommend(b, 4, 4, 1.0, 1.0));
+        else RAD_ARCH_TRY(rad_gen_recommend(b, 30, 50, 3.0, 5.0));
     }
     rad_note(b, "rank %d/%d: FLUX.2 [klein]%s -- text encoder %d of %lld layers, DiT %zu double + "
                 "%zu single blocks (%lld heads a rank, ff %lld), %s linears",
@@ -967,7 +971,7 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
 
     /* ---- the rows, mode-major in `xc`: the store's text and pictures, the image's latents */
     dit_issue_randn_gather(c, m.op_randn, m.op_lgather, NI, S, G, lanes, icu, m.b_state, LR,
-                           m.b_lat);
+                           m.b_lat, m.b_inp);
     RAD_ISSUE_N(c, m.op_xi, NI, brows(m.b_lat, NI), RAD_W(m.w_x),
                 brow_slice(m.b_xc, nt + nr, NI, D));
     if (nt + nr > 0)

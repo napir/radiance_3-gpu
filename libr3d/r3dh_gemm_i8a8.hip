@@ -596,14 +596,17 @@ int r3dh_gemm_i8a8_nt_m16(long a, long ascale, long wq, long ws, long c,
 
 /* The body; OWN and PART as in fp8_tiled_block (padding fragments' WMMAs and folds skipped). SB
  * the scale group along K, 128 or IQ8R's 256 (gemm_iq8r_tiled): a fold every SB / 64 staged
- * tiles, both scales at K / SB columns. */
-template <int TM, int TN, bool PART, bool OWN, int SB = 128>
+ * tiles, both scales at K / SB columns. ROWM stages the weight from the container's own row-major
+ * bytes at pitch `w_ld` instead of the fragment-order plane (gemm_i8a8_row): the staged LDS is the
+ * row-major [BN][64] the fragment staging unpermutation produces anyway, so the MMA and the fold
+ * -- and the bytes -- are this tile's. */
+template <int TM, int TN, bool PART, bool OWN, int SB = 128, bool ROWM = false>
 __device__ __forceinline__ void i8_tiled_block(
         const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
         __hip_bfloat16* __restrict__ C, int M, int K, int N, int a_ld, int sa_ld, int c_ld,
         int m0, int n0, uint8_t* __restrict__ sA_in, uint8_t* __restrict__ sW_in,
-        float* __restrict__ sS_in) {
+        float* __restrict__ sS_in, int w_ld = 0) {
     constexpr int BM = 2 * TM * 16, BN = 4 * TN * 16;
     __shared__ __attribute__((aligned(16))) uint8_t sA_own[OWN ? BM * IT_PITCH : 16];
     __shared__ __attribute__((aligned(16))) uint8_t sW_own[OWN ? BN * IT_PITCH : 16];
@@ -633,10 +636,20 @@ __device__ __forceinline__ void i8_tiled_block(
     uint8_t* wdst[WL];
 #pragma unroll
     for (int i = 0; i < WL; ++i) {
-        const int c = tid + 256 * i, t = c >> 6, o = (c & 63) * 16;
-        const int h = o >> 9, row = (o >> 5) & 15, f = (o & 31) >> 3;
-        wsrc[i] = W + (size_t)((n0 >> 4) + t) * (size_t)(K >> 6) * 1024 + o;
-        wdst[i] = sW + (t * 16 + row) * IT_PITCH + f * 16 + h * 8;
+        const int c = tid + 256 * i;
+        if constexpr (ROWM) {
+            /* The container's row-major bytes: four 16-byte chunks a 64-K row, straight into the
+             * row-major LDS the fragment staging unpermuting produces. N is a multiple of BN, so
+             * no row clamps; `w_ld` is a multiple of 16 (the entry checks), so the chunks align. */
+            const int r = c >> 2, e = (c & 3) * 16;
+            wsrc[i] = W + (size_t)(n0 + r) * w_ld + e;
+            wdst[i] = sW + r * IT_PITCH + e;
+        } else {
+            const int t = c >> 6, o = (c & 63) * 16;
+            const int h = o >> 9, row = (o >> 5) & 15, f = (o & 31) >> 3;
+            wsrc[i] = W + (size_t)((n0 >> 4) + t) * (size_t)(K >> 6) * 1024 + o;
+            wdst[i] = sW + (t * 16 + row) * IT_PITCH + f * 16 + h * 8;
+        }
     }
     const int srow = tid < BM ? (m0 + tid < M ? m0 + tid : M - 1) : 0;
     const float* sp = Ascale + (size_t)srow * sa_ld;
@@ -646,7 +659,10 @@ __device__ __forceinline__ void i8_tiled_block(
 #pragma unroll
     for (int j = 0; j < TN; ++j) {
         const int n = n0 + (wn * TN + j) * 16 + (lane & 15);
-        wsp[j] = Ws + (size_t)(n >> 4) * nkb * 16 + (n & 15);
+        /* Tile-major [N/16][nkb][16] for the fragment form; the container's row-major [N][nkb]
+         * for ROWM (the identity hook stores the plane as it lies). */
+        wsp[j] = ROWM ? Ws + (size_t)n * nkb
+                      : Ws + (size_t)(n >> 4) * nkb * 16 + (n & 15);
     }
 
     const uint8_t* fa = sA + (wm * TM * 16 + (lane & 15)) * IT_PITCH;
@@ -664,8 +680,9 @@ __device__ __forceinline__ void i8_tiled_block(
     auto fetch = [&](int kt) {
 #pragma unroll
         for (int i = 0; i < AL; ++i) ra[i] = *(const r3dh_u32x4*)(asrc[i] + kt * FT_BK);
+        const size_t wstep = ROWM ? FT_BK : 1024;   /* a row-major row's 64-K segment vs a tile */
 #pragma unroll
-        for (int i = 0; i < WL; ++i) rw[i] = *(const r3dh_u32x4*)(wsrc[i] + (size_t)kt * 1024);
+        for (int i = 0; i < WL; ++i) rw[i] = *(const r3dh_u32x4*)(wsrc[i] + (size_t)kt * wstep);
         if ((kt % TPG) == 0 && tid < BM) rs = sp[kt / TPG];
     };
     fetch(0);
@@ -677,8 +694,12 @@ __device__ __forceinline__ void i8_tiled_block(
         for (int i = 0; i < AL; ++i) *(r3dh_u32x4*)adst[i] = ra[i];
 #pragma unroll
         for (int i = 0; i < WL; ++i) {
-            *(uint2*)wdst[i] = make_uint2(rw[i][0], rw[i][1]);          // k run t*16 + h*8
-            *(uint2*)(wdst[i] + 16) = make_uint2(rw[i][2], rw[i][3]);   // fragment t + 1's
+            if constexpr (ROWM) {
+                *(r3dh_u32x4*)wdst[i] = rw[i];                        // the row-major 16 bytes
+            } else {
+                *(uint2*)wdst[i] = make_uint2(rw[i][0], rw[i][1]);          // k run t*16 + h*8
+                *(uint2*)(wdst[i] + 16) = make_uint2(rw[i][2], rw[i][3]);   // fragment t + 1's
+            }
         }
         if ((kt % TPG) == 0 && tid < BM) sS[tid] = rs;
         __syncthreads();
@@ -707,7 +728,8 @@ __device__ __forceinline__ void i8_tiled_block(
             const int g = kt / TPG;
             float wsc[TN];
 #pragma unroll
-            for (int j = 0; j < TN; ++j) wsc[j] = __uint_as_float((uint32_t)wsp[j][g * 16] << 16);
+            for (int j = 0; j < TN; ++j)
+                wsc[j] = __uint_as_float((uint32_t)wsp[j][ROWM ? g : g * 16] << 16);
 #pragma unroll
             for (int i = 0; i < TM; ++i) {
                 if (PART && i >= live) break;
@@ -762,6 +784,120 @@ __global__ __launch_bounds__(256) void r3dh_gemm_i8a8_tiled_kernel(
             i8_tiled_block<TM, TN, false, false, SB>(A, Ascale, W, Ws, C, M, K, N, a_ld, sa_ld,
                                                      c_ld, m0, n0, sA, sW, sS);
     }
+}
+
+/* gemm_i8a8_row: the same tile over the container's row-major weight bytes (the ROWM arm above).
+ * One block shape -- a 128x128 tile, eight waves -- as libr4d's row kernel; a partial last band of
+ * rows needs no PART body, the stores drop the rows past M (the activation re-reads row M-1, whose
+ * products are dropped). The bytes are the tiled row's: same staged LDS, same MMA, same fold. */
+template <int TM, int TN, int SB = 128>
+__global__ __launch_bounds__(256) void r3dh_gemm_i8a8_row_kernel(
+        const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
+        const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
+        __hip_bfloat16* __restrict__ C, int M, int K, int N, int a_ld, int sa_ld, int c_ld,
+        int w_ld) {
+    constexpr int BM = 2 * TM * 16, BN = 4 * TN * 16;
+    int m0, n0;
+    fp8_tiled_origin(BM, BN, &m0, &n0);
+    i8_tiled_block<TM, TN, false, true, SB, true>(A, Ascale, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld,
+                                                   m0, n0, nullptr, nullptr, nullptr, w_ld);
+}
+
+/* ---- the int8 K-parallel multi-slice tile (gemm_i8a8_multi_m16) ------------------------------
+ *
+ * libr4d's gemm_i8_kpar_body at NT = 1 (the multi row's M <= 16), on r3dh_gemm_i8a8_body's MT=1 arm
+ * fragment pattern -- the device-verified gfx11 iu8 map: A the activation (16 contiguous bytes a
+ * k step), B the weight fragment (the lane's 32-byte slice plus the slice 512 bytes ahead), the
+ * accumulator acc[e] at token row 2e+h and weight column slot, the activation scale at the
+ * accumulator's row, the weight scale tile-major at its column. A block is one 16-row weight tile
+ * of one slice; the KW waves stride the K groups (g = wave, wave + KW, ...), each a wave's f32 fold
+ * over its groups, then wave 0 sums the waves in ascending order -- libr4d's K-parallel fold.
+ * DISCLOSED: libr4d prefetches a unit ahead and gathers the weight bytes 8-at-a-time (its gfx12 i2v
+ * fragment); r3d loads in place and reads uint4 fragments -- the same products in the same fold
+ * order, this part's fragment algebra. NT > 1 is not ported: the multi row's M <= 16 is one tile. */
+enum { QM_A = 0, QM_B = 6, QM_Y = 16, QM_NIN = 3 };   /* the gemm_nt_q_multi operand layout */
+constexpr uint32_t kI8MultiMax = 5;
+
+struct I8KparSlices {
+    const uint8_t*     w[kI8MultiMax];    /* the fragment-order weight */
+    const uint16_t*    ws[kI8MultiMax];   /* the weight scale, tile-major */
+    const int8_t*      a[kI8MultiMax];    /* the activation, row-major */
+    const float*       as[kI8MultiMax];   /* the activation scale, row-major */
+    __hip_bfloat16*    c[kI8MultiMax];
+    uint32_t           rows[kI8MultiMax], a_ld[kI8MultiMax], sa_ld[kI8MultiMax];
+    uint32_t           end[kI8MultiMax];  /* the running block count; block b belongs to slice s */
+    uint32_t           n;
+};
+
+template <uint32_t KW, uint32_t SB>
+__device__ __forceinline__ void r3dh_gemm_i8_kpar_body(
+        const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
+        const int8_t* __restrict__ A, const float* __restrict__ As,
+        __hip_bfloat16* __restrict__ C, uint32_t rows, uint32_t cols, uint32_t M,
+        uint32_t a_ld, uint32_t sa_ld, uint32_t rt) {
+    __shared__ float s_red[KW][32 * 8];
+    const uint32_t tid = threadIdx.x, lane = tid & (WAVE - 1), h = lane >> 4;
+    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / WAVE);
+    const uint32_t slot = lane & 15;                  /* the activation's row, the weight's column */
+    const uint32_t ngrp = cols / SB, ksuper = cols / 64;
+    const uint32_t tok = min(slot, M - 1);
+    const uint8_t* wbase = W + (size_t)rt * ksuper * 1024 + slot * 32;
+    const int8_t* arow = A + (size_t)tok * a_ld;
+
+    v8i_ tmp = (v8i_)0;
+    v8f acc = (v8f)0.f;
+    for (uint32_t g = wave; g < ngrp; g += KW) {
+        uint4 lo2[4], hi2[4];
+#pragma unroll
+        for (uint32_t c2 = 0; c2 < 2; ++c2) {         /* the group's two 64-K supertiles */
+            const uint8_t* ch = wbase + (size_t)(2 * g + c2) * 1024;
+            lo2[2 * c2]         = *(const uint4*)ch;
+            lo2[2 * c2 + 1]     = *(const uint4*)(ch + 16);
+            hi2[2 * c2]         = *(const uint4*)(ch + 16 * 32);
+            hi2[2 * c2 + 1]     = *(const uint4*)(ch + 16 * 32 + 16);
+        }
+#pragma unroll
+        for (uint32_t u = 0; u < 8; ++u) {
+            const uint4 av = *(const uint4*)(arow + g * SB + u * 16);
+            v4i_ af = { (int)av.x, (int)av.y, (int)av.z, (int)av.w };
+            const uint4 l = lo2[u >> 1], hh = hi2[u >> 1];
+            v4i_ bf = { (int)((u & 1) ? l.z : l.x), (int)((u & 1) ? l.w : l.y),
+                        (int)((u & 1) ? hh.z : hh.x), (int)((u & 1) ? hh.w : hh.y) };
+            tmp = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, af, true, bf, tmp, false);
+        }
+        const float wsc = __uint_as_float((uint32_t)Ws[((size_t)rt * ngrp + g) * 16 + slot] << 16);
+#pragma unroll
+        for (uint32_t e = 0; e < 8; ++e) {
+            const uint32_t mr = min(2 * e + h, M - 1);
+            const float as = As[(size_t)mr * sa_ld + g];
+            acc[e] = __builtin_fmaf((float)tmp[e], as * wsc, acc[e]);
+        }
+        tmp = (v8i_)0;
+    }
+#pragma unroll
+    for (uint32_t e = 0; e < 8; ++e) s_red[wave][lane * 8 + e] = acc[e];
+    __syncthreads();
+    if (wave != 0) return;
+#pragma unroll
+    for (uint32_t e = 0; e < 8; ++e) {
+        float a = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0; w < KW; ++w) a += s_red[w][lane * 8 + e];
+        const uint32_t m = 2 * e + h;
+        if (m < M) C[(size_t)m * rows + rt * 16 + slot] = (__hip_bfloat16)a;
+    }
+}
+
+template <uint32_t KW, uint32_t SB, class CH>
+__global__ __launch_bounds__(KW * WAVE) void r3dh_gemm_i8_kpar_multi_kernel(
+        I8KparSlices S, uint32_t cols, uint32_t M) {
+    if constexpr (CH::on) r3dh_chain_wait();
+    const uint32_t b = blockIdx.x;
+    uint32_t s = 0, beg = 0;
+    while (s + 1u < S.n && b >= S.end[s]) beg = S.end[s++];
+    r3dh_gemm_i8_kpar_body<KW, SB>(S.w[s], S.ws[s], S.a[s], S.as[s], S.c[s], S.rows[s], cols, M,
+                                    S.a_ld[s], S.sa_ld[s], b - beg);
+    if constexpr (CH::on) r3dh_chain_done();
 }
 
 /* `sb`: the scale group along K, 128 or IQ8R's 256 (gemm_iq8r_tiled). */
@@ -831,4 +967,124 @@ extern "C" int r3dh_rad_gemm_i8a8_tiled(const RadArgs* a, RadStream s) {
                   r3dh_addr(g.y), (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld,
                   (long)(uintptr_t)s, (int)g.group);
     return rc ? R3DH_NO(RAD_E_DEVICE) : RAD_OK;
+}
+
+/* gemm_i8a8_rb8_tiled / gemm_i8a8_rb32_tiled: the int8 tile at a weight scale constant over 8 or
+ * 32 rows. The plane is the per-row one with each row holding its block's value (the same layout
+ * hooks), so the tiled launch reads it as it is and computes the same product; libr4d's rows fold
+ * one scale a lane or a wave to save registers on gfx1201, which this tile does not need. The
+ * row's band (`w_rb`) is checked by selection, not here. libhalo's wrappers, renamed. */
+extern "C" int r3dh_rad_gemm_i8a8_rb8_tiled(const RadArgs* a, RadStream s) {
+    if (r3dh_geti_or(a, "group", 128) != 128) return R3DH_NO(RAD_E_SHAPE);
+    return r3dh_rad_gemm_i8a8_tiled(a, s);
+}
+
+extern "C" int r3dh_rad_gemm_i8a8_rb32_tiled(const RadArgs* a, RadStream s) {
+    if (r3dh_geti_or(a, "group", 128) != 128) return R3DH_NO(RAD_E_SHAPE);
+    return r3dh_rad_gemm_i8a8_tiled(a, s);
+}
+/* Vision's int8 linear: the prefill tile over the container's own weight bytes. `w_rb` 1 is how
+ * the architecture names it; the fragment rows do not read the parameter, so a text linear is
+ * unchanged. libr4d's entry, at this part's tile and operand helper. The ROWM staging reads each
+ * weight row in 16-byte chunks, so the weight's pitch must be a multiple of 16 (the container
+ * form's is: one byte a code, K a multiple of 128). The grid follows fp8_tiled_origin's convention
+ * (x the N dimension, y the M bands), as the tiled row's does; a partial last band of rows needs no
+ * PART body, the stores dropping the rows past M. */
+extern "C" int r3dh_rad_gemm_i8a8_row(const RadArgs* a, RadStream s) {
+    Fp8Ops g;
+    int rc = fp8_ops(a, &g, 1, FP8_OPS_ROW_SCALE);
+    if (rc != RAD_OK) return rc;
+    if (g.a->dtype != RAD_I8 || g.b->dtype != RAD_I8 || g.bscale->dtype != RAD_BF16 ||
+        g.ascale->dtype != RAD_F32 || g.y->dtype != RAD_BF16)
+        return R3DH_NO(RAD_E_DTYPE);
+    if (r3dh_geti_or(a, "w_rb", 0) != 1 || g.group != R3DH_FP8_BLOCK) return R3DH_NO(RAD_E_SHAPE);
+    if (g.K % 128 || g.N % 128) return R3DH_NO(RAD_E_SHAPE);
+    if (((uintptr_t)g.y->data) & 15u) return R3DH_NO(RAD_E_ALIGN);
+    if (g.w_ld % 16) return R3DH_NO(RAD_E_ALIGN);
+    if (g.a_ld <= 0) g.a_ld = g.K;
+    if (g.sa_ld <= 0) g.sa_ld = g.K / 128;
+    constexpr int BT = 128;                     /* the 128x128 tile, as libr4d's row kernel */
+    const dim3 grid((unsigned)(g.N / BT), (unsigned)((g.M + BT - 1) / BT), 1);
+    auto A = (const uint8_t*)r3dh_addr(g.a); auto As = (const float*)r3dh_addr(g.ascale);
+    auto W = (const uint8_t*)r3dh_addr(g.b); auto Ws = (const uint16_t*)r3dh_addr(g.bscale);
+    auto C = (__hip_bfloat16*)r3dh_addr(g.y);
+    hipStream_t st = (hipStream_t)s;
+    hipLaunchKernelGGL((r3dh_gemm_i8a8_row_kernel<4, 2, 128>), grid, dim3(256), 0, st,
+                       A, As, W, Ws, C, (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld,
+                       (int)g.N, (int)g.w_ld);
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
+}
+
+/* Up to five int8 linears in one launch, a block a 16-row tile of one slice's weight (the MoE's
+ * routed experts, a multi-head projection): each slice its own activation (src{i} picks which of
+ * the three inputs), its fragment-order weight and tile-major scale, its own y. The operand layout
+ * is the schema's (kRadSo_105): a0 a0_scale | a1 a1_scale | a2 a2_scale | b0 b0_scale .. b4
+ * b4_scale | y0 .. y4, so QM_A 0, QM_B 6, QM_Y 16, three inputs. libr4d's entry, at this part's
+ * operand helper (Fp8Ops) and K-parallel tile. */
+extern "C" int r3dh_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
+    static const char* const kN[kI8MultiMax]   = { "N0", "N1", "N2", "N3", "N4" };
+    static const char* const kSrc[kI8MultiMax] = { "src0", "src1", "src2", "src3", "src4" };
+    if (!a || !a->t) return R3DH_NO(RAD_E_INVAL);
+    if (r3dh_geti_or(a, "group", 0) != (long long)R3DH_FP8_BLOCK) return R3DH_NO(RAD_E_SHAPE);
+    I8KparSlices S{};
+    long long M = -1, K = -1;
+    uint32_t blocks = 0;
+    for (uint32_t i = 0; i < kI8MultiMax; ++i) {
+        const long long Ni = r3dh_geti_or(a, kN[i], 0);
+        if (Ni <= 0) break;
+        const long long src = r3dh_geti_or(a, kSrc[i], 0);
+        if (src < 0 || src >= QM_NIN) return R3DH_NO(RAD_E_SHAPE);
+        const int at[5] = { QM_A + 2 * (int)src, QM_A + 2 * (int)src + 1, QM_B + 2 * (int)i,
+                            QM_B + 2 * (int)i + 1, QM_Y + (int)i };
+        RadTensor t[5];
+        for (int k = 0; k < 5; ++k) {
+            const RadTensor* x = r3dh_opt(a, at[k]);
+            if (!x) return R3DH_NO(RAD_E_INVAL);
+            t[k] = *x;
+        }
+        RadArgs sub = *a;
+        sub.t = t;
+        sub.n_t = 5;
+        Fp8Ops g;
+        const int rc = fp8_ops(&sub, &g, 1, FP8_OPS_ROW_SCALE);
+        if (rc != RAD_OK) return rc;
+        if (g.a->dtype != RAD_I8) return R3DH_NO(RAD_E_DTYPE);
+        if (g.N != Ni || g.N % 16 || g.K % R3DH_FP8_BLOCK) return R3DH_NO(RAD_E_SHAPE);
+        if ((M >= 0 && g.M != M) || (K >= 0 && g.K != K)) return R3DH_NO(RAD_E_SHAPE);
+        if (((uintptr_t)g.y->data) & 15u) return R3DH_NO(RAD_E_ALIGN);
+        M = g.M;
+        K = g.K;
+        S.w[i]     = (const uint8_t*)g.b->data;
+        S.ws[i]    = (const uint16_t*)g.bscale->data;
+        S.a[i]     = (const int8_t*)g.a->data;
+        S.as[i]    = (const float*)g.ascale->data;
+        S.c[i]     = (__hip_bfloat16*)g.y->data;
+        S.rows[i]  = (uint32_t)g.N;
+        S.a_ld[i]  = (uint32_t)g.a_ld;
+        S.sa_ld[i] = (uint32_t)g.sa_ld;
+        blocks    += (uint32_t)(g.N / 16);
+        S.end[i]   = blocks;
+        S.n        = i + 1;
+    }
+    if (S.n == 0) return R3DH_NO(RAD_E_SHAPE);
+    if (M < 1 || M > 16) return R3DH_NO(RAD_E_SHAPE);
+    const bool chain = r3dh_geti_or(a, "chain", 0) != 0;
+    const uint32_t cols = (uint32_t)K;
+    const uint32_t ngrp = cols / R3DH_FP8_BLOCK;
+    hipStream_t st = (hipStream_t)stream;
+    int rc = RAD_OK;
+#define R3DH_I8M_E(kw_, ch_)                                                                  \
+    do {                                                                                       \
+        hipLaunchKernelGGL((r3dh_gemm_i8_kpar_multi_kernel<kw_, R3DH_FP8_BLOCK, ch_>),        \
+                           dim3(blocks), dim3(kw_ * WAVE), 0, st, S, cols, (uint32_t)M);      \
+        if (hipGetLastError() != hipSuccess) rc = RAD_E_SHAPE;                                \
+    } while (0)
+#define R3DH_I8M(kw_) \
+    do { if (chain) R3DH_I8M_E(kw_, r4dchain); else R3DH_I8M_E(kw_, HaloUnchained); } while (0)
+    if (ngrp >= 4u)      R3DH_I8M(4u);
+    else if (ngrp >= 2u) R3DH_I8M(2u);
+    else                 R3DH_I8M(1u);
+#undef R3DH_I8M
+#undef R3DH_I8M_E
+    return rc == RAD_OK ? RAD_OK : R3DH_NO(RAD_E_SHAPE);
 }

@@ -20,7 +20,7 @@ extern "C" {
  * (rad_abi_layout.h), so two layouts given one number are refused as well. A new optional export
  * (e.g. rad_plugin_reference, rad_plugin_option_count) is not a change of shape: a plugin without it
  * gets the default. */
-#define RAD_ABI_VERSION 51u
+#define RAD_ABI_VERSION 53u
 /* Extra encoder feature planes carried with each request. */
 #define RAD_ENCODER_MAX_AUX 4
 /* Maximum rank (directions per layer) a control vector package may carry. */
@@ -290,7 +290,40 @@ enum {
      * bitmask plane (0 when it has none: `mask_row` is then -1). A tool that does not know the
      * value draws normals. */
     RAD_FILL_SAMPLE_PARAMS = 6,
+    /* A paged cache whose rows carry their own scales: the int8 cache, [.., 2 * head_dim + 4]
+     * bytes a row (abi/rad_types.h, rad_kv_row_elems). The codes are drawn as the dtype's codes
+     * are, then the last four bytes of each row (the trailing extent) are rewritten as two
+     * finite, positive f16 scales, K's and V's (rad_fill_kv_scales). Drawn as plain codes, a
+     * row's scales are arbitrary bit patterns -- infinities, NaNs, subnormals -- and the
+     * attention compares those, not the kernel. Additive, as IDX_PREFIX: a tool that does not
+     * know the domain draws plain codes, so it should not trust its answer. */
+    RAD_FILL_KV_SCALES   = 7,
 };
+
+/* RAD_FILL_KV_SCALES' second step, over `rows` rows of `row_bytes` bytes at `data`: each row's last
+ * four bytes become two f16 scales in [2^-7, 2^-3), little-endian, from `seed`. That is the range
+ * the engine's quantiser writes for activations of unit size (amax / 127 over a head of normals),
+ * and every value is a normal f16, so a reader that flushes subnormals reads the same scale. */
+static inline void rad_fill_kv_scales(uint8_t* data, int64_t rows, int64_t row_bytes,
+                                      uint64_t seed) {
+    if (!data || rows <= 0 || row_bytes < 4) return;
+    uint64_t x = seed ^ 0x6b765f7363616c65ull;
+    for (int64_t r = 0; r < rows; ++r) {
+        uint8_t* s = data + r * row_bytes + (row_bytes - 4);
+        for (int h = 0; h < 2; ++h) {
+            x += 0x9E3779B97F4A7C15ull;               /* splitmix64 */
+            uint64_t z = x;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+            z ^= z >> 31;
+            /* Biased exponent 8..11 (2^-7 .. 2^-4) and any mantissa: [2^-7, 2^-3). */
+            const uint16_t bits = (uint16_t)(((8u + (uint32_t)(z & 3u)) << 10) |
+                                             (uint32_t)((z >> 2) & 0x3FFu));
+            s[2 * h]     = (uint8_t)(bits & 0xFFu);
+            s[2 * h + 1] = (uint8_t)(bits >> 8);
+        }
+    }
+}
 
 enum {
     /* An optional operand this geometry does not pass. One entry per schema operand is still

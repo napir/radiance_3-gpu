@@ -34,7 +34,7 @@ namespace gen {
 namespace detail {
 enum { V_TOK, V_POS, V_CU, V_ROPE, V_GEOM, V_SCHED, V_TV, V_TA, V_SEED, V_LANE, V_FIRST,
        V_SEG, V_MOD, V_LAT, V_UP, V_MMROW, V_ENCPIX, V_ENCCRD, V_ENCCU, V_ENCPX, V_ENCSM,
-       V_ENCG, V_IMG, V_GUIDE, V_REG_N };
+       V_ENCG, V_IMG, V_GUIDE, V_CONTW, V_REG_N };
 
 /* A step's packed sequence with references in (rad_arch_video_pack). */
 struct VideoPack {
@@ -75,8 +75,32 @@ struct VideoJob {
     bool     cond_done = false;
     int32_t  step = 0;               /* steps done */
     bool     audio_done = false;
-    int32_t  chunk = 0;              /* chunks decoded */
+    int32_t  chunk = 0;              /* chunks decoded in current window */
+    int32_t  emit_chunks = 0;        /* chunks to decode & emit in current window */
     int32_t  frames_out = 0;         /* frames handed to the caller */
+    /* Rolling-window long video: windows[0..K-1], K == 1 for single-window requests. */
+    struct Window {
+        int32_t start_chunk = 0;
+        int32_t n_chunks = 0;
+        int32_t overlap_chunks = 0;  /* overlap with previous window (0 for window 0) */
+        int32_t emit_chunks = 0;     /* chunks emitted by this window */
+    };
+    std::vector<Window> windows;
+    int32_t  win = 0;
+    int32_t  total_chunks = 0;
+    int32_t  total_frames = 0;
+    int32_t  steps_done_total = 0;
+    int32_t  req_steps = 0;          /* request's resolved step parameter */
+    int32_t  prev_lat_frames = 0, prev_n_audio = 0;
+    int32_t  prev_step_chunks = 0;
+    int32_t  prev_ov_lat = 0, prev_ov_aud = 0;
+    bool     need_cont_copy = false;
+    bool     prompt_done = false;
+    std::vector<float> audio_tail;   /* previous window's overlap PCM, interleaved */
+    int64_t            samples_out = 0;
+    std::vector<float> win_guide_samples;
+    int64_t            win_guide_n = 0;
+    int32_t            win_guide_ch = 0;
     bool     failed = false;
     bool     finished = false;
 };
@@ -126,7 +150,7 @@ private:
            R_MMROW = detail::V_MMROW, R_ENCPIX = detail::V_ENCPIX, R_ENCCRD = detail::V_ENCCRD,
            R_ENCCU = detail::V_ENCCU, R_ENCPX = detail::V_ENCPX, R_ENCSM = detail::V_ENCSM,
            R_ENCG = detail::V_ENCG, R_IMG = detail::V_IMG, R_GUIDE = detail::V_GUIDE,
-           R_N = detail::V_REG_N };
+           R_CONTW = detail::V_CONTW, R_N = detail::V_REG_N };
 
     void fini_extra();
     const RadBatch* pick_pass_locked(int step);
@@ -135,7 +159,13 @@ private:
     /* The geometry and rows of the job's next step: the small ones before its upscale. */
     bool small_now(const Job& j) const { return j.split > 0 && !j.upscaled; }
     int  shape_job(Job& j, const VideoRequest& r, int32_t chunks, int32_t steps, std::string* why);
-    int  plan_refs(Job& j, const VideoRequest& r, int32_t frames, std::string* why) const;
+    int  shape_window(Job& j, const VideoRequest& r, int32_t win_idx, int32_t steps,
+                      bool update_ticket, std::string* why);
+    int  plan_windows(Job& j, const VideoRequest& r, int32_t total_chunks, int32_t steps,
+                      std::string* why);
+    int  plan_refs(Job& j, const VideoRequest& r, int32_t frames, int32_t win_idx,
+                   std::string* why) const;
+    int  advance_window_locked(Job& j);
     int  plan_small_keys(Job& j, const VideoRequest& r, std::string* why) const;
     int  lay_out(const RadVideoGeom& g, const std::vector<int32_t>& tab, Pack* out,
                  std::string* why) const;
@@ -172,7 +202,8 @@ private:
     float*              audio_host_ = nullptr;
     int64_t             audio_bytes_ = 0;
     float*              duration_host_ = nullptr;   /* duration_out's readback, f32 [1] */
-    std::vector<RadVideoGenBatch> vout_;
+    std::vector<VideoGenPass> vout_;
+    Program::VideoLong        long_{};
 };
 
 }  /* namespace gen */

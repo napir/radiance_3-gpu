@@ -1,0 +1,31 @@
+# Muse Glimmer 1.5 30B with DFlash2 assistant
+# IQ8R target and draft linears, INT8 target head, U2 draft head.
+# Keep embeddings, vision, selector, convolutions and norms at source precision.
+#
+# rad-convert "$BASE" \
+#   --draft-model "$ASST" \
+#   --tokenizer "$BASE/tokenizer.json" \
+#   --recipe data/recipes/museglimmer-1.5-30b-iq8r.recipe \
+#   --set quantization_config.quant_method=compressed-tensors \
+#   --max-spec 15 \
+#   --cpu \
+#   -o muse-glimmer-1.5-30b-iq8r-df2.rad
+
+blk.*.attn_q.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_gate.weight    rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_k.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight  rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up.weight  rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down.weight     rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+
+output.weight             rtn codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+dflash.draft_head.weight         rtn codes=u2 zero=u8 group=128 scale=f16 rule=search
+dflash.fc.weight                 rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_q.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_k.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_v.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_output.weight  rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_gate_up.weight  rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_down.weight     rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search

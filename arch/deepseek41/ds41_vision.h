@@ -27,8 +27,8 @@ struct Ds41Vision {
     struct Layer {
         Norm n1, n2;
         rad_weight qkv_w = 0, qkv_b = 0, out_w = 0, out_b = 0, gu = 0, down = 0;
-        rad_op project = 0, rope = 0, attn = 0, output = 0, add1 = 0;
-        rad_op gate = 0, act = 0, gate_mul = 0, ffn = 0, add2 = 0;
+        rad_op project = 0, rope = 0, attn = 0, output = 0;
+        rad_op gate = 0, act_mul = 0, ffn = 0, add2 = 0;
     };
     bool on = false;
     int64_t P = 0, width = 0, heads = 0, hd = 0, ff = 0, depth = 0, patch_dim = 0;
@@ -42,7 +42,7 @@ struct Ds41Vision {
     rad_weight start_w = 0, end_w = 0, nl_w = 0;
     rad_buf span_rows = 0;
     rad_op op_start = 0;
-    rad_op stem = 0, pack = 0, project1 = 0, gelu = 0, project2 = 0;
+    rad_op stem = 0, pack = 0, project1 = 0, project2 = 0;
     Norm post;
     std::vector<Layer> layers;
 
@@ -186,26 +186,14 @@ struct Ds41Vision {
                                           RAD_STR("dtype", "bf16")),
                                RAD_NOWEIGHTS),
                         {qkv}, {att});
-            l.output = rw(b, gemm(P, width, width, "none", l.out_w, l.out_b), {att}, {o});
-            l.add1 = rw(b,
-                        RAD_OP(b, "add",
-                               RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", width),
-                                          RAD_STR("dtype", "bf16")),
-                               RAD_NOWEIGHTS),
-                        {x, o}, {x});
+            l.output = rw(b, gemm(P, width, width, "none", l.out_w, l.out_b), {att, x}, {x});
             l.gate = rw(b, gemm(P, 2 * ff, width, "none", l.gu, 0), {h}, {gu});
-            l.act = rw(b,
-                       RAD_OP(b, "silu",
-                              RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", ff),
-                                         RAD_STR("dtype", "bf16")),
-                              RAD_NOWEIGHTS),
-                       {gu}, {gu});
-            l.gate_mul = rw(b,
-                            RAD_OP(b, "mul",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", ff),
-                                              RAD_STR("dtype", "bf16")),
-                                   RAD_NOWEIGHTS),
-                            {gu}, {ffn});
+            l.act_mul = rw(b,
+                           RAD_OP(b, "act_mul",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", ff),
+                                             RAD_STR("act", "silu"), RAD_STR("dtype", "bf16")),
+                                  RAD_NOWEIGHTS),
+                           {gu}, {ffn});
             l.ffn = rw(b, gemm(P, width, ff, "none", l.down, 0), {ffn}, {o});
             l.add2 = rw(b,
                         RAD_OP(b, "add",
@@ -245,13 +233,7 @@ struct Ds41Vision {
                                     RAD_INT("merge", merge), RAD_STR("dtype", "bf16")),
                          RAD_NOWEIGHTS),
                   {h}, {packed});
-        project1 = rw(b, gemm(R, embd, mm * width, "none", merger1, merger1_b), {packed}, {proj});
-        gelu = rw(b,
-                  RAD_OP(b, "gelu",
-                         RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", embd),
-                                    RAD_STR("dtype", "bf16")),
-                         RAD_NOWEIGHTS),
-                  {proj}, {proj});
+        project1 = rw(b, gemm(R, embd, mm * width, "gelu", merger1, merger1_b), {packed}, {proj});
         project2 = rw(b, gemm(R, embd, embd, "none", merger2, merger2_b), {proj}, {out});
         if (!ctx->shape_probe) {
             RadEncoderDecl e{};
@@ -291,8 +273,12 @@ struct Ds41Vision {
             total += hh * ww;
             rows += ((hh + merge - 1) / merge) * ((ww + merge - 1) / merge);
         }
-        if (total != n || rows > P / mm) {
+        if (total != n) {
             rad_step_fail(c, "deepseek41: vision grid sizes disagree with patches");
+            return;
+        }
+        if (rows > P / mm) {
+            rad_step_fail(c, "deepseek41: vision merged rows exceed encoder pass capacity");
             return;
         }
         const auto coord = praw2(batch->enc_coord, RAD_I32, 2, n),
@@ -312,13 +298,11 @@ struct Ds41Vision {
             RAD_ISSUE_N(c, l.rope, n, brows(qkv, n), coord);
             RAD_ISSUE_N(c, l.attn, n, bcol(qkv, 0, width, n), bcol(qkv, width, width, n),
                         bcol(qkv, 2 * width, width, n), cu, brows(att, n));
-            RAD_ISSUE_N(c, l.output, n, brows(att, n), RAD_W(l.out_w), RAD_W(l.out_b), RAD_NONE,
-                        brows(o, n));
-            RAD_ISSUE_N(c, l.add1, n, brows(x, n), brows(o, n), brows(x, n));
+            RAD_ISSUE_N(c, l.output, n, brows(att, n), RAD_W(l.out_w), RAD_W(l.out_b), brows(x, n),
+                        brows(x, n));
             norm(l.n2, x, h);
             RAD_ISSUE_N(c, l.gate, n, brows(h, n), RAD_W(l.gu), brows(gu, n));
-            RAD_ISSUE_N(c, l.act, n, bcol(gu, 0, ff, n), bcol(gu, 0, ff, n));
-            RAD_ISSUE_N(c, l.gate_mul, n, bcol(gu, 0, ff, n), bcol(gu, ff, ff, n), brows(ffn, n));
+            RAD_ISSUE_N(c, l.act_mul, n, bcol(gu, 0, ff, n), bcol(gu, ff, ff, n), brows(ffn, n));
             RAD_ISSUE_N(c, l.ffn, n, brows(ffn, n), RAD_W(l.down), brows(o, n));
             RAD_ISSUE_N(c, l.add2, n, brows(x, n), brows(o, n), brows(x, n));
         }
@@ -326,7 +310,6 @@ struct Ds41Vision {
         RAD_ISSUE_N(c, pack, n, brows(h, n), crd4, brows(packed, (int64_t)rows));
         RAD_ISSUE_N(c, project1, (int64_t)rows, brows(packed, (int64_t)rows), RAD_W(merger1),
                     RAD_W(merger1_b), RAD_NONE, brows(proj, (int64_t)rows));
-        RAD_ISSUE_N(c, gelu, (int64_t)rows, brows(proj, (int64_t)rows), brows(proj, (int64_t)rows));
         RAD_ISSUE_N(c, project2, (int64_t)rows, brows(proj, (int64_t)rows), RAD_W(merger2),
                     RAD_W(merger2_b), RAD_NONE, brows(out, (int64_t)rows));
     }

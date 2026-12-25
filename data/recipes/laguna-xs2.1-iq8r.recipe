@@ -1,0 +1,5 @@
+# laguna-xs2.1-iq8r.recipe -- Poolside Laguna XS 2.1 (bf16 checkpoint, 33B, 256 experts, 40 layers) as IQ8R:
+# 8-bit signed codes, one bf16 scale per 128 columns, Hadamard rotation (fwht128), scale by search.
+# Quantises routed experts only; trunk, shared expert, dense layer 0, router, embeddings and head stay bf16.
+blk.*.ffn_gate_up_exps.*.weight  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_exps.*.weight     rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search

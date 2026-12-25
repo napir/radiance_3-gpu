@@ -30,6 +30,7 @@
 #include "r4d_gemm_args.h"
 #include "r4d_chain.h"
 #include "r4d_common.h"
+#include "r4d_emit.h"
 #include "r4d_gdn_wmma.h"
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -88,6 +89,9 @@ __device__ __forceinline__ void r4d_gemm_w2a8_nt_body(R4D_GEMM_W2A8_NT_PARAMS) {
   extern __shared__ float redw2[];
   const int tid = threadIdx.x, wave = tid / WAVE32, lane = tid % WAVE32;
   const int col_local = wave / SK, ksplit = wave % SK;
+  const int ncols = WV * NPW;
+  const int ntiles = N / 16;
+  if ((int)blockIdx.x * ncols >= ntiles) return;
   const int nt0 = (blockIdx.x * WV + col_local) * NPW;
   const int n0 = nt0 * 16;
   const int mt0 = blockIdx.y * MT;
@@ -200,27 +204,48 @@ __device__ __forceinline__ void r4d_gemm_w2a8_nt_body(R4D_GEMM_W2A8_NT_PARAMS) {
     }
   }
 
-  const int ncols = WV * NPW;
+  if (SK == 1) {
+#pragma unroll
+    for (int i = 0; i < MT; i++) {
+      const int mbase = (mt0 + i) * 16 + 8 * (lane >> 4);
+#pragma unroll
+      for (int e = 0; e < 8; e++) {
+        const int m = mbase + e;
+        if (m < M) {
+          const float scale = Ascale[m] * 0.015625f;
+#pragma unroll
+          for (int j = 0; j < NPW; j++) {
+            const int n = (nt0 + j) * 16 + (lane & 15);
+            if (n < N) C[(size_t)m * N + n] = (__hip_bfloat16)(acc[j][i][e] * scale);
+          }
+        }
+      }
+    }
+    return;
+  }
+
   const int nthreads = WV * SK * WAVE32;
 #pragma unroll
   for (int i = 0; i < MT; i++) {
-    __syncthreads();
+    if (i > 0) lds_barrier();
 #pragma unroll
     for (int j = 0; j < NPW; j++) {
       const int slot = ((col_local * NPW + j) * SK + ksplit) * 256;
 #pragma unroll
       for (int e = 0; e < 8; e++) redw2[slot + e * WAVE32 + lane] = acc[j][i][e];
     }
-    __syncthreads();
+    lds_barrier();
     for (int idx = tid; idx < ncols * 256; idx += nthreads) {
       const int col = idx >> 8, off = idx & 255;
-      float v = 0.f;
-      for (int s = 0; s < SK; s++) v += redw2[(col * SK + s) * 256 + off];
       const int l = off & 31;
-      const int n = (blockIdx.x * ncols + col) * 16 + (l & 15);
       const int m = (mt0 + i) * 16 + 8 * (l >> 4) + (off >> 5);
-      // 1/64 undoes the shift that put the 2-bit code in the byte's high half.
-      if (n < N && m < M) C[(size_t)m * N + n] = (__hip_bfloat16)(v * Ascale[m] * 0.015625f);
+      const int n = (blockIdx.x * ncols + col) * 16 + (l & 15);
+      if (m < M && n < N) {
+        float v = 0.f;
+        for (int s = 0; s < SK; s++) v += redw2[(col * SK + s) * 256 + off];
+        // 1/64 undoes the shift that put the 2-bit code in the byte's high half.
+        C[(size_t)m * N + n] = (__hip_bfloat16)(v * Ascale[m] * 0.015625f);
+      }
     }
   }
 }
@@ -253,21 +278,27 @@ static void gemm_w2a8_nt_emit(long a, long ascale, long wq, long ws, long asum, 
     throw std::runtime_error("r4d gemm_w2a8_nt: NPW must be 1, 2 or 4");
   const int ntiles = N / 16, mtiles = (M + 15) / 16;
   const int ncols = WV * NPW;
-  dim3 grid((ntiles + ncols - 1) / ncols, (mtiles + MB - 1) / MB), block(WV * SK * WAVE32);
-  size_t smem = (size_t)ncols * SK * 256 * sizeof(float);
+  const uint32_t gx_raw = (uint32_t)((ntiles + ncols - 1) / ncols);
+  const uint32_t gy = (uint32_t)((mtiles + MB - 1) / MB);
+  const uint32_t wpb = (uint32_t)(WV * SK);
+  const size_t smem = (SK > 1) ? (size_t)ncols * SK * 256 * sizeof(float) : 0u;
   if (smem > 64 * 1024) throw std::runtime_error("r4d gemm_w2a8_nt: WV*NPW*SK too large");
+  const bool do_chain = chain && r4d_chain_rows_ok(M);
+  const uint32_t gx = do_chain ? gx_raw : r4d_cliff_rows(gx_raw, gy, wpb);
+  dim3 grid(gx, gy), block(WV * SK * WAVE32);
   auto Ap = (const signed char*)a;
   auto Asp = (const float*)ascale;
   auto Wp = (const unsigned*)wq;
   auto Sp = (const unsigned*)ws;
   auto Sump = (const float*)asum;
   auto Cp = (__hip_bfloat16*)c;
-  hipStream_t st = (hipStream_t)stream;
+  RadStream st = (RadStream)(uintptr_t)stream;
+  int rc = RAD_OK;
 #define LW2C(MT, NP, TT, CH_)                                                                    \
-  hipLaunchKernelGGL((r4d_gemm_w2a8_nt_kernel<MT, NP, TT, CH_>), grid, block, smem, st, Ap, Asp,  \
-                     Wp, Sp, Sump, Cp, M, K, N, WV, SK)
+  rc = R4D_EMIT(st, (r4d_gemm_w2a8_nt_kernel<MT, NP, TT, CH_>), grid, block, smem, Ap, Asp,      \
+                Wp, Sp, Sump, Cp, M, K, N, WV, SK)
 #define LW2(MT, NP, TT)                                                                          \
-  do { if (chain) LW2C(MT, NP, TT, r4dchain); else LW2C(MT, NP, TT, R4dUnchained); } while (0)
+  do { if (do_chain) LW2C(MT, NP, TT, r4dchain); else LW2C(MT, NP, TT, R4dUnchained); } while (0)
 #define LW2_MB(NP, TT) switch (MB) { \
     case 1: LW2(1, NP, TT); break; \
     case 2: LW2(2, NP, TT); break; \
@@ -284,6 +315,7 @@ static void gemm_w2a8_nt_emit(long a, long ascale, long wq, long ws, long asum, 
 #undef LW2_MB
 #undef LW2
 #undef LW2C
+  if (rc != RAD_OK) throw std::runtime_error("r4d gemm_w2a8_nt: launch failed");
 }
 
 void r4d_gemm_w2a8_nt(long a, long ascale, long wq, long ws, long asum, long c,

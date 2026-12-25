@@ -1017,15 +1017,34 @@ int moe_params(const RadParam* p, int n_p, int operand, bool mod4, MoeParams* v)
 
 }  /* namespace */
 
+#if defined(RAD_IQR_CHECK_MOE_PARTS) && RAD_IQR_CHECK_MOE_PARTS
+#define RAD_IQR_MOE_PARTS_GUARD(v, enc)                                                            \
+    do {                                                                                           \
+        const long long parts = RAD_IQR_FN(pgeti_or)((v).p, (v).n, "parts", 1);                    \
+        if (parts > 1 && (enc) && rad_enc_is((enc), "trellis")) {                                  \
+            const RadEncPlane* tp = rad_enc_plane((enc), "trellis");                               \
+            const long long N = RAD_IQR_FN(pgeti_or)((v).p, (v).n, "N", 0);                        \
+            const long long K = RAD_IQR_FN(pgeti_or)((v).p, (v).n, "K", 0);                        \
+            const long long run = tp ? tp->block[0] : 0;                                           \
+            const bool ds41_cont = parts == 2 && N == 4608 && K == 5120 && run == 512;             \
+            if (N <= 0 || run <= 0 || N % (16 * parts) ||                                          \
+                ((N / parts) % run != 0 && !ds41_cont))                                            \
+                return RAD_E_SHAPE;                                                                \
+        }                                                                                          \
+    } while (0)
+#else
+#define RAD_IQR_MOE_PARTS_GUARD(v, enc) ((void)0)
+#endif
+
 #define RAD_IQR_MOE_HOOKS(name, mod4)                                                              \
     extern "C" int RAD_IQR_FN2(rad_layout_, name)(const RadParam* p, int n_p, int operand,         \
                                                   const RadEncoding* enc, const int* sel,          \
                                                   const RadTensor* pl, int n, RadLayout* out) {    \
         MoeParams v;                                                                               \
         const int rc = moe_params(p, n_p, operand, mod4, &v);                                      \
-        return rc != RAD_OK ? rc                                                                   \
-                            : RAD_IQR_FN(rad_layout_iqr)(v.p, v.n, v.operand, enc, sel, pl, n,     \
-                                                         out);                                     \
+        if (rc != RAD_OK) return rc;                                                               \
+        RAD_IQR_MOE_PARTS_GUARD(v, enc);                                                           \
+        return RAD_IQR_FN(rad_layout_iqr)(v.p, v.n, v.operand, enc, sel, pl, n, out);              \
     }                                                                                              \
     extern "C" int RAD_IQR_FN2(rad_relayout_, name)(const RadParam* p, int n_p, int operand,       \
                                                     const RadEncoding* enc, const int* sel,        \

@@ -154,10 +154,16 @@ static inline int cfg_for(const RadArgs* a, long long K, long long M, long long 
      * divide or that overruns the bound falls back to pick_sk, since the auto path must serve
      * every shape. */
     int sk_pin = 0;
-    if (br == BR_W2A8 && c->mb <= 0 && out->mb >= 2) {
-        out->mb  = 2;
-        out->npw = 4;
-        sk_pin   = 8;
+    if (br == BR_W2A8 && c->mb <= 0) {
+        if (out->mb >= 2) {
+            out->mb  = 2;
+            out->npw = 4;
+            sk_pin   = 8;
+        } else if (c->sk <= 0 && out->wv == 1 && n_tiles >= kFlatTileTarget) {
+            /* M <= 16 wide draft head: wv=1, sk=1 launches 1-wave workgroups capped at 16
+             * waves/CU (50% occupancy on gfx1151); sk=2 reaches 32 waves/CU (~221 vs ~201 GB/s). */
+            sk_pin   = 2;
+        }
     }
     const int bound = block_bound(br, out->mb, out->npw);
     if (sk_pin && (out->wv * sk_pin * 32 > bound ||
@@ -216,7 +222,7 @@ struct GemmOps {
      * array belongs to the core. */
     RadTensor a_flat, y_flat;
     const RadTensor *a, *ascale, *b, *bscale, *y, *asum, *bref;
-    long long M, N, K;
+    long long M, N, K, lda, ldc;
 };
 
 /* The MXFP4 GEMMs' activation scale grid, read off the operand. One f32 per row (`[M]` or
@@ -323,13 +329,33 @@ static inline int fold_rows(const RadTensor** t, RadTensor* flat) {
     return RAD_OK;
 }
 
+/* A row view, contiguous in every axis but the leading one, folded to rank 2 with its row pitch
+ * kept (the same contract as libr4d/r4d_gemm_args.h's pitched_rows). */
+static inline int pitched_rows(const RadTensor** t, RadTensor* flat, long long* pitch) {
+    if ((*t)->rank < 2) return HALO_NO(RAD_E_SHAPE);
+    const long long rp = halo_row_pitch(*t);
+    if (rp < 0) return HALO_NO(RAD_E_STRIDE);
+    *flat = **t;
+    int64_t k = 1;
+    for (uint32_t d = 1; d < (*t)->rank; ++d) k *= (*t)->shape[d];
+    if ((*t)->shape[0] > 1 && rp < k) return HALO_NO(RAD_E_STRIDE);
+    flat->rank = 2;
+    flat->shape[1] = k;
+    flat->stride[1] = 1;
+    flat->stride[0] = (*t)->shape[0] > 1 ? rp : k;
+    *pitch = flat->stride[0];
+    *t = flat;
+    return RAD_OK;
+}
+
 /* Common shape and layout checks. A is [M,K] row-major, C is [M,N] row-major. The weight is an
  * opaque packed blob whose size the layout hook owns (RadLayout.bytes), so only its presence is
  * checked here.
  *
  * `parts`: the caller applies a partitioned weight's `pb1`/`pb2` (mx_parts). Any other caller
  * refuses them; ignoring them would multiply every weight row by the first activation copy. */
-static inline int gemm_ops(const RadArgs* a, GemmOps* g, int quantised, int parts = 0) {
+static inline int gemm_ops(const RadArgs* a, GemmOps* g, int quantised, int parts = 0,
+                           int pitched = 0) {
     std::memset(g, 0, sizeof(*g));
     if (quantised && !parts && (halo_geti_or(a, "pb1", 0) > 0 || halo_geti_or(a, "pb2", 0) > 0))
         return HALO_NO(RAD_E_UNSUPPORTED);
@@ -352,16 +378,28 @@ static inline int gemm_ops(const RadArgs* a, GemmOps* g, int quantised, int part
      * `o`) to `gemm_nt`, so K is the product of the trailing dims, not shape[1]. Gated attention
      * writes q|gate into [tokens, heads, 2*head_dim], so q and gate are column slices of the last
      * dim and N is the product of the trailing two. A strided rank-3 tensor is refused. */
-    int rc = fold_rows(&g->a, &g->a_flat);
-    if (rc != RAD_OK) return rc;
-    rc = fold_rows(&g->y, &g->y_flat);
-    if (rc != RAD_OK) return rc;
-    if (!halo_contig(g->a) || !halo_contig(g->y)) return HALO_NO(RAD_E_STRIDE);
+    int rc;
+    if (pitched) {
+        rc = pitched_rows(&g->a, &g->a_flat, &g->lda);
+        if (rc != RAD_OK) return rc;
+        rc = pitched_rows(&g->y, &g->y_flat, &g->ldc);
+        if (rc != RAD_OK) return rc;
+    } else {
+        rc = fold_rows(&g->a, &g->a_flat);
+        if (rc != RAD_OK) return rc;
+        rc = fold_rows(&g->y, &g->y_flat);
+        if (rc != RAD_OK) return rc;
+        if (!halo_contig(g->a) || !halo_contig(g->y)) return HALO_NO(RAD_E_STRIDE);
+    }
     if (!halo_aligned(g->a->data, 16) || !halo_aligned(g->b->data, 16)) return HALO_NO(RAD_E_ALIGN);
 
     g->M = g->a->shape[0];
     g->K = g->a->shape[1];
     g->N = g->y->shape[1];
+    if (!pitched) {
+        g->lda = g->K;
+        g->ldc = g->N;
+    }
     if (g->y->shape[0] != g->M) return HALO_NO(RAD_E_SHAPE);
     if (g->M < 1 || g->N < 1 || g->K < 1) return HALO_NO(RAD_E_SHAPE);
     return RAD_OK;

@@ -1,0 +1,46 @@
+# minimax-h3-i8-w4cond.recipe -- MiniMax-H3 with int8 DiT and 4-bit Hadamard conditioning.
+#
+# Quantises the per-request conditioning networks (the 50-layer Qwen3-VL text encoder, token
+# refiner and 13B modulation projections) to 128-column Hadamard-rotated uint4 weights with int8
+# activations (w4a8i8_asym), cutting host RAM pinned under `--vision-tower-placement ram` at TP2
+# by ~17.2 GiB (~43.9 GiB -> ~26.8 GiB) while keeping the int8 denoiser and media codecs unchanged.
+#
+#   rad-convert <MiniMax-H3 pipeline directory> --recipe data/recipes/minimax-h3-i8-w4cond.recipe \
+#       -o minimax-h3-i8-w4cond.rad
+#
+# To also halve the DiT's VRAM footprint (~4.4-4.9 GiB/card at TP2), replace the four
+# `dit.blk.*.weight` rules below with the `codes=u4` rules from data/recipes/minimax-h3-w4a8.recipe.
+te.blk.*.attn_qkv.weight             rtn  codes=u4 zero=u8 group=128 scale=f16 transform=fwht128 rule=search
+te.blk.*.attn_output.weight          rtn  codes=u4 zero=u8 group=128 scale=f16 transform=fwht128 rule=search
+te.blk.*.ffn_gate_up.weight          rtn  codes=u4 zero=u8 group=128 scale=f16 transform=fwht128 rule=search
+te.blk.*.ffn_down.weight             rtn  codes=u4 zero=u8 group=128 scale=f16 transform=fwht128 rule=search
+te.blk.*.attn_norm.weight            cast dtype=f32
+te.blk.*.ffn_norm.weight             cast dtype=f32
+ref.blk.*.attn_qkv.weight            rtn  codes=u4 zero=u8 group=128 scale=f16 transform=fwht128 rule=search
+ref.blk.*.attn_output.weight         rtn  codes=u4 zero=u8 group=128 scale=f16 transform=fwht128 rule=search
+ref.blk.*.ffn_gate_up.weight         rtn  codes=u4 zero=u8 group=128 scale=f16 transform=fwht128 rule=search
+ref.blk.*.ffn_down.weight            rtn  codes=u4 zero=u8 group=128 scale=f16 transform=fwht128 rule=search
+dit.blk.*.attn_qkv.weight            rtn  codes=i8 group=128 scale=bf16 clamp=sym
+dit.blk.*.attn_output.weight         rtn  codes=i8 group=128 scale=bf16 clamp=sym
+dit.blk.*.ffn_gate_up.weight         rtn  codes=i8 group=128 scale=bf16 clamp=sym
+dit.blk.*.ffn_down.weight            rtn  codes=i8 group=128 scale=bf16 clamp=sym
+dit.blk.*.ada*.weight                rtn  codes=u4 zero=u8 group=128 scale=f16 transform=fwht128 rule=search
+vae.blk.*.attn_qkv.weight            cast dtype=bf16
+vae.blk.*.attn_out.weight            cast dtype=bf16
+vae.blk.*.ffn_up.weight              cast dtype=bf16
+vae.blk.*.ffn_down.weight            cast dtype=bf16
+vae.proj_out.*                       cast dtype=bf16
+aud.*.weight                         cast dtype=f32
+aenc.d*.w                            cast dtype=bf16
+aenc.d*.b                            cast dtype=bf16
+aenc.pb.*                            cast dtype=bf16
+aenc.b*.u*.c1.weight                 cast dtype=f32
+aenc.b*.u*.c2.weight                 cast dtype=f32
+aenc.cin.weight                      cast dtype=f32
+aenc.fin.weight                      cast dtype=f32
+venc.l*.b*.c1w                       cast dtype=bf16
+venc.l*.b*.c2w                       cast dtype=bf16
+venc.l*.dnw                          cast dtype=bf16
+venc.cout.weight                     cast dtype=bf16
+ups.embed.*                          cast dtype=f32
+ups.*.emb_layers.*                   cast dtype=f32

@@ -56,7 +56,7 @@ template <int OWN>
 __device__ __forceinline__ int router_sigmoid_row(const float* logits, const float* bias, int* ids,
                                                  float* weights, long lp, long bp, long ip,
                                                  long wp, int r, int ne, int k, int norm,
-                                                 float factor, int lane, int bias_space = 0) {
+                                                 float factor, int lane, int logit_bias = 0) {
     float p[OWN];
     unsigned long long key[OWN];
 #pragma unroll
@@ -64,7 +64,7 @@ __device__ __forceinline__ int router_sigmoid_row(const float* logits, const flo
         const int e = lane + 32 * i, s = e < ne ? e : 0;
         const float x = logits[(long)r * lp + s];
         p[i] = 1.0f / (1.0f + expf(-x));
-        const float rank = (bias_space == 1 ? x : p[i]) + bias[(long)s * bp];
+        const float rank = (logit_bias ? x : p[i]) + bias[(long)s * bp];
         key[i] = e < ne ? router_rank_key(rank, e) : 0ull;
     }
     unsigned long long below = ~0ull, mine = 0;

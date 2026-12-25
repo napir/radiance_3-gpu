@@ -73,6 +73,42 @@ void NgramIndex::index_to(const TokenSeq& s, int64_t upto) {
     filled_ = upto;
 }
 
+bool NgramIndex::may_repeat(const TokenSeq& s, int n, const int32_t* draft, int count) {
+    const int64_t len = s.size();
+    if (n < 1 || n > kMaxN || len > kMaxLen || count < 0 || (count && !draft)) return true;
+    const int64_t upto = std::max<int64_t>(0, len - 1);
+    if (nmin_ != n || nmax_ != n || filled_ > upto) {
+        reset(owner_);
+        nmin_ = nmax_ = n;
+    }
+    index_to(s, upto);
+    if (find_suffix(s, n) >= 0) return true;
+    auto at = [&](int64_t j) { return j < len ? s[j] : draft[j - len]; };
+    int32_t key[kMaxN];
+    for (int k = 1; k <= count; ++k) {
+        const int64_t end = len + k;
+        if (end <= n) continue;
+        for (int j = 0; j < n; ++j) key[j] = at(end - n + j);
+        if (!tab_.empty()) {
+            const TokenSeq probe{key, n};
+            for (uint64_t i = hash(probe, n - 1, n) & mask_; tab_[i]; i = (i + 1) & mask_) {
+                const int64_t start = (int64_t)(tab_[i] >> 4) - n;
+                int j = 0;
+                while (j < n && s[start + j] == key[j]) ++j;
+                if (j == n) return true;
+            }
+        }
+        /* Earlier matches ending at the last committed token or in the candidate itself are
+         * deliberately absent from the table. */
+        for (int64_t prev = std::max<int64_t>(len, n); prev < end; ++prev) {
+            int j = 0;
+            while (j < n && at(prev - n + j) == key[j]) ++j;
+            if (j == n) return true;
+        }
+    }
+    return false;
+}
+
 int64_t NgramIndex::find_suffix(const TokenSeq& s, int n) const {
     const int64_t end = s.size() - 1;
     if (tab_.empty() || n < 1 || n > end) return -1;

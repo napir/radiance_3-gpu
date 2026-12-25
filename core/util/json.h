@@ -97,6 +97,7 @@ private:
 
     [[noreturn]] static void fail(const char* what) { throw exception(what); }
     [[noreturn]] void fail_type(const char* want) const;
+    void destroy_nested() noexcept;
 
     bool is_number_kind() const {
         return std::holds_alternative<int64_t>(v_) || std::holds_alternative<uint64_t>(v_) ||
@@ -110,6 +111,10 @@ private:
 
 public:
     Json() = default;
+    ~Json() {
+        if (std::holds_alternative<array_t>(v_) || std::holds_alternative<object_t>(v_))
+            destroy_nested();
+    }
     /* Assignment copies (or moves) the source out before the old value dies: the source is
      * routinely a child of the target (`n = n["$defs"]`), which the variant's own assignment
      * would read after destroying. the predecessor's assignment was safe the same way. */
@@ -118,6 +123,8 @@ public:
     Json& operator=(const Json& o) {
         if (this != &o) {
             storage_t tmp = o.v_;
+            if (std::holds_alternative<array_t>(v_) || std::holds_alternative<object_t>(v_))
+                destroy_nested();
             v_ = std::move(tmp);
         }
         return *this;
@@ -125,6 +132,8 @@ public:
     Json& operator=(Json&& o) {
         if (this != &o) {
             storage_t tmp = std::move(o.v_);
+            if (std::holds_alternative<array_t>(v_) || std::holds_alternative<object_t>(v_))
+                destroy_nested();
             v_ = std::move(tmp);
         }
         return *this;

@@ -34,10 +34,17 @@ import numpy as np
 DT = {"BF16": (np.uint16, 2), "F16": (np.float16, 2), "F32": (np.float32, 4), "I64": (np.int64, 8),
       "I32": (np.int32, 4), "U8": (np.uint8, 1), "BOOL": (np.bool_, 1), "F8_E4M3": (np.uint8, 1)}
 
+MAX_ST_HEADER = 100 << 20
+
 def st_read(path):
     """-> (header dict with tensor meta, raw bytes mmap). Tiny safetensors reader."""
     with open(path, "rb") as f:
-        n = struct.unpack("<Q", f.read(8))[0]
+        raw = f.read(8)
+        if len(raw) != 8:
+            raise ValueError(f"{path}: truncated safetensors header")
+        n = struct.unpack("<Q", raw)[0]
+        if n == 0 or n > MAX_ST_HEADER:
+            raise ValueError(f"{path}: invalid safetensors header length ({n} bytes)")
         hdr = json.loads(f.read(n))
     data = np.memmap(path, dtype=np.uint8, mode="r", offset=8 + n)
     return hdr, data

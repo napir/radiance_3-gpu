@@ -39,23 +39,56 @@ __device__ __forceinline__ float block_sum(float v, float* lds) {
 // Summing the ranks reconstructs x. `mult` scales every entry with one rounding (Gemma's
 // sqrt(hidden)); 1 is a plain copy.
 //
-template <class CH = GenUnchained>
+template <bool VEC8, class CH = GenUnchained>
 __global__ __launch_bounds__(kThreads) void embed_lookup_kernel(
     const int32_t* __restrict__ tok, const uint16_t* __restrict__ wte, uint16_t* __restrict__ x,
-    uint32_t n_embd, int32_t n_vocab, int32_t vocab_off, uint32_t x_ld, float mult) {
-    if constexpr (CH::on) gen_chain_wait();
+    uint32_t M, uint32_t n_embd, int32_t n_vocab, int32_t vocab_off, uint32_t x_ld, float mult) {
+    if constexpr (CH::on) gen_chain_wait_vec();
     const uint32_t m = blockIdx.x;
-    const int32_t id = tok[m] - vocab_off;
-    uint16_t* __restrict__ dst = x + (size_t)m * x_ld;
-    if (id < 0 || id >= n_vocab) {
-        for (uint32_t i = threadIdx.x; i < n_embd; i += kThreads) dst[i] = 0;
-    } else {
-        const uint16_t* __restrict__ src = wte + (size_t)id * n_embd;
-        if (mult == 1.0f) {
-            for (uint32_t i = threadIdx.x; i < n_embd; i += kThreads) dst[i] = src[i];
+    if (m < M) {
+        uint32_t zv = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm("" : "+v"(zv));
+#endif
+        const int32_t raw_id = *(const __attribute__((address_space(1))) int32_t*)(
+            (const uint8_t*)(tok + m) + zv);
+        const int32_t id = __builtin_amdgcn_readfirstlane(raw_id) - vocab_off;
+        uint16_t* __restrict__ dst = x + (size_t)m * x_ld;
+        if constexpr (VEC8) {
+            const uint32_t n8 = n_embd >> 3;
+            uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(dst);
+            if (id < 0 || id >= n_vocab) {
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                for (uint32_t i = threadIdx.x; i < n8; i += kThreads) dst4[i] = z;
+            } else {
+                const uint4* __restrict__ src4 =
+                    reinterpret_cast<const uint4*>(wte + (size_t)id * n_embd);
+                if (mult == 1.0f) {
+                    for (uint32_t i = threadIdx.x; i < n8; i += kThreads) dst4[i] = src4[i];
+                } else {
+                    for (uint32_t i = threadIdx.x; i < n8; i += kThreads) {
+                        const uint4 v = src4[i];
+                        auto sc2 = [&](uint32_t p) -> uint32_t {
+                            const uint16_t a = f32_to_bf16(bf16_to_f32((uint16_t)(p & 0xFFFFu)) * mult);
+                            const uint16_t b = f32_to_bf16(bf16_to_f32((uint16_t)(p >> 16)) * mult);
+                            return (uint32_t)a | ((uint32_t)b << 16);
+                        };
+                        dst4[i] = make_uint4(sc2(v.x), sc2(v.y), sc2(v.z), sc2(v.w));
+                    }
+                }
+            }
         } else {
-            for (uint32_t i = threadIdx.x; i < n_embd; i += kThreads)
-                dst[i] = f32_to_bf16(bf16_to_f32(src[i]) * mult);
+            if (id < 0 || id >= n_vocab) {
+                for (uint32_t i = threadIdx.x; i < n_embd; i += kThreads) dst[i] = 0;
+            } else {
+                const uint16_t* __restrict__ src = wte + (size_t)id * n_embd;
+                if (mult == 1.0f) {
+                    for (uint32_t i = threadIdx.x; i < n_embd; i += kThreads) dst[i] = src[i];
+                } else {
+                    for (uint32_t i = threadIdx.x; i < n_embd; i += kThreads)
+                        dst[i] = f32_to_bf16(bf16_to_f32(src[i]) * mult);
+                }
+            }
         }
     }
     if constexpr (CH::on) gen_chain_done();
@@ -442,16 +475,56 @@ __global__ __launch_bounds__(kThreads) void sigmoid_kernel(
 }
 
 // ---------------------------------------------------------------------------- logit_softcap
+/* Fast branchless tanh(z): <= 2e-6 rel error across all finite floats, exact +-1 at +-inf,
+ * NaN preserved. Uses 2-FMA Taylor near zero and exp2f(-2*log2(e)*|z|) elsewhere. */
+static __device__ __forceinline__ float softcap_fast_tanh(float z) {
+    if (z != z) return z;
+    const float az = fabsf(z);
+    float t;
+    if (az < 0.0625f) {
+        const float z2 = z * z;
+        t = az * fmaf(z2, fmaf(z2, 0.13333334f, -0.33333334f), 1.0f);
+    } else {
+#if __has_builtin(__builtin_amdgcn_exp2f)
+        const float e = __builtin_amdgcn_exp2f(-2.8853900817779268f * az);
+#else
+        const float e = exp2f(-2.8853900817779268f * az);
+#endif
+        t = (1.0f - e) / (1.0f + e);
+    }
+    return copysignf(t, z);
+}
+
 template <typename T, class CH = GenUnchained>
 __global__ __launch_bounds__(kThreads) void logit_softcap_kernel(
-    const T* __restrict__ x, T* __restrict__ y, uint32_t n, float cap, uint32_t x_ld,
-    uint32_t y_ld) {
+    const T* __restrict__ x, T* __restrict__ y, uint32_t n, float cap, float inv_cap,
+    uint32_t x_ld, uint32_t y_ld) {
     if constexpr (CH::on) gen_chain_wait_vec();
     const uint32_t m = blockIdx.x;
     const T* __restrict__ xr = x + (size_t)m * x_ld;
     T* __restrict__ yr = y + (size_t)m * y_ld;
     for (uint32_t i = blockIdx.y * kThreads + threadIdx.x; i < n; i += gridDim.y * kThreads)
-        st_act(yr + i, cap * tanhf(act_f32(xr[i]) / cap));
+        st_act(yr + i, cap * softcap_fast_tanh(act_f32(xr[i]) * inv_cap));
+    if constexpr (CH::on) gen_chain_done();
+}
+
+template <bool CONTIG, class CH = GenUnchained>
+__global__ __launch_bounds__(kThreads) void logit_softcap_f32_vec4_kernel(
+    const float4* x, float4* y, uint32_t M, uint32_t n4,
+    uint32_t x_ld4, uint32_t y_ld4, float cap, float inv_cap) {
+    if constexpr (CH::on) gen_chain_wait_vec();
+    const size_t tid0 = (size_t)blockIdx.x * kThreads + (size_t)threadIdx.x;
+    const size_t stride = (size_t)gridDim.x * kThreads;
+    const size_t total = (size_t)M * (size_t)n4;
+    for (size_t idx = tid0; idx < total; idx += stride) {
+        const size_t o = CONTIG ? idx : ((idx / n4) * (size_t)x_ld4 + (idx % n4));
+        const size_t d = CONTIG ? idx : ((idx / n4) * (size_t)y_ld4 + (idx % n4));
+        const float4 v = x[o];
+        y[d] = make_float4(cap * softcap_fast_tanh(v.x * inv_cap),
+                           cap * softcap_fast_tanh(v.y * inv_cap),
+                           cap * softcap_fast_tanh(v.z * inv_cap),
+                           cap * softcap_fast_tanh(v.w * inv_cap));
+    }
     if constexpr (CH::on) gen_chain_done();
 }
 
@@ -684,10 +757,15 @@ static int embed_lookup_bf16_emit(long tok, long wte, long x, int M, int n_embd,
     if (!tok || !wte || !x) return -1;
     if (M <= 0 || n_embd <= 0 || n_vocab <= 0 || vocab_off < 0) return -2;
     if (!x_ld) x_ld = n_embd;
-    return emit_rc(gen_emit(stream, chain ? embed_lookup_kernel<r4dchain> : embed_lookup_kernel<GenUnchained>,
-                            dim3((uint32_t)M), dim3(kThreads), 0, (const int32_t*)tok,
-                            (const uint16_t*)wte, (uint16_t*)x, (uint32_t)n_embd, (int32_t)n_vocab,
-                            (int32_t)vocab_off, (uint32_t)x_ld, mult));
+    const bool vec8 = (n_embd & 7) == 0 && (x_ld & 7) == 0 &&
+                      gen_aligned((const void*)wte, 16) && gen_aligned((const void*)x, 16);
+    const uint32_t gx = chain ? (uint32_t)M : gen_cliff_rows((uint32_t)M, 1u, kWaves);
+    auto* kern = chain
+        ? (vec8 ? embed_lookup_kernel<true, r4dchain> : embed_lookup_kernel<false, r4dchain>)
+        : (vec8 ? embed_lookup_kernel<true, GenUnchained> : embed_lookup_kernel<false, GenUnchained>);
+    return emit_rc(gen_emit(stream, kern, dim3(gx), dim3(kThreads), 0, (const int32_t*)tok,
+                            (const uint16_t*)wte, (uint16_t*)x, (uint32_t)M, (uint32_t)n_embd,
+                            (int32_t)n_vocab, (int32_t)vocab_off, (uint32_t)x_ld, mult));
 }
 
 static int embed_lookup_q_emit(const int32_t* tok, const void* wte, bool q, const void* sc,
@@ -913,10 +991,37 @@ static int logit_softcap_emit(long x, long y, int M, int n, float cap, int x_ld,
     if (!(cap > 0.0f)) return -3;
     if (!x_ld) x_ld = n;
     if (!y_ld) y_ld = n;
+    const float inv_cap = 1.0f / cap;
+    if constexpr (sizeof(T) == sizeof(float)) {
+        if ((n & 3) == 0 && (x_ld & 3) == 0 && (y_ld & 3) == 0 &&
+            (((uintptr_t)x | (uintptr_t)y) & 15u) == 0) {
+            const uint32_t n4 = (uint32_t)(n >> 2);
+            const size_t total = (size_t)M * (size_t)n4;
+            uint32_t blks = (uint32_t)((total + (size_t)kThreads * 4u - 1u) / ((size_t)kThreads * 4u));
+            if (blks < 1u) blks = 1u;
+            if (blks > 64u) blks = 64u;
+            const bool contig = (x_ld == n && y_ld == n);
+            if (contig) {
+                auto* kern = chain ? logit_softcap_f32_vec4_kernel<true, r4dchain>
+                                   : logit_softcap_f32_vec4_kernel<true, GenUnchained>;
+                return emit_rc(gen_emit((RadStream)(uintptr_t)stream, kern, dim3(blks),
+                                        dim3(kThreads), 0, (const float4*)x, (float4*)y,
+                                        (uint32_t)M, n4, (uint32_t)(x_ld >> 2),
+                                        (uint32_t)(y_ld >> 2), cap, inv_cap));
+            }
+            auto* kern = chain ? logit_softcap_f32_vec4_kernel<false, r4dchain>
+                               : logit_softcap_f32_vec4_kernel<false, GenUnchained>;
+            return emit_rc(gen_emit((RadStream)(uintptr_t)stream, kern, dim3(blks),
+                                    dim3(kThreads), 0, (const float4*)x, (float4*)y,
+                                    (uint32_t)M, n4, (uint32_t)(x_ld >> 2),
+                                    (uint32_t)(y_ld >> 2), cap, inv_cap));
+        }
+    }
     auto* kern = chain ? logit_softcap_kernel<T, r4dchain> : logit_softcap_kernel<T, GenUnchained>;
     return emit_rc(gen_emit((RadStream)(uintptr_t)stream, kern,
                             dim3((uint32_t)M, softcap_blocks_per_row(n)), dim3(kThreads), 0,
-                            (const T*)x, (T*)y, (uint32_t)n, cap, (uint32_t)x_ld, (uint32_t)y_ld));
+                            (const T*)x, (T*)y, (uint32_t)n, cap, inv_cap, (uint32_t)x_ld,
+                            (uint32_t)y_ld));
 }
 
 extern "C" int gen_scale_bf16(long x, long s, uint32_t s_dt, long y, int M, int n,
@@ -1055,7 +1160,7 @@ extern "C" int gen_rad_embed_lookup(const RadArgs* a, RadStream stream) {
     long long M, n_embd, n_vocab, voff, x_ld;
     GEN_NEED(rad_embed_geom(a, tok, wte, x, &M, &n_embd, &n_vocab, &voff, &x_ld));
     const float mult = (float)gen_getf(a, "mult", 1.0);
-    const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 48;
     return embed_lookup_bf16_emit(gen_addr(tok), gen_addr(wte), gen_addr(x), (int)M, (int)n_embd,
                                   (int)n_vocab, (int)voff, (int)x_ld, mult, stream, ch) == 0
                ? RAD_OK : RAD_E_DEVICE;
@@ -1313,7 +1418,7 @@ extern "C" int gen_rad_add_rmsnorm(const RadArgs* a, RadStream s) {
     const float eps  = (float)gen_getf(a, "eps", 1e-6);
     const float wadd = (float)gen_getf(a, "wadd", 0.0);
     const float mult = (float)gen_getf(a, "mult", 1.0);
-    const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 48;
     return dispatch_thr(gen_act_threads((int)M, (int)n), [&](auto tag) {
         constexpr uint32_t T = decltype(tag)::value;
         auto* kern = w_f32 ? (ch ? add_rmsnorm_kernel<true, T, r4dchain> : add_rmsnorm_kernel<true, T, GenUnchained>)

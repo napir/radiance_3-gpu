@@ -247,7 +247,16 @@ gemm_w2a8_kernel(const int8_t* __restrict__ a, const float* __restrict__ sa, int
     if (live && kl == 0 && m < M) y[(long long)m * y_pitch + n] = f32_to_bf16(acc);
 }
 
-int mt_for(int M) { return M <= 1 ? 1 : M <= 2 ? 2 : M <= 4 ? 4 : M <= 8 ? 8 : kMTMax; }
+/* The tile's rows: the power of two that holds M, widened while its chunk (2048 / mt codes) does
+ * not divide K, as r3d_gemm_mxfp4a8.hip's. The extra rows are idle (staged as zeros, never
+ * stored). At 16 rows the chunk is 128, which the row's constraints (K a multiple of 128) always
+ * divide, so no K they accept is refused. */
+int mt_for(int M, int K)
+{
+    int mt = 1;
+    while ((mt < M || K % (2048 / mt)) && mt < kMTMax) mt *= 2;
+    return mt;
+}
 
 }   // namespace
 
@@ -271,7 +280,7 @@ extern "C" int r3d_gemm_nt_q_w2a8(long a, long a_scale, long b, long b_scale, lo
     if (group != kGroup) return -2;                   /* chunk = 128*16/MT */
     if (K % kGroup) return -2;
     if (K % 16) return -2;                            /* the step order is a 16-byte step */
-    const int mt = mt_for(M);
+    const int mt = mt_for(M, K);
     const int chunk = 2048 / mt;
     if (K % chunk) return -2;                         /* ragged chunk: the tile would read past K */
     const int G = K / group;

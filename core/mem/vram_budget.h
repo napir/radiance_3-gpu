@@ -75,6 +75,16 @@ struct VramFacts {
     int64_t statics    = 0;   /* non-expert weights -- the floor, not a share of anything */
     int64_t experts    = 0;   /* the expert plane: what trades against the KV cache */
     int64_t expert_layer_max = 0;   /* the most expert bytes one routed layer holds */
+    /* Expert bytes an expert-tiered slab keeps beyond the plane: shadow slots, the staging ring and
+     * the tail pad, all resident on the card (WeightFootprint::expert_spare). Every expert resident
+     * plus this is the most a card's weights pool can usefully hold (expert_vram_floor(wf, 0)). */
+    int64_t expert_spare = 0;
+    /* Routed experts a layer this rank holds under the current split (rad_expert_split), and the
+     * least any routed-expert kernel accepts on a rank. Both 0 when this side of the split is not
+     * known here (an even split under an architecture that divides it its own way); the per-card
+     * report's expert line and its suggested count are then left out. */
+    int64_t expert_count = 0;
+    int64_t expert_least = 0;
     /* Experts the pinned host pool cannot hold, plus the slab's spare slots: the expert slab's
      * floor when the cache lends (expert_vram_floor, core/place/planner.h). */
     int64_t expert_floor = 0;
@@ -99,6 +109,44 @@ struct VramFacts {
     bool    unified      = false;
     int64_t host_pinned  = 0;
 };
+
+/* One card's own budget when the cards differ in capacity under an uneven expert split
+ * (VramBudget::per_card). The KV cache is the same on every card; a card with more capacity than
+ * the smallest one the common split was sized against moves its surplus to its own weights pool,
+ * so it keeps more of its experts resident instead of reading them from the host pool. */
+struct RankBudget {
+    int64_t capacity        = 0;   /* this card's totalGlobalMem */
+    int64_t claimable       = 0;   /* capacity less this card's own fixed terms */
+    int64_t statics         = 0;   /* this card's non-expert weights */
+    int64_t common_weights_mib = 0;   /* the pool the common split gave every card */
+    int64_t weights_mib     = 0;   /* its own pool after its surplus moved, statics + experts */
+    int64_t kv_mib          = 0;   /* the common cache: identical on every card */
+    int64_t experts         = 0;   /* expert bytes resident in weights_mib */
+    int64_t expert_off      = 0;   /* expert bytes this card still reads from the host pool */
+    int64_t surplus         = 0;   /* room above the common pools, before the all-resident cap */
+    int64_t unusable_mib    = 0;   /* past all-resident: reported, never allocated */
+    bool    all_resident    = true;
+    int64_t expert_count    = 0;   /* routed experts a layer this card holds under the split */
+    /* The largest even routed-expert count this card could hold fully resident with the common
+     * cache, the number to give it in --expert-split. 0 when the count is not known here. */
+    int64_t suggested       = 0;
+};
+
+/* The largest even routed-expert count `room_bytes` of expert space holds fully resident, given
+ * one expert's bytes, and never below `least` (the smallest a routed-expert kernel accepts). Even
+ * because the quantised grouped GEMM keeps two tables by parity (rad_expert_split's `step`).
+ * Pure arithmetic, for the per-card report and the tests. */
+int64_t vram_budget_suggested_experts(int64_t room_bytes, int64_t bytes_per_expert, int64_t least);
+
+/* One card's own budget from its own capacity: its surplus above the common weights and KV pools
+ * moves to its weights pool, up to every one of its experts resident plus `expert_spare`. `fixed`
+ * is this card's own fixed terms (already held, drift, headroom, arena, staging, queues, prefetch,
+ * pinned host), `common_weights_mib` the weights pool the common split gave it (statics + experts)
+ * and `common_kv_mib` the cache, identical on every card. Pure arithmetic, for Engine::plan and the
+ * tests; a smaller card's surplus is negative and it keeps the common pools unchanged. */
+RankBudget vram_budget_rank_capacity(int64_t capacity, int64_t fixed, int64_t statics,
+                                     int64_t experts, int64_t expert_spare,
+                                     int64_t common_weights_mib, int64_t common_kv_mib);
 
 /* The resolved split in bytes, with every term it came from. Always filled, including for a
  * device that reports no capacity, because the placement and pool reports want the totals. */
@@ -134,6 +182,12 @@ struct VramBudget {
     int64_t weights = 0;              /* statics + experts: what vram_weights is set to */
     bool    unified = false;          /* a unified-memory device: one RAM ledger */
     int64_t host_pinned = 0;          /* pinned host pools charged to that ledger */
+    /* One entry per rank when the cards differ in capacity under an uneven --expert-split and
+     * --per-card-budget is `on`: each card is then sized by its own memory, and Engine::plan gives
+     * rank i its per_card[i] weights and the common cache. Empty otherwise (equal cards, an even
+     * split, the default `off`, or a fleet claim), and every rank then gets the same `weights` and
+     * `kv`, as it always has. */
+    std::vector<RankBudget> per_card;
     std::string report;       /* the block the engine prints at startup */
 };
 

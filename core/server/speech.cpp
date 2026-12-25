@@ -23,6 +23,7 @@
 #include "server.h"
 #include "server_priv.h"
 
+#include "mm/align.h"
 #include "mm/processor.h"
 #include "rad_internal.h"
 
@@ -107,6 +108,11 @@ int speech_prompt(const SpeechFormat& f, ITokenizer& tok, const std::string& con
                   PromptInput* out) {
     auto pm = std::make_shared<mm::PromptMedia>();
     const std::string& t = f.transcribe_prompt;
+    /* A template stated as tokens (RadAudioFormat::prompt_tokens) is looked up one element at a
+     * time: the reference's processor does that, and a template whose first element is a
+     * word-start marker needs it to be one id rather than what the chain's Prepend makes of it as
+     * text. The slots are resolved the same way either way. */
+    const std::vector<std::string>& tk = f.prompt_tokens;
     auto add = [&](const std::string& text, bool special) {
         if (text.empty()) return;
         const std::vector<int32_t> ids = tok.encode(text, /*add_special=*/false, special);
@@ -115,7 +121,44 @@ int speech_prompt(const SpeechFormat& f, ITokenizer& tok, const std::string& con
     };
     size_t pos = 0;
     bool placed = false;
-    while (pos < t.size()) {
+    size_t ei = 0;
+    while (!tk.empty() || pos < t.size()) {
+      if (!tk.empty()) {
+        if (ei >= tk.size()) break;
+        const std::string& e = tk[ei++];
+        size_t at = e.find('{');
+        /* One element, one id: `find`, not `encode`. A template whose first element is a
+         * word-start marker comes back with two ids through the encoder, because the chain's
+         * Prepend fires on it; the reference's processor maps the element and gets one. */
+        if (at == std::string::npos) {
+            int32_t id = tok.find(e);
+            if (id >= 0) { out->tokens.push_back(id); continue; }
+            add(e, true);
+            continue;
+        }
+        add(e.substr(0, at), true);
+        if (!e.compare(at, 9, "{context}")) { add(context, false); continue; }
+        if (!e.compare(at, 10, "{language}")) {
+            /* The marker a template fills in is one token of its own: `<|ar|>` is a vocabulary
+             * entry, and encoding it as text splits it into the byte tokens for `<`, `|` and `>`. */
+            int32_t id = tok.find(language_text);
+            if (id >= 0) { out->tokens.push_back(id); continue; }
+            add(language_text, true);
+            continue;
+        }
+        if (!e.compare(at, 7, "{audio}")) {
+            mm::Placed pl;
+            pl.item = item;
+            pl.tok = (int32_t)out->tokens.size();
+            out->tokens.insert(out->tokens.end(), item->expand.begin(), item->expand.end());
+            out->text += RAD_MEDIA_MARKER;
+            pm->items.push_back(std::move(pl));
+            placed = true;
+            continue;
+        }
+        add(e, true);
+        continue;
+      }
         size_t at = t.find('{', pos);
         if (at == std::string::npos) at = t.size();
         add(t.substr(pos, at - pos), true);
@@ -140,10 +183,30 @@ int speech_prompt(const SpeechFormat& f, ITokenizer& tok, const std::string& con
             pos = at + 1;
         }
     }
+    /* A model whose clip is not in the token stream (RadEncoderDecl::cross) states no {audio}
+     * slot: the item rides along beside the prompt and the decoder's cross-attention reads it, so
+     * there is no placeholder run to lay out and none is required. Gated on the item having no
+     * placeholder run, as core/server/oai.cpp gates the same case, rather than on any template
+     * that happens to lack {audio} -- a model that states markers and lost one is an error there
+     * and must not become a silent attachment here. */
+    if (!placed && item && item->expand.empty()) {
+        mm::Placed pl;
+        pl.item = item;
+        pl.tok = (int32_t)out->tokens.size();
+        pm->items.push_back(std::move(pl));
+        placed = true;
+    }
     if (!placed) return RAD_E_INVAL;
     pm->layout();
     out->media = std::move(pm);
     return RAD_OK;
+}
+
+/* What the model is told when the request names no language: its own "unspecified" token where it
+ * has one, and nothing where the empty slot is the model's cue to say which it heard. */
+std::string speech_language_auto(const SpeechFormat& f) {
+    return f.language_auto.empty() ? std::string()
+                                   : speech_language_text(f, f.language_auto);
 }
 
 std::string speech_language_text(const SpeechFormat& f, const std::string& name) {
@@ -193,6 +256,9 @@ struct Server::TranscriptionJob {
     std::string             forced;      /* the forced language's name, "" for none */
     std::vector<std::string> replies;    /* each clip's whole reply, once its wave is done */
     std::vector<Heard>      heard;
+    /* Each clip's prepared item, kept for the word times: its alignment logits are read after the
+     * last wave, and the encoder pass that wrote them is long gone. */
+    std::vector<std::shared_ptr<mm::Item>> items;
     int64_t n_prompt = 0, n_gen = 0;
     size_t  next = 0;                    /* the first clip not yet submitted */
     int64_t places = 0;                  /* admission places held, 0 once released */
@@ -255,13 +321,17 @@ HttpResponse Server::handle_transcription(const HttpRequest& req) {
                                                   "reference does; send 0 or leave it out"),
                                   req.peer);
     }
+    bool words = false;
     for (const FormPart& p : req.form)
         if ((p.name == "timestamp_granularities[]" || p.name == "timestamp_granularities") &&
-            trim(p.data) == "word")
-            return error_response(err_unsupported("timestamp_granularities",
-                                                   "word timestamps are not produced; verbose_json "
-                                                   "carries one segment a clip"),
-                                  req.peer);
+            trim(p.data) == "word") {
+            words = true;
+            if (!deps_.mm->aligns_words())
+                return error_response(err_unsupported("timestamp_granularities",
+                                                      "word timestamps are not produced; "
+                                                      "verbose_json carries one segment a clip"),
+                                      req.peer);
+        }
     std::string forced;
     if (!field("language").empty()) {
         forced = f.language_name(field("language"));
@@ -293,7 +363,8 @@ HttpResponse Server::handle_transcription(const HttpRequest& req) {
                           rate);
     job->context = field("prompt");
     job->forced = forced;
-    job->language_text = forced.empty() ? std::string() : speech_language_text(f, forced);
+    job->language_text =
+        forced.empty() ? speech_language_auto(f) : speech_language_text(f, forced);
     job->replies.assign(job->cuts.size(), std::string());
     job->heard.assign(job->cuts.size(), Heard{});
 
@@ -343,6 +414,7 @@ HttpResponse Server::handle_transcription(const HttpRequest& req) {
                                            "slot");
                 return false;
             }
+            job->items.push_back(item);
             longest = std::max<int64_t>(longest, (int64_t)p.tokens.size());
             job->n_prompt += (int64_t)p.tokens.size();
             job->r.prompts.push_back(std::move(p));
@@ -461,6 +533,41 @@ HttpResponse Server::handle_transcription(const HttpRequest& req) {
                 segs.push_back(std::move(s));
             }
             o["segments"] = std::move(segs);
+            /* Word timestamps, when the model times them: each clip's words, shifted by where its
+             * clip starts in the recording. A clip whose words could not be aligned keeps the ones
+             * before it and says so in no field at all, as the reference does. */
+            if (words) {
+                json ws = json::array();
+                for (size_t i = 0; i < job->heard.size() && i < job->items.size(); ++i) {
+                    const double at = (double)job->cuts[i].first / rate;
+                    std::vector<mm::AlignWord> aw;
+                    std::string why;
+                    if (deps_.mm->align_words(job->items[i], job->heard[i].text,
+                                              deps_.align_rule
+                                                  ? deps_.align_rule(forced, job->heard[i].text)
+                                                  : RAD_ALIGN_WORDS_SPACE,
+                                              job->items[i]->valid, &aw, &why) < 0) {
+                        RAD_DEBUG("speech: %s's words are untimed: %s", job->heard[i].text.c_str(),
+                                  why.c_str());
+                        continue;
+                    }
+                    /* A refusal that still answers -- "no placement keeps the words in order", the
+                     * clip too short for its labels -- says so at debug level, for the same reason
+                     * the times matter: a caller who asked for words and got none deserves to know
+                     * whether the model had nothing to say or the alignment could not place it. */
+                    if (!why.empty())
+                        RAD_DEBUG("speech: %s's words stand on the word-timestamp head: %s",
+                                  job->heard[i].text.c_str(), why.c_str());
+                    for (const mm::AlignWord& w : aw) {
+                        json e;
+                        e["word"] = w.text;
+                        e["start"] = w.start + at;
+                        e["end"] = w.end + at;
+                        ws.push_back(std::move(e));
+                    }
+                }
+                o["words"] = std::move(ws);
+            }
         } else {
             o["text"] = text;
         }

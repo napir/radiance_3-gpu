@@ -236,6 +236,64 @@ __device__ __forceinline__ const uint16_t* ds_iptr(const DsScoreArgs& a, long bl
     return KF8 ? (const uint16_t*)((const unsigned char*)a.kc + off) : a.kc + off;
 }
 
+/* Single-sequence FP8 verification with one compressed entry per block. Keep
+ * eight dots in flight and stream the key eight values at a time instead of
+ * holding 128 floats per lane. Four waves share 32 entries. Preserve the
+ * scalar kernel's FMA order, bf16 rounding points and head reduction order. */
+template <class CH>
+__global__ __launch_bounds__(256) void ds41_index_score_decode(DsScoreArgs a) {
+    if (CH::on) r4d_chain_wait();
+    constexpr int EPB = 64, N = 8;
+    const int wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
+    const int e = wave / 4 * 32 + (threadIdx.x & 31), h0 = (wave % 4) * N;
+    const long j = (long)blockIdx.x * EPB + e, m = blockIdx.y;
+    const long reach = ((long)a.pos[m * a.ps] + 1) / a.ratio;
+    const long blk = j < a.C && j < reach && j < a.nbt ? a.bt[j] : -1;
+    const bool valid = blk >= 0 && blk < a.nblk;
+    float* part = (float*)r4d_ds41_sparse_dyn;
+    if (valid) {
+        const auto* b = (const unsigned char*)ds_iptr<true>(a, blk, j);
+        const uint32_t s4 = *(const uint32_t*)(b + kDsIdxScales);
+        const auto* qrow = a.q + m * a.qr;
+        float dots[N] = {};
+#pragma unroll 1
+        for (int d = 0; d < 128; d += 8) {
+            const uint2 v = *(const uint2*)(b + d);
+            const float scale = ds_ue8m0s(s4 >> ((d >> 5) * 8));
+            const float2 lo = ds_e4m3x2<false>(v.x), hi = ds_e4m3x2<true>(v.x);
+            const float2 lo2 = ds_e4m3x2<false>(v.y), hi2 = ds_e4m3x2<true>(v.y);
+            const float k[8] = { lo.x * scale, lo.y * scale, hi.x * scale, hi.y * scale,
+                                 lo2.x * scale, lo2.y * scale, hi2.x * scale, hi2.y * scale };
+            uint4 q[N];
+#pragma unroll
+            for (int h = 0; h < N; ++h) q[h] = *(const uint4*)(qrow + (h0 + h) * 128 + d);
+#pragma unroll
+            for (int h = 0; h < N; ++h) {
+                const uint32_t qw[4] = { q[h].x, q[h].y, q[h].z, q[h].w };
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    dots[h] = __builtin_fmaf(bf16w_lo(qw[u]), k[2 * u], dots[h]);
+                    dots[h] = __builtin_fmaf(bf16w_hi(qw[u]), k[2 * u + 1], dots[h]);
+                }
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < N; ++h) {
+            const float dot = ds_round_bf16(dots[h]);
+            const float wh = ds_round_bf16(ds_bf(a.w[m * a.wr + h0 + h]) * a.wscale);
+            part[(h0 + h) * EPB + e] = ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh);
+        }
+    }
+    __syncthreads();
+    if (h0 == 0 && j < a.C) {
+        float acc = 0.0f;
+        if (valid)
+            for (int h = 0; h < 32; ++h) acc += part[h * EPB + e];
+        a.sc[m * a.sr + j] = valid ? ds_round_bf16(acc) : -kDsInf;
+    }
+    if (CH::on) r4d_chain_done();
+}
+
 /* One thread an entry; HS waves of a block share 32 entries, each wave a slice of the heads (its
  * q then uniform, read through scalar loads). A thread holds its key as 128 floats. CH: the
  * chained form (r4d_chain.h), launched at decode heights when the row's `chain` is set; so for
@@ -1875,6 +1933,15 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     s.cbs = (int)kc.shape[2];
     s.slot = (int)(kslots / ratio);
     s.wscale = wscale;
+    if (kf8 && s.S == 1 && s.M == s.Mv && !s.row0 && s.M <= 8 && H == 32 &&
+        s.C >= 2048 && s.C <= 262145 && s.cbs == ratio && ratio <= 2 &&
+        s.btc == 1 && s.wc == 1 && s.scs == 1 && s.qr % 8 == 0 && aligned(s.q, 16)) {
+        const dim3 grid((unsigned)((s.C + 63) / 64), (unsigned)s.M);
+        constexpr unsigned lds = 32 * 64 * sizeof(float);
+        if (ds_chain(a, s.M))
+            return R4D_EMIT(stream, (ds41_index_score_decode<r4dchain>), grid, dim3(256), lds, s);
+        return R4D_EMIT(stream, (ds41_index_score_decode<R4dUnchained>), grid, dim3(256), lds, s);
+    }
     /* Prefill heights on WMMA (up to 32 heads, 16-byte q rows); the decode band on the scalar
      * kernel below (libref's bits). */
     if (s.M > kWmRows && H <= 32 && s.qr % 8 == 0 && aligned(s.q, 16) &&
@@ -1941,6 +2008,196 @@ int index_topk_params(const RadArgs* a, long long* topk, long long* ratio) {
     return (*topk < 1 || *ratio < 1) ? RAD_E_SHAPE : RAD_OK;
 }
 
+// Decode top-K. K=512; each chunk and its merged row have <=8192 keys.
+// Key order and original positions are retained. An arbitrary FP32 input
+// uses all four bytes. Genuine BF16 values have known low 16 ordered bits.
+template <int REP> struct DsTopkHist {
+    unsigned digit[REP * 256], work[256];
+    unsigned need, threshold, fp32, total;
+};
+template <int REP> __device__ __forceinline__ unsigned ds_topk_bin(unsigned bin, unsigned rep) {
+    // One wave scans 32 sets of 8 consecutive bins in descending order.
+    // Stagger replicas by one LDS bank to reduce contention on ties.
+    return rep * 256 + (bin % 8) * 32 + ((bin / 8 + rep) & 31);
+}
+__device__ __forceinline__ unsigned ds_topk_low(unsigned key) { return (key & 0x80000000u) ? 0u : 65535u; }
+template <int REP> __device__ __forceinline__ void ds_topk_descend(DsTopkHist<REP>* s, unsigned shift) {
+    const unsigned lane = threadIdx.x & 31;
+    const unsigned need = s->need;
+    unsigned counts[8], total = 0;
+#pragma unroll
+    for (unsigned j = 0; j < 8; j++) {
+        const unsigned bin = 255 - (8 * lane + j);
+        unsigned n = 0;
+#pragma unroll
+        for (unsigned rep = 0; rep < REP; rep++)
+            n += s->digit[ds_topk_bin<REP>(bin, rep)];
+        total += n;
+        counts[j] = n;
+    }
+    const unsigned ending = r4d_wave_prefix_u32(total, lane);
+    if (lane == 31) s->total = ending;
+    if (ending >= need && ending - total < need) {
+        unsigned k = need - (ending - total);
+#pragma unroll
+        for (unsigned j = 0; j < 8; j++) {
+            if (k && k <= counts[j]) {
+                const unsigned bin = 255 - (8 * lane + j);
+                s->threshold |= bin << shift;
+                s->need = k;
+                k = 0;
+            } else if (k)
+                k -= counts[j];
+        }
+    }
+}
+template <int NT, int REP, int U>
+__device__ __forceinline__ void ds_topk_pick(const unsigned (&key)[U], DsTopkHist<REP>* s) {
+    const unsigned t = threadIdx.x;
+    unsigned full = 0;
+#pragma unroll
+    for (int i = 0; i < U; i++)
+        if (key[i] && (key[i] & 65535u) != ds_topk_low(key[i])) full = 1;
+    if (!t) {
+        s->fp32 = 0;
+        s->threshold = 0;
+        s->need = 512;
+    }
+    __syncthreads();
+    if (full) atomicOr(&s->fp32, 1u);
+    unsigned keep = 0;
+#pragma unroll 1
+    for (int sh = 24; sh >= 0; sh -= 8) {
+#pragma unroll
+        for (unsigned j = t; j < REP * 256; j += NT)
+            s->digit[j] = 0;
+        __syncthreads();
+        const unsigned prefix = s->threshold;
+#pragma unroll
+        for (int i = 0; i < U; i++) {
+            const unsigned v = key[i];
+            const unsigned b = (v >> sh) & 255;
+            if (v && (v & keep) == prefix) atomicAdd(&s->digit[ds_topk_bin<REP>(b, t & (REP - 1))], 1u);
+        }
+        __syncthreads();
+        if (t < 32) ds_topk_descend<REP>(s, sh);
+        __syncthreads();
+        if (sh == 24 && s->total <= 512) {
+            if (!t) {
+                s->threshold = 0;
+                s->need = 0;
+            }
+            __syncthreads();
+            return;
+        }
+        if (sh == 16 && !s->fp32) {
+            if (!t) s->threshold |= ds_topk_low(s->threshold);
+            __syncthreads();
+            return;
+        }
+        keep |= 255u << sh;
+    }
+}
+template <int NT, int REP, int U, class Emit>
+__device__ __forceinline__ unsigned ds_topk_emit_keys(const unsigned (&key)[U], DsTopkHist<REP>* s,
+                                                      const Emit& emit) {
+    constexpr unsigned NW = NT / 32;
+    static_assert(NW * U == 256);
+    const unsigned t = threadIdx.x, lane = t & 31, wave = t >> 5;
+    const unsigned threshold = s->threshold, need = s->need;
+    // The packed counters cannot carry into one another (<=8192 entries).
+    // One slot per group of 32 consecutive positions, in position order.
+    unsigned prefix[U];
+#pragma unroll
+    for (int i = 0; i < U; ++i) {
+        const unsigned gt = __builtin_amdgcn_ballot_w32(key[i] > threshold);
+        const unsigned eq = __builtin_amdgcn_ballot_w32(threshold && key[i] == threshold);
+        const unsigned prior = (1u << lane) - 1;
+        prefix[i] = __builtin_popcount(gt & prior) + (__builtin_popcount(eq & prior) << 16);
+        if (!lane) s->work[i * NW + wave] = __builtin_popcount(gt) + (__builtin_popcount(eq) << 16);
+    }
+    __syncthreads();
+    if (t < 32) {
+        unsigned v[8], sum = 0;
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            v[i] = sum;
+            sum += s->work[8 * lane + i];
+        }
+        const unsigned end = r4d_wave_prefix_u32(sum, lane);
+#pragma unroll
+        for (int i = 0; i < 8; i++)
+            s->work[8 * lane + i] = end - sum + v[i];
+        if (lane == 31) s->total = (end & 65535u) + min(need, end >> 16);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < U; i++) {
+        const unsigned rank = s->work[i * NW + wave] + prefix[i];
+        const unsigned less = rank >> 16;
+        if (key[i] > threshold || (threshold && key[i] == threshold && less < need))
+            emit(i * NT + t, (rank & 65535u) + min(need, less), key[i]);
+    }
+    return s->total;
+}
+template <int NT, int REP, int STAGE, class CH>
+__global__ __launch_bounds__(NT) void ds_topk_select_512(DsSplitArgs a) {
+    if (CH::on) r4d_chain_wait();
+    constexpr int U = kDsChunk / NT;
+    static_assert(NT == 1024 && kDsChunk == 8192);
+    static_assert(REP == 4);
+    const unsigned m = blockIdx.y, t = threadIdx.x, c = blockIdx.x;
+    const long off = (m * a.nch + c) * 512L;
+    const int base = c * 8192;
+    __shared__ DsTopkHist<REP> s;
+    unsigned key[U];
+    if constexpr (STAGE < 2) {
+        const long reach = ds_topk_reach(a.t, m);
+        const DsTopkKey get{a.t.sc + m * a.t.sr,
+                            a.t.keep ? a.t.keep + m * a.t.kr : nullptr,
+                            a.t.scs,
+                            a.t.kcs,
+                            base,
+                            a.t.block,
+                            a.t.bshift};
+#pragma unroll
+        for (int i = 0; i < U; i++) {
+            const unsigned j = i * NT + t;
+            key[i] = (base + j < reach) ? get(j) : 0;
+        }
+    } else {
+        const unsigned n = a.nch * 512;
+        const DsCandKey get{a.cand + off, a.cnt + m * a.nch, 512};
+#pragma unroll
+        for (int i = 0; i < U; i++) {
+            const unsigned j = i * NT + t;
+            key[i] = j < n ? get(j) : 0;
+        }
+    }
+    ds_topk_pick<NT, REP>(key, &s);
+    if constexpr (STAGE == 1) {
+        const unsigned n = ds_topk_emit_keys<NT, REP>(key, &s, [&](unsigned j, unsigned rank, unsigned k) {
+            a.cand[off + rank] = ((unsigned long long)k << 32) | (base + j);
+        });
+        if (!t) a.cnt[m * a.nch + c] = n;
+    } else {
+        int* out = a.t.sel + m * a.t.selr;
+        const unsigned n = ds_topk_emit_keys<NT, REP>(key, &s, [&](unsigned j, unsigned rank, unsigned) {
+            const unsigned pos = STAGE == 2 ? (unsigned)a.cand[off + j] : j;
+            out[rank * a.t.selc] = (int)pos;
+        });
+        if (t >= n && t < 512) out[t * a.t.selc] = -1;
+    }
+    if (CH::on) r4d_chain_done();
+}
+template <int NT, int REP, class CH> static int ds_topk_radix_go(RadStream stream, DsSplitArgs s) {
+    const dim3 bl(NT), g(s.nch, s.t.M), final(1, s.t.M);
+    if (s.nch == 1) return R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 0, CH>), g, bl, 0, s);
+    const int rc = R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 1, CH>), g, bl, 0, s);
+    if (rc != RAD_OK) return rc;
+    return R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 2, CH>), final, bl, 0, s);
+}
+
 int index_topk_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 4 || !a->t) return RAD_E_INVAL;
     const RadTensor &sc = a->t[0], &pos = a->t[2], &sel = a->t[3];
@@ -1985,6 +2242,17 @@ int index_topk_body(const RadArgs* a, RadStream stream) {
      * the same bits, as the one-block-a-row kernel. */
     const int64_t need = t.M <= kDsSplitRows ? topk_split_bytes(t.M, t.C, t.K) : 0;
     const bool chain = ds_chain(a, t.M);
+    /* Each workgroup keeps eight keys per thread. With at most sixteen
+     * chunks the merged row also fits in one workgroup. Use only the
+     * existing split scratch, with the usual fallback when unavailable. */
+    // The ordinary path wins at 2048 columns on gfx1201, including chained launches.
+    const bool reg = t.K == 512 && t.M <= 8 && t.C > 2048 && t.C <= 16 * kDsChunk &&
+                     (t.ratio == 1 || t.ratio == 2);
+    if (reg && t.C <= kDsChunk) {
+        DsSplitArgs sp{ t, nullptr, nullptr, 1, kDsChunk };
+        if (chain) return ds_topk_radix_go<1024, 4, r4dchain>(stream, sp);
+        return ds_topk_radix_go<1024, 4, R4dUnchained>(stream, sp);
+    }
     if (need > 0 && a->scratch && a->scratch_bytes >= need && aligned(a->scratch, 8)) {
         DsSplitArgs sp{};
         sp.t = t;
@@ -1992,6 +2260,10 @@ int index_topk_body(const RadArgs* a, RadStream stream) {
         sp.nch = (t.C + kDsChunk - 1) / kDsChunk;
         sp.cand = (unsigned long long*)a->scratch;
         sp.cnt = (int*)((unsigned char*)a->scratch + (int64_t)t.M * sp.nch * t.K * 8);
+        if (reg) {
+            if (chain) return ds_topk_radix_go<1024, 4, r4dchain>(stream, sp);
+            return ds_topk_radix_go<1024, 4, R4dUnchained>(stream, sp);
+        }
         const dim3 g1((unsigned)sp.nch, (unsigned)t.M), g2((unsigned)t.M), bl(kDsSelThreads);
         const int rc = chain ? R4D_EMIT(stream, ds41_index_topk_split1_kernel<r4dchain>, g1, bl, 0, sp)
                              : R4D_EMIT(stream, ds41_index_topk_split1_kernel<R4dUnchained>, g1, bl, 0, sp);

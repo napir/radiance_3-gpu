@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "cdna_plugin.h"
+#include "cdna_router_sel.h"
 #include "cdna_common.h"
 #include "cdna_args.h"
 #include "cdna_launch.h"
@@ -91,7 +92,8 @@ constexpr int kScatMaxE    = 512;
 
 __device__ __forceinline__ void scatter_body(const int32_t* __restrict__ ids, int32_t* __restrict__ sorted,
                                              int32_t* __restrict__ off, int32_t* __restrict__ cnt,
-                                             int T, int ne, int base)
+                                             int T, int ne, int base,
+                                             int32_t* __restrict__ inv = nullptr)
 {
     __shared__ int s_cnt[kScatMaxE];
     __shared__ int s_cur[kScatMaxE];
@@ -166,6 +168,7 @@ __device__ __forceinline__ void scatter_body(const int32_t* __restrict__ ids, in
         }
         __syncthreads();
         if (e >= 0) sorted[s_w[wv][e] + before] = i;
+        if (inv && i < T) inv[i] = e >= 0 ? s_w[wv][e] + before : -1;
         __syncthreads();
     }
 }
@@ -510,9 +513,108 @@ router_topk_scatter_kernel(const uint16_t* __restrict__ lg, long long ldl, int32
     scatter_body(ids, sorted, off, cnt, M * k, nl, base);
 }
 
+/* router_sigmoid_topk_scatter: the Wave64 sigmoid selection a wave a row (rows striding by the
+ * block's 16 waves), then the sort over the ids just stored, `inverse` and the shared gate's fill of
+ * 1 when bound. The ids are read back by the same block after the barrier, as
+ * router_topk_scatter_kernel does. */
+__global__ void __launch_bounds__(kScatThreads)
+router_sig_scatter_kernel(const float* __restrict__ lg, const float* __restrict__ bias,
+                          int32_t* __restrict__ ids, float* __restrict__ w, long long lp,
+                          long long bp, long long wp, int M, int ne, int k, int norm, float factor,
+                          int32_t* __restrict__ sorted, int32_t* __restrict__ off,
+                          int32_t* __restrict__ cnt, int32_t* __restrict__ inv,
+                          uint16_t* __restrict__ gate, long long gp, int nl, int base)
+{
+    const int lane = (int)threadIdx.x & 63, wv = (int)threadIdx.x >> 6;
+    for (int r = wv; r < M; r += kScatWaves)
+        cdna_rsel::sig_select_row(lg, bias, ids, w, lp, bp, k, wp, r, ne, k, norm, factor, lane);
+    if (gate)
+        for (int r = (int)threadIdx.x; r < M; r += kScatThreads) gate[(long long)r * gp] = 0x3f80;
+    __syncthreads();
+    scatter_body(ids, sorted, off, cnt, M * k, nl, base, inv);
+}
+
 }  // namespace
 
 /* ================================================================== launchers */
+
+namespace {
+/* The selection + sort over f32 logits [M, ne] already in place. ids [M, k] contiguous. */
+int launch_sig_scatter(const RadArgs* a, const RadTensor& lg, const RadTensor* bias,
+                       const RadTensor& ids, const RadTensor& w, const RadTensor& sorted,
+                       const RadTensor& off, const RadTensor& cnt, const RadTensor* gate,
+                       const RadTensor* inv, hipStream_t s)
+{
+    const long long ne = cdna_geti_or(a, "n_expert", 0), k = cdna_geti_or(a, "top_k", 0);
+    const long long nl = cdna_geti_or(a, "n_local", ne), base = cdna_geti_or(a, "expert_base", 0);
+    const float factor = (float)cdna_getf_or(a, "route_scale", 0);
+    const char* prot = cdna_gets(a, "protect");
+    if (prot && prot[0]) return CDNA_NO(RAD_E_UNSUPPORTED);
+    if (lg.dtype != RAD_F32 || ids.dtype != RAD_I32 || w.dtype != RAD_F32 ||
+        sorted.dtype != RAD_I32 || off.dtype != RAD_I32 || cnt.dtype != RAD_I32 ||
+        (bias && bias->dtype != RAD_F32) || (inv && inv->dtype != RAD_I32) ||
+        (gate && gate->dtype != RAD_BF16))
+        return CDNA_NO(RAD_E_DTYPE);
+    if (ne < 1 || ne > 512 || k < 1 || k > 32 || k > ne || nl < 1 || nl > ne || base < 0 ||
+        base + nl > ne || !std::isfinite(factor) || factor <= 0 || lg.rank != 2 || ids.rank != 2 ||
+        w.rank != 2 || lg.shape[1] != ne || lg.stride[1] != 1 || lg.stride[0] < ne)
+        return CDNA_NO(RAD_E_SHAPE);
+    const long long M = lg.shape[0];
+    if (M < 1 || M * k > (1LL << 20) || ids.shape[0] != M || w.shape[0] != M || ids.shape[1] != k ||
+        w.shape[1] != k || ids.stride[1] != 1 || ids.stride[0] != k || w.stride[1] != 1 ||
+        w.stride[0] < k || (bias && (bias->rank != 1 || bias->shape[0] != ne || bias->stride[0] < 1)))
+        return CDNA_NO(RAD_E_SHAPE);
+    const long long T = M * k;
+    if (!cdna_contig(&sorted) || !cdna_contig(&off) || !cdna_contig(&cnt) ||
+        cdna_numel(&sorted) < T || cdna_numel(&off) < nl + 1 || cdna_numel(&cnt) < nl ||
+        (inv && (!cdna_contig(inv) || cdna_numel(inv) < T)))
+        return CDNA_NO(RAD_E_SHAPE);
+    long long gp = 0, grows = 0;
+    if (gate) { gp = cdna_rows_pitch(gate, 1, &grows); if (gp < 1 || grows < M) return CDNA_NO(RAD_E_SHAPE); }
+    CDNA_KLAUNCH(CDNA_KNAME(router_sig_scatter_kernel), dim3(1), dim3(kScatThreads), s,
+                 (const float*)lg.data, bias ? (const float*)bias->data : nullptr,
+                 (int32_t*)ids.data, (float*)w.data, (long long)lg.stride[0],
+                 bias ? (long long)bias->stride[0] : 0LL, (long long)w.stride[0], (int)M, (int)ne,
+                 (int)k, (int)(cdna_geti_or(a, "norm", 0) != 0), factor, (int32_t*)sorted.data,
+                 (int32_t*)off.data, (int32_t*)cnt.data, inv ? (int32_t*)inv->data : nullptr,
+                 gate ? (uint16_t*)gate->data : nullptr, gp, (int)nl, (int)base);
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+}
+}  // namespace
+
+/* logits bias -> ids weights sorted_tok expert_offset expert_count [gate] [inverse] */
+extern "C" int cdna_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s)
+{
+    if (!a || a->n_t < 7) return CDNA_NO(RAD_E_INVAL);
+    for (int i = 0; i < 7; ++i) if (!a->t[i].data) return CDNA_NO(RAD_E_INVAL);
+    return launch_sig_scatter(a, a->t[0], &a->t[1], a->t[2], a->t[3], a->t[4], a->t[5], a->t[6],
+                              cdna_opt(a, 7), cdna_opt(a, 8), (hipStream_t)(uintptr_t)s);
+}
+
+/* a b [bias] -> logits ids weights sorted_tok expert_offset expert_count [inverse]: the f32 router
+ * GEMM (cdna_rad_gemm_nt_f32, 16 rows a launch) and then the fused selection + sort. */
+extern "C" int cdna_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStream s)
+{
+    if (!a || a->n_t < 9) return CDNA_NO(RAD_E_INVAL);
+    for (int i : {0, 1, 3, 4, 5, 6, 7, 8}) if (!a->t[i].data) return CDNA_NO(RAD_E_INVAL);
+    const RadTensor &x = a->t[0], &lg = a->t[3];
+    const long long ne = cdna_geti_or(a, "n_expert", 0), K = cdna_geti_or(a, "K", 0);
+    if (x.rank != 2 || lg.rank != 2 || x.shape[0] != lg.shape[0] || x.shape[0] < 1 || ne < 1 || K < 1)
+        return CDNA_NO(RAD_E_SHAPE);
+    const RadParam gp[] = { RAD_INT("N", ne), RAD_INT("K", K),
+                            RAD_STR("w_dtype", a->t[1].dtype == RAD_BF16 ? "bf16" : "f32") };
+    for (long long r0 = 0; r0 < x.shape[0]; r0 += 16) {
+        RadTensor t3[3] = { x, a->t[1], lg };
+        const long long m = x.shape[0] - r0 < 16 ? x.shape[0] - r0 : 16;
+        t3[0].data = (char*)x.data + r0 * x.stride[0] * 2;   t3[0].shape[0] = m;
+        t3[2].data = (char*)lg.data + r0 * lg.stride[0] * 4; t3[2].shape[0] = m;
+        const RadArgs ga{ t3, 3, gp, 3, nullptr, 0, nullptr, a->rank, a->world_size };
+        const int rc = cdna_rad_gemm_nt_f32(&ga, s);
+        if (rc != RAD_OK) return rc;
+    }
+    return launch_sig_scatter(a, lg, cdna_opt(a, 2), a->t[4], a->t[5], a->t[6], a->t[7], a->t[8],
+                              nullptr, cdna_opt(a, 9), (hipStream_t)(uintptr_t)s);
+}
 
 extern "C" int cdna_rad_hc_enter(const RadArgs* a, RadStream s)
 {

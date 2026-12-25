@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -74,6 +75,10 @@ struct Vae {
     bool                 round_norm_length = false;
     /* group_norm's statistics scratch, one for every GroupNorm op (they run one after another). */
     rad_buf              gn_stats = 0;
+    /* The declared name of the weight read from checkpoint tensor `src`, for a plugin whose
+     * containers already hold these weights under names of its own; unset, the declared name is
+     * the checkpoint's. */
+    std::function<const char*(const char* src)> declared_as;
 
     int64_t px_at(int lvl) const {
         int64_t p = base_px;
@@ -89,6 +94,8 @@ struct Vae {
     }
     rad_weight wt(const char* name, const char* src, std::initializer_list<int64_t> shape,
                   bool tap = false) {
+        if (declared_as) name = declared_as(src);
+        if (!name) return 0;
         if ((tap ? map_tap(b, name, src, 2, -1) : map_copy(b, name, src)) < 0) return 0;
         return decl_w(b, name, RAD_BF16, shape, RAD_ACCESS_PER_REQUEST, RAD_SHARD_NONE,
                       grp_layer(first_group));

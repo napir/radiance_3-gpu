@@ -1,0 +1,39 @@
+{#- Cohere Transcribe 2's chat template, for `rad-convert --chat-template`.
+
+    The checkpoint ships one (chat_template.jinja). It reads the decoder prompt's `language` and
+    `transcript_mode` off the user message's TEXT BLOCK, which is how `apply_chat_template` carries
+    them; this engine's chat content part is a {type, text} pair and nothing else, so those two
+    fields never reach the template and its `raise_exception` fires on the capability probe's own
+    one-message conversation -- the template compiles and then refuses to render anything at all.
+
+    They arrive instead as chat_template_kwargs, which this engine puts in the template's scope as
+    top-level names.
+
+    The markers are then looked up in a table rather than built by concatenation, and that is not
+    cosmetic. A rendered segment is tokenised with control tokens recognised only outside the spans
+    that came from the request, so `'<|' ~ language ~ '|>'` leaves `<|` and `|>` as ordinary text
+    and the five markers cost 17 tokens instead of 5 -- a different prompt from the transcription
+    route's, and a transcript that differs from it by a word. Selecting the whole marker from the
+    table keeps it one literal, the prompt is the model's own five tokens, and a chat request
+    transcribes a clip to exactly what /v1/audio/transcriptions does.
+
+    The clip is not in the token stream (RadEncoderDecl::cross), so no part of this template speaks
+    for it: the audio item rides beside the prompt and `tokenize_with_media` places it with no
+    marker, because an item that expands to no tokens has none to place. Everything else is the
+    checkpoint's -- the same five markers, the same fourteen languages, the same two transcript
+    modes, `unklang` for detection, and an assistant turn closed by `endoftext`. -#}
+{%- set languages = {'ar': '<|ar|>', 'de': '<|de|>', 'el': '<|el|>', 'en': '<|en|>',
+                     'es': '<|es|>', 'fr': '<|fr|>', 'it': '<|it|>', 'ja': '<|ja|>',
+                     'ko': '<|ko|>', 'nl': '<|nl|>', 'pl': '<|pl|>', 'pt': '<|pt|>',
+                     'vi': '<|vi|>', 'zh': '<|zh|>'} -%}
+{%- set modes = {'verbatim': '<|verbatim|>', 'clean': '<|clean|>'} -%}
+{{- '<|startofcontext|><|startoftranscript|><|pnc|>' -}}
+{{- modes[transcript_mode] if transcript_mode is defined and transcript_mode in modes
+      else '<|verbatim|>' -}}
+{{- languages[language] if language is defined and language in languages
+      else '<|unklang|>' -}}
+{%- for message in messages -%}
+    {%- if message['role'] == 'assistant' -%}
+        {{- message['content'] ~ '<|endoftext|>' -}}
+    {%- endif -%}
+{%- endfor -%}

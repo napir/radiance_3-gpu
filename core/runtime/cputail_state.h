@@ -4,10 +4,13 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
+
+struct RadCpuTail;   /* abi/rad_runtime.h */
 
 namespace rad {
 
@@ -16,15 +19,33 @@ struct CtLayer {
     std::vector<int32_t> slots;       /* the weight tables its four parts live in */
     int64_t wq[2] = { 0, 0 };
     int64_t wmax = 0;
+    int64_t n_ok = 0;                 /* experts the bound map lets the CPU serve */
     bool    bound = false;
     bool    seen = false;
+    int     unready = 0;              /* posts that found a GEMM table not made yet */
 };
+
+/* Posts a layer may wait for its tables before the rank says so. */
+constexpr int kCtWaitWarn = 64;
+
+/* Of the tables that list one weight, newest first (n of them), the oldest one made, or -1 when none
+ * is: the weight's entry in a made table is kept current by the mover. */
+inline int ct_pick_made(const bool* made, int n) {
+    for (int i = n - 1; i >= 0; --i)
+        if (made[i]) return i;
+    return -1;
+}
 
 struct CtState {
     int      rank = 0;
     int      nthr = 0;
+    std::vector<int> cpus;             /* default placement: worker id -> CPU (-1: unpinned); empty: none */
     int      cap = kCtMaxJobs;
     int      check = 0;
+    /* The reasons a layer or an expert stayed on the card that this rank has logged, a bit
+     * each (ct_post_refusal's numbers, then Ctx::ct_post's and Ctx::ct_bind's own): each is
+     * said once. */
+    uint32_t told = 0;
     CtPools  pools{};
     /* Pinned host memory (same address on the card). */
     CtBox*    box = nullptr;
@@ -91,7 +112,7 @@ struct CtState {
     int32_t  ti_tok[kCtMaxSlots], ti_row[kCtMaxSlots], ti_job[kCtMaxSlots];
     int      n_tail = 0;
 
-    /* Scratch: the pass's activation rows prepared for VNNI (signed codes + per-lane 128*sum(a)
+    /* Scratch: the pass's activation rows prepared for the kernels (signed codes + per-lane 128*sum(a)
      * bias so unsigned-biased weights (w ^ 0x80) never overflow int8_t(-128)), the gate_up output,
      * and the down input. */
     std::vector<int8_t>   a_q;         /* [kCtMaxRows][kCtMaxEmbd] */
@@ -116,16 +137,57 @@ void ct_worker(CtState& x, int id);
 /* Stops and joins all workers in `x`, waking sleeping threads without waiting for idle timeouts. */
 void ct_stop_workers(CtState& x);
 
-/* CPU core to pin worker `id` of `rank` (`nthr` workers per rank) to, or -1 to leave unpinned.
- * `base >= 0` reflects RADIANCE_CPU_TAIL_CPU0; `ncpus > 0` is the host's online CPU count. */
+/* Why Ctx::ct_post leaves a layer on the card before binding it: 0 when `d` is within every limit
+ * the post, the workers and the merge's on-card fallback hold a layer to, else the number of the
+ * first one it breaks (1..kCtPostLimits, in ct_post's order), and with `why` a line naming that
+ * limit and the values. The post says each number once a rank. */
+constexpr int kCtPostLimits = 14;
+int ct_post_refusal(const RadCpuTail& d, std::string* why);
+
+/* Ctx::ct_post's record of what Ctx::ct_bind found: `all` false is a table not made yet, and the
+ * layer stays unbound, to be bound at a later issue. Otherwise the layer is bound for good with
+ * `n_ok` experts the CPU can serve: what decides that is declared, so it does not change. */
+void ct_layer_bind(CtLayer& L, bool all, int64_t n_ok);
+/* Whether the layer is posted. One whose map serves no expert is not: posting it would only take
+ * the routed GEMM's fused form away and add the post and the merge, for nothing. */
+inline bool ct_layer_posts(const CtLayer& L) { return L.bound && L.n_ok > 0; }
+
+/* CPU core to pin worker `id` of `rank` (`nthr` workers per rank) to under RADIANCE_CPU_TAIL_CPU0
+ * (`base`: rank r takes base + r * nthr on), or -1 to leave unpinned: also when `base < 0`, because
+ * the default placement is ct_place_cpus. `ncpus > 0` is the host's online CPU count. */
 int ct_worker_cpu(int rank, int nthr, int id, int base, int ncpus);
 
-/* The kernels the workers run: 2 AVX-512 F/BW/VNNI, 1 AVX2 + FMA + AVX-VNNI (256-bit), 0 neither
- * (the tail stays off). RADIANCE_CPU_TAIL_ISA=avx2 or avx512 asks for one (0 if the host lacks it). */
+/* The kernels the workers run: 2 AVX-512 F/BW/VNNI, 1 AVX2 + FMA + AVX-VNNI (256-bit), 3 AVX2 + FMA
+ * without VNNI (picked only when neither VNNI level exists), 0 none (the tail stays off).
+ * RADIANCE_CPU_TAIL_ISA=avx512, avx2 (the AVX-VNNI level) or avx2-plain asks for one (0 if the host
+ * lacks it). */
 int ct_isa();
+
+/* Test entry: out[r] = sum over the nb 128-blocks of dot(a[r], w) * asc[r][0] * bf16 ws[b] on kernel
+ * level `isa` (as ct_isa()), preparing the activation rows as the pass does. The host must have it. */
+void ct_dot_test(int isa, const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* a,
+                 const float* const* asc, int nr, float* out);
+
+/* "NUMA node of a card" from its PCI address ("0000:05:00.0"), -1 when sysfs has none. */
+int ct_pci_numa_node(const std::string& bus);
 
 /* "0-3,8,10-11" -> {0,1,2,3,8,10,11}; stops at the first malformed entry. */
 std::vector<int> ct_parse_cpulist(const std::string& s);
+
+/* What the default placement needs to know about the host. */
+struct CtTopo {
+    std::vector<int> allowed;        /* CPUs the process may run on (sched_getaffinity) */
+    int              node = -1;      /* NUMA node of the rank's card, -1 when unknown */
+    std::vector<int> node_cpus;      /* CPUs of that node */
+    std::map<int,int> core;          /* cpu -> lowest CPU of its core (SMT siblings share it) */
+};
+
+/* The CPUs for the `nthr` workers of the rank that is number `slot` among the ranks sharing the
+ * card's node (0 for the first). Only allowed CPUs, on the card's node when it has any, one thread
+ * a core before any SMT sibling, the node's first core left to the engine's own threads when more
+ * than `nthr` cores exist, and a disjoint slice per slot. Fewer than `nthr` entries are -1 (left
+ * unpinned). `how` gets the reason: "node N", "node N has no allowed CPU (remote)" or "node unknown". */
+std::vector<int> ct_place_cpus(const CtTopo& t, int slot, int nthr, std::string* how);
 
 /* Worker `id` of `rank` on `cpus` (a hybrid host's core list), or -1 past its end. */
 int ct_worker_cpu_list(const std::vector<int>& cpus, int rank, int nthr, int id);

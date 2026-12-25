@@ -835,7 +835,10 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_sp_kernel(R4D_ARQ8S_P
 }
 template <uint32_t EPT, uint32_t THR, int WS>
 __global__ __launch_bounds__(THR) void r4dchain_ar_rmsnorm_quant_i8_sp(R4D_ARQ8S_PARAMS) {
-    r4d_chain_wait_vec();
+    /* Not wait_vec: the junction reads the scale (scalar_of) and, in the EPT 4-16 / THR 512-1024
+     * instantiations, the gains through scalar loads behind the acquire; the full wait keeps the
+     * scalar-cache invalidate they need. */
+    r4d_chain_wait();
     ar_rmsnorm_quant_i8_sp_body<EPT, THR, WS>(R4D_ARQ8S_ARGS);
     r4d_chain_done();
 }

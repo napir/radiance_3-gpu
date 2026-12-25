@@ -25,7 +25,7 @@ namespace rad {
 namespace gen { struct Request; struct AudioRequest; class AudioTicket; struct VideoRequest; class VideoTicket;
                 struct ShapeRequest; struct ShapeGenInfo;
                 struct FilterRequest; struct FilterInfo; struct ClipRestorationRequest; }
-namespace mm { struct Frame; struct Item; struct AacTrack; }
+namespace mm { struct Frame; struct Item; struct AacTrack; struct AlignWord; }
 namespace server {
 
 /* The ordered DOM (util/json.h), not a sorted one: a tool's parameter schema is rendered into
@@ -299,6 +299,12 @@ public:
      * what the tokeniser chose, and decoding one id at a time would turn a byte-fallback token
      * into a replacement character. "" when the id is out of range. */
     virtual std::string piece(int32_t /*id*/) const { return std::string(); }
+
+    /* The id the exact text IS, or -1. `encode` on a one-token element is not the same question: a
+     * template whose first element is a word-start marker gets that marker prepended to and comes
+     * back with two ids, where the element is one. The route needs the lookup for a template a
+     * model states as tokens (RadAudioFormat::prompt_tokens). */
+    virtual int32_t find(std::string_view /*text*/) const { return -1; }
 
     /* The bytes one id decodes to, unsanitised, control tokens rendered (llama-server's
      * `with_pieces`). Not necessarily whole UTF-8, so the caller checks before putting it in a
@@ -625,6 +631,22 @@ public:
         if (why) *why = "this server serves no audio";
         return RAD_E_UNSUPPORTED;
     }
+
+    /* A transcript's word times, from the alignment logits the encoder pass left on the clip's
+     * item (/v1/audio/transcriptions with timestamp_granularities[]=word). `split` is the
+     * architecture plugin's rad_arch_align_words answer for `language` and `text`; `frames` is the
+     * clip's real spectrogram frames. RAD_E_UNSUPPORTED where the encoder declares no alignment
+     * readback, so the route refuses the request rather than answering with nothing. */
+    virtual int align_words(const std::shared_ptr<mm::Item>& item, const std::string& text,
+                            int split, int64_t frames,
+                            std::vector<mm::AlignWord>* out, std::string* why) {
+        (void)item; (void)text; (void)split; (void)frames; (void)out;
+        if (why) *why = "this server times no words";
+        return RAD_E_UNSUPPORTED;
+    }
+    /* Whether it can, which is what the route asks before accepting the request's
+     * timestamp_granularities. */
+    virtual bool aligns_words() const { return false; }
 };
 
 /* How the model takes audio, as the architecture plugin states it (RadAudioFormat,
@@ -636,6 +658,12 @@ struct SpeechFormat {
     std::string language_lead;
     /* (ISO 639-1 code, the model's name for it) */
     std::vector<std::pair<std::string, std::string>> languages;
+    /* What {language} takes when the request names none, a model told its language by a token of
+     * its own (RadAudioFormat::language_auto); empty leaves the slot empty. */
+    std::string language_auto;
+    /* `transcribe_prompt` as its own tokens (RadAudioFormat::prompt_tokens), looked up one at a
+     * time rather than encoded. Empty leaves the string the only template. */
+    std::vector<std::string> prompt_tokens;
 
     /* Forced alignment (RadAudioFormat::align_prompt): {audio} and {words}, each word followed
      * by the marker twice (its start, then its end), one class `align_unit_ms` long a marker. */
@@ -655,6 +683,11 @@ struct SpeechFormat {
  * and sizes, and its request queue. The server turns an OpenAI images request into a gen::Request
  * (prompt rendered and tokenised, reference pictures resized for both of the model's readers) and
  * reads the pictures back off its ticket. */
+/* The presets `rebalance` names beside true and false, in the order of RadGenBatch::cond_opts'
+ * RAD_GEN_COND_REBALANCE_PRESET row: "legacy" is the plugin's default gains, the rest need a model
+ * that declares presets. */
+inline constexpr const char* kRebalancePresets[] = { "legacy", "balanced", "detail", "subtle" };
+
 struct ImageGenInfo {
     std::string name, tmpl_text, tmpl_edit, tmpl_image, tmpl_image_sep, drop_prefix,
                 drop_prefix_edit, tmpl_transparent;
@@ -708,6 +741,8 @@ struct ImageGenInfo {
     int32_t  chunk_tokens = 0, chunk_bos = 0, chunk_eos = 0, chunk_pad = 0;
     /* The conditioning options a request may ask for (RadGeneratorDecl::cond_opts, RAD_GEN_COND_*). */
     uint32_t cond_opts = 0;
+    /* The ranges the model's authors recommend (rad_gen_recommend). */
+    Program::GenRecommended recommended;
 
     /* The largest picture a request may ask for, in pixels: max_tokens latent tokens. */
     int64_t max_output_pixels() const { return max_tokens * latent_scale * latent_scale; }
@@ -762,6 +797,11 @@ struct AudioGenInfo {
     bool    ref_pad_left = false;   /* a clip's zeros go before it (RadAudioGenDecl) */
     /* RadAudioGenDecl::split_words: the most words a piece of a long input, 0 for none. */
     int64_t split_words = 0;
+    /* rad_audio_voices: the model's own voices, and whether it takes other names too. */
+    std::vector<std::string> voices;
+    bool    voice_free = false;
+    /* What it makes (rad_audio_kind): "speech", "music", or "" when the plugin does not say. */
+    std::string kind;
 };
 
 class IAudioGen {
@@ -787,6 +827,10 @@ struct VideoGenInfo {
     int64_t max_text = 0;
     int64_t fps_num = 1, fps_den = 1;
     int64_t frames_per_chunk = 1, frames_tail = 0, min_chunks = 1, max_chunks = 1;
+    /* Rolling-window long video cap (0 or <= max_chunks: single-window only) and whether
+     * first_frame/last_frame keyframes may be combined with ref_* reference media. */
+    int64_t max_long_chunks = 0;
+    bool    keyframes_with_refs = false;
     int64_t size_multiple = 32, min_side = 0, max_area = 0, max_aspect = 1;
     int64_t default_width = 0, default_height = 0, default_chunks = 1;
     int64_t sample_rate = 0, channels = 0;
@@ -797,6 +841,8 @@ struct VideoGenInfo {
     /* A latent upscaler: the largest factor (0: none) and the full-size evaluations by default. */
     double  upscale_max = 0.0;
     int64_t upscale_refine = 0;
+    /* The ranges the model's authors recommend (rad_gen_recommend). */
+    Program::GenRecommended recommended;
     /* Reference conditioning (RadVideoGenDecl): the reference pictures, videos and soundtracks a
      * request may carry (a video's own soundtrack counts with the video), and the encoders' bounds
      * the server fits media to; `max_enc_side` 0 means no video encoder, so no keyframes either. */

@@ -34,7 +34,7 @@ uint32_t rnd() {
 int8_t code() { return (int8_t)((int)(rnd() % 255u) - 127); }
 float bfr(float f) { return rad_bf16_to_f32(rad_f32_to_bf16(f)); }
 
-bool have_vnni() { return ct_isa() > 0; }
+bool have_tail_isa() { return ct_isa() > 0; }
 
 /* One expert's slice on a rank: gate_up [2 * fc, E] and down [E, fc], int8 codes with a bf16
  * scale per row and 128 of K. */
@@ -232,7 +232,7 @@ Pass make_pass(int rows, int top_k, int64_t E, int a_group, int n_ex) {
 }  // namespace
 
 TEST(the_pool_answers_every_mailbox_with_the_tails_rows) {
-    if (!have_vnni()) SKIP("the host has neither AVX-512 VNNI nor AVX-VNNI");
+    if (!have_tail_isa()) SKIP("the host has no CPU tail level (AVX2 + FMA)");
     /* Two parity classes of different widths (128 and 256 of an expert on this rank), 256 wide,
      * activation scales a group of 128 and of 256, from one token to the 16-token bound. */
     const int64_t E = 256;
@@ -260,7 +260,7 @@ TEST(the_pool_answers_every_mailbox_with_the_tails_rows) {
 }
 
 TEST(an_idle_pool_sleeps_and_a_kick_wakes_it) {
-    if (!have_vnni()) SKIP("the host has neither AVX-512 VNNI nor AVX-VNNI");
+    if (!have_tail_isa()) SKIP("the host has no CPU tail level (AVX2 + FMA)");
     const int64_t E = 128;
     std::vector<Expert> ex = { make_expert(128, E), make_expert(128, E) };
     Pool p(2);
@@ -391,8 +391,8 @@ TEST(ctbox_in_flight_gate_blocks_repost_until_late_worker_finishes) {
     CHECK_EQ(p.x.n_layers, 4ull);
 }
 
-TEST(timeout_repost_with_vnni_preserves_box_pointers_and_accuracy) {
-    if (!have_vnni()) SKIP("the host has neither AVX-512 VNNI nor AVX-VNNI");
+TEST(timeout_repost_preserves_box_pointers_and_accuracy) {
+    if (!have_tail_isa()) SKIP("the host has no CPU tail level (AVX2 + FMA)");
     const int64_t E = 128;
     std::vector<Expert> ex = { make_expert(128, E), make_expert(128, E) };
     Pool p(3);
@@ -483,42 +483,136 @@ TEST(dead_state_is_isolated_per_engine_group) {
     CHECK_EQ(p1->load(), 0);
 }
 
-TEST(worker_cpu_affinity_handles_nthr_over_8_without_negatives_or_collisions) {
-    /* Default CCD-top placement preserved for nthr <= 8. */
-    for (int id = 0; id < 7; ++id) {
-        CHECK_EQ(ct_worker_cpu(0, 7, id, -1, 32), 1 + id);
-        CHECK_EQ(ct_worker_cpu(1, 7, id, -1, 32), 9 + id);
-    }
-    for (int id = 0; id < 8; ++id) {
-        CHECK_EQ(ct_worker_cpu(0, 8, id, -1, 32), id);
-        CHECK_EQ(ct_worker_cpu(1, 8, id, -1, 32), 8 + id);
-    }
+TEST(worker_cpu_override_base_is_checked_and_default_is_left_to_the_placement) {
+    /* Without RADIANCE_CPU_TAIL_CPU0 this function does not choose (ct_place_cpus does). */
+    CHECK_EQ(ct_worker_cpu(0, 7, 0, -1, 32), -1);
+    CHECK_EQ(ct_worker_cpu(1, 12, 3, -1, 16), -1);
 
-    /* nthr > 8: never negative and strictly disjoint across ranks. */
-    for (int nthr : { 9, 12, 16, 32 }) {
-        std::set<int> seen;
-        for (int rank = 0; rank < 4; ++rank) {
-            for (int id = 0; id < nthr; ++id) {
-                const int cpu = ct_worker_cpu(rank, nthr, id, -1, 256);
-                CHECK(cpu >= 0);
-                CHECK(cpu < 256);
-                CHECK(seen.insert(cpu).second);
-            }
-        }
-    }
-
-    /* Beyond online CPU count: leave unpinned (-1) rather than colliding or passing invalid CPU. */
-    CHECK_EQ(ct_worker_cpu(1, 12, 0, -1, 16), 12);
-    CHECK_EQ(ct_worker_cpu(1, 12, 3, -1, 16), 15);
-    CHECK_EQ(ct_worker_cpu(1, 12, 4, -1, 16), -1);
-
-    /* Explicit RADIANCE_CPU_TAIL_CPU0 base, invalid args, and overflow guard. */
+    /* Explicit base: rank r takes base + r * nthr on; past the online CPU count is unpinned. */
     CHECK_EQ(ct_worker_cpu(0, 12, 0, 4, 64), 4);
     CHECK_EQ(ct_worker_cpu(1, 12, 0, 4, 64), 16);
-    CHECK_EQ(ct_worker_cpu(-1, 7, 0, -1, 32), -1);
-    CHECK_EQ(ct_worker_cpu(0, 0, 0, -1, 32), -1);
-    CHECK_EQ(ct_worker_cpu(0, 7, 7, -1, 32), -1);
+    CHECK_EQ(ct_worker_cpu(1, 12, 3, 4, 20), 19);
+    CHECK_EQ(ct_worker_cpu(1, 12, 4, 4, 20), -1);
+    CHECK_EQ(ct_worker_cpu(-1, 7, 0, 4, 32), -1);
+    CHECK_EQ(ct_worker_cpu(0, 0, 0, 4, 32), -1);
+    CHECK_EQ(ct_worker_cpu(0, 7, 7, 4, 32), -1);
     CHECK_EQ(ct_worker_cpu(1, 8, 0, INT_MAX, 32), -1);
+}
+
+namespace {
+/* A host of `nodes` nodes of `cores` cores each, `smt` threads a core numbered like a dual-socket Xeon's
+ * (thread j of core c is c + j * nodes * cores); node n holds cores n*cores .. n*cores+cores-1 and
+ * their siblings. */
+CtTopo make_topo(int nodes, int cores, int smt) {
+    CtTopo t;
+    const int per = nodes * cores;
+    for (int n = 0; n < nodes; ++n)
+        for (int j = 0; j < smt; ++j)
+            for (int c = 0; c < cores; ++c) {
+                const int cpu = n * cores + c + j * per;
+                t.allowed.push_back(cpu);
+                t.node_cpus.push_back(cpu);
+                t.core[cpu] = n * cores + c;
+            }
+    std::sort(t.allowed.begin(), t.allowed.end());
+    t.node_cpus.clear();
+    return t;
+}
+void set_node(CtTopo& t, int node, int nodes, int cores, int smt) {
+    t.node = node;
+    t.node_cpus.clear();
+    for (int j = 0; j < smt; ++j)
+        for (int c = 0; c < cores; ++c) t.node_cpus.push_back(node * cores + c + j * nodes * cores);
+}
+void restrict_to(CtTopo& t, const std::vector<int>& keep) {
+    std::vector<int> a;
+    for (int c : t.allowed)
+        if (std::find(keep.begin(), keep.end(), c) != keep.end()) a.push_back(c);
+    t.allowed = a;
+}
+bool in_set(const std::vector<int>& v, const std::vector<int>& allowed) {
+    for (int c : v)
+        if (c >= 0 && std::find(allowed.begin(), allowed.end(), c) == allowed.end()) return false;
+    return true;
+}
+}  // namespace
+
+TEST(default_placement_follows_the_cards_node_and_stays_in_the_allowed_set) {
+    std::string how;
+    /* One node, 16 cores x 2 threads (a 9950X: two CCDs, not told apart): the first core stays
+     * free, one thread a core. Rank 0 gets CPUs 1..7 as the old CCD scheme did; rank 1 gets 8..14
+     * (the old scheme's 9..15), because without cache topology the cores are one run. */
+    CtTopo r = make_topo(1, 16, 2);
+    set_node(r, 0, 1, 16, 2);
+    std::vector<int> v = ct_place_cpus(r, 0, 7, &how);
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v[(size_t)i], 1 + i);
+    CHECK(how.find("node 0") != std::string::npos);
+    v = ct_place_cpus(r, 1, 7, &how);
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v[(size_t)i], 8 + i);
+
+    /* A dual-socket Xeon: 2 x 20 cores, SMT 2 (siblings n and n + 40). The card on node 0. */
+    CtTopo s = make_topo(2, 20, 2);
+    set_node(s, 0, 2, 20, 2);
+    v = ct_place_cpus(s, 0, 7, &how);
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v[(size_t)i], 1 + i);
+    /* ... and on node 1: CPUs 21..27, no SMT sibling (60+). */
+    set_node(s, 1, 2, 20, 2);
+    v = ct_place_cpus(s, 0, 7, &how);
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v[(size_t)i], 21 + i);
+    CHECK(how.find("node 1") != std::string::npos);
+
+    /* Two ranks on node 1: disjoint slices. */
+    std::vector<int> v2 = ct_place_cpus(s, 1, 7, &how);
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v2[(size_t)i], 28 + i);
+    /* A third and fourth still fit on one thread a core (19 cores after the first). */
+    std::set<int> seen;
+    for (int slot = 0; slot < 2; ++slot)
+        for (int c : ct_place_cpus(s, slot, 7, &how)) CHECK(seen.insert(c).second);
+
+    /* A cpuset of node 1 while the card is on node 0: stays inside it, says remote. */
+    CtTopo q = make_topo(2, 20, 2);
+    set_node(q, 0, 2, 20, 2);
+    std::vector<int> keep;
+    for (int c = 20; c < 40; ++c) { keep.push_back(c); keep.push_back(c + 40); }
+    restrict_to(q, keep);
+    v = ct_place_cpus(q, 0, 7, &how);
+    CHECK(in_set(v, q.allowed));
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v[(size_t)i], 21 + i);
+    CHECK(how.find("remote") != std::string::npos);
+
+    /* A cpuset of half of node 0 plus a bit of node 1: node-0 CPUs only. */
+    CtTopo h = make_topo(2, 20, 2);
+    set_node(h, 0, 2, 20, 2);
+    restrict_to(h, { 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 24, 25, 26 });
+    v = ct_place_cpus(h, 0, 7, &how);
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v[(size_t)i], 5 + i);
+    CHECK(how.find("remote") == std::string::npos);
+
+    /* SMT off: one thread a core by nature. */
+    CtTopo n = make_topo(2, 20, 1);
+    set_node(n, 1, 2, 20, 1);
+    v = ct_place_cpus(n, 0, 7, &how);
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v[(size_t)i], 21 + i);
+
+    /* Node unknown: all allowed CPUs, and it says so. */
+    CtTopo u = make_topo(2, 20, 2);
+    v = ct_place_cpus(u, 0, 7, &how);
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v[(size_t)i], 1 + i);
+    CHECK(how.find("unknown") != std::string::npos);
+
+    /* Too few CPUs: the rest stays -1, nothing outside the allowed set, no duplicates. */
+    CtTopo f = make_topo(1, 4, 2);
+    set_node(f, 0, 1, 4, 2);
+    v = ct_place_cpus(f, 0, 7, &how);
+    CHECK(in_set(v, f.allowed));
+    seen.clear();
+    for (int c : v)
+        if (c >= 0) CHECK(seen.insert(c).second);
+    CHECK_EQ((int)seen.size(), 7);   /* 4 cores x 2 threads: 7 of the 8 CPUs */
+    v = ct_place_cpus(f, 1, 7, &how);
+    CHECK_EQ(v[0], 7);               /* the last CPU; nothing of its own for the rest */
+    CHECK_EQ(v[1], -1);
+    CHECK_EQ((int)ct_place_cpus(f, 0, 0, &how).size(), 0);
 }
 
 TEST(cpulist_parses_ranges_and_hybrid_pinning_maps_ranks_in_order) {
@@ -626,7 +720,7 @@ TEST(shutdown_during_stalled_layer_does_not_deadlock) {
 /* Regression test: weights equal to int8_t(-128) (valid under libquant clamp=full) paired with
  * negative activations must not overflow 8-bit signed negation and flip the product sign. */
 TEST(the_pool_handles_int8_min_weights_without_sign_flip) {
-    if (!have_vnni()) SKIP("the host has neither AVX-512 VNNI nor AVX-VNNI");
+    if (!have_tail_isa()) SKIP("the host has no CPU tail level (AVX2 + FMA)");
     const int64_t E = 256;
     std::vector<Expert> ex = { make_expert(128, E), make_expert(128, E) };
     /* Populate gate_up and down weights heavily with -128 (0x80) and activations with negative codes. */
@@ -646,6 +740,136 @@ TEST(the_pool_handles_int8_min_weights_without_sign_flip) {
     p.stop();
     std::printf("  int8(-128) weights + negative activations: rel l2 %.3e\n", rel);
     CHECK(rel < 1e-2);
+}
+
+/* The integer dot of each kernel level is exact over the full int8 range: scales of 1 make the
+ * float result the integer sum, which stays below 2^24 here. */
+static void check_exact_dot(int isa, const char* name) {
+    for (int mode = 0; mode < 5; ++mode)
+        for (int nr = 1; nr <= 5; ++nr)
+            for (int nb : {1, 2, 3, 8}) {
+                const size_t n = (size_t)nb * 128;
+                std::vector<int8_t> w(n);
+                std::vector<std::vector<int8_t>> a((size_t)nr, std::vector<int8_t>(n));
+                for (size_t i = 0; i < n; ++i) {
+                    w[i] = mode == 0 ? (int8_t)-128 : mode == 1 ? (int8_t)((i & 1) ? -128 : 127)
+                         : mode == 2 ? (int8_t)127 : (int8_t)((int)(rnd() % 256u) - 128);
+                    for (int r = 0; r < nr; ++r)
+                        a[(size_t)r][i] = mode == 0 ? (int8_t)-128 : mode == 1 ? (int8_t)((i & 2) ? -128 : 127)
+                                        : mode == 2 ? (int8_t)-128 : (int8_t)((int)(rnd() % 256u) - 128);
+                }
+                std::vector<uint16_t> ws((size_t)nb, rad_f32_to_bf16(1.0f));
+                std::vector<float> one((size_t)nb, 1.0f);
+                std::vector<const int8_t*> ap;
+                std::vector<const float*> sp;
+                for (int r = 0; r < nr; ++r) { ap.push_back(a[(size_t)r].data()); sp.push_back(one.data()); }
+                float out[8] = {};
+                ct_dot_test(isa, w.data(), ws.data(), nb, ap.data(), sp.data(), nr, out);
+                for (int r = 0; r < nr; ++r) {
+                    long long ref = 0;
+                    for (size_t i = 0; i < n; ++i) ref += (long long)w[i] * a[(size_t)r][i];
+                    if ((long long)out[r] != ref || (float)ref != out[r]) {
+                        std::printf("  %s mode %d nr %d nb %d row %d: got %.1f want %lld\n", name, mode, nr, nb, r, out[r], ref);
+                        CHECK(false);
+                    }
+                }
+            }
+}
+
+TEST(the_plain_avx2_dot_is_exact_over_the_full_int8_range) {
+    if (!(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")))
+        SKIP("the host has no AVX2 + FMA");
+    check_exact_dot(3, "avx2");
+    if (ct_isa() > 0 && ct_isa() != 3) check_exact_dot(ct_isa(), "active level");
+}
+
+/* A level number the int8 kernels do not have (another expert format's, as RADIANCE_CPU_TAIL_ISA can
+ * name it) must not run instructions the host lacks: the form runs the host's best level, and the
+ * dot is still exact. */
+TEST(a_level_the_int8_form_lacks_runs_the_hosts_best_level) {
+    if (!(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")))
+        SKIP("the host has no AVX2 + FMA");
+    check_exact_dot(4, "level 4");
+    check_exact_dot(0, "level 0");
+}
+
+/* The limits ct_post holds a layer to, and the line that names the one it breaks. A 35B-A3B layer
+ * (2048 x 512, 256 experts, top-8) is within the fallback at one rank and at two; Flash-Next
+ * (2560 x 640, top-10) at two ranks (classes 384 and 256), not at one. */
+TEST(a_layer_the_tail_cannot_serve_names_the_limit_and_the_values) {
+    const rad_weight parts[4] = { 1, 2, 3, 4 };
+    auto layer = [&](int64_t n_embd, int64_t wq0, int64_t wq1, int64_t wmax) {
+        RadCpuTail d{};
+        d.layer = 3; d.rows = 1; d.top_k = 8; d.n_reg = 256; d.a_group = 128;
+        d.n_embd = n_embd; d.wq[0] = wq0; d.wq[1] = wq1; d.wmax = wmax;
+        d.parts = parts;
+        return d;
+    };
+    std::string why = "unchanged";
+    CHECK(ct_post_refusal(layer(2048, 256, 256, 256), &why) == 0);
+    CHECK(why == "unchanged");
+    CHECK(ct_post_refusal(layer(2560, 384, 256, 384), nullptr) == 0);
+    CHECK(ct_post_refusal(layer(2048, 512, 512, kCtFbFf), &why) == 0);
+    CHECK(why == "unchanged");
+
+    RadCpuTail fn1 = layer(2560, 640, 640, 640);
+    fn1.top_k = 10;
+    CHECK(ct_post_refusal(fn1, nullptr) == 13);
+    CHECK(ct_post_refusal(fn1, &why) == 13);
+    CHECK(why.find("wmax 640 > kCtFbFf 512") != std::string::npos);
+
+    CHECK(ct_post_refusal(layer(4096, 256, 256, 256), &why) == 12);
+    CHECK(why.find("n_embd 4096 > kCtFbEmbd 2560") != std::string::npos);
+    RadCpuTail d = layer(2048, 256, 256, 256);
+    d.a_group = 64;
+    CHECK(ct_post_refusal(d, &why) == 7);
+    CHECK(why.find("a_group 64") != std::string::npos);
+    d = layer(2048, 256, 256, 256);
+    d.rows = 16; d.top_k = 32;
+    CHECK(ct_post_refusal(d, &why) == 3);
+    CHECK(why.find("16 x top_k 32 = 512 > kCtMaxSlots 256") != std::string::npos);
+    d = layer(2048, 256, 256, 256);
+    d.parts = nullptr;
+    CHECK(ct_post_refusal(d, nullptr) == 11);
+    /* The first limit broken is the one named, in ct_post's order. */
+    CHECK(ct_post_refusal(layer(4096, 640, 640, 640), &why) == 12);
+}
+
+/* A layer whose map serves no expert is bound for good but never posted, so it keeps the routed
+ * GEMM it has with the tail off (2.10.1's fused gate_up op, whose table holds every expert's
+ * gate_up weights a second time). A table not made yet leaves it unbound, to bind later. */
+TEST(a_layer_bound_with_no_servable_expert_is_not_posted) {
+    CtLayer L;
+    CHECK(!ct_layer_posts(L));
+    ct_layer_bind(L, false, 256);
+    CHECK(!L.bound);
+    CHECK(!ct_layer_posts(L));
+    ct_layer_bind(L, true, 0);
+    CHECK(L.bound);
+    CHECK(!ct_layer_posts(L));
+
+    CtLayer M;
+    ct_layer_bind(M, true, 1);
+    CHECK(M.bound);
+    CHECK(ct_layer_posts(M));
+}
+
+/* A weight in two tables (the plain gate_up GEMM's, declared first, and the fused op's, declared
+ * after it: the chain holds the newest first). A layer whose pass the tail does not post issues
+ * the fused op, so only that table is ever made until the tail binds. The map must take the made
+ * table; the plain one would leave the layer waiting for ever (stage 1, 2026-12-19). */
+TEST(a_weight_in_two_tables_binds_to_the_table_that_is_made) {
+    const bool fused_only[2] = { true, false };    /* [0] fused (newest), [1] plain (oldest) */
+    const bool plain_only[2] = { false, true };
+    const bool both[2]       = { true, true };
+    const bool none[2]       = { false, false };
+    CHECK(ct_pick_made(fused_only, 2) == 0);
+    CHECK(ct_pick_made(plain_only, 2) == 1);
+    CHECK(ct_pick_made(both, 2) == 1);     /* both made: the first made, as before */
+    CHECK(ct_pick_made(none, 2) == -1);
+    CHECK(ct_pick_made(none, 0) == -1);
+    const bool one[1] = { true };
+    CHECK(ct_pick_made(one, 1) == 0);
 }
 
 RAD_TEST_MAIN()

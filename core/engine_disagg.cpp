@@ -472,7 +472,17 @@ void Engine::export_run_one(Export& x) {
             const ParcelLayout& dec = x.parcel->p2p_target_layout;
             P2PParcelArena* pa = x.parcel->p2p_arena.get();
             p2p_push.resize(ranks_.size());
-            if (parcel_layout_.paged_exact_match(dec)) {
+            bool exact_push = parcel_layout_.paged_exact_match(dec);
+            if (exact_push) {
+                for (int32_t r = 0; r < dec.tp; ++r) {
+                    if ((size_t)r >= ranks_.size() ||
+                        pa->rank_entry_bytes(r) != ranks_[(size_t)r]->tierx.entry_bytes()) {
+                        exact_push = false;
+                        break;
+                    }
+                }
+            }
+            if (exact_push) {
                 for (size_t i = 0; i < ranks_.size(); ++i) {
                     TierExec::P2PPush::Target t;
                     t.arena = pa;
@@ -846,6 +856,10 @@ void Engine::drain_stream_imports_locked() {
         if (ds < 0) {
             /* Unfenced GPU scatter: never free reserved blocks or staging slots while any rank's
              * transfer might still read/write them. */
+            p.stream_failed.store(true, std::memory_order_release);
+            continue;
+        }
+        if (streams_drained && !streams_fenced) {
             p.stream_failed.store(true, std::memory_order_release);
             continue;
         }

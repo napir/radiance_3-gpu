@@ -143,8 +143,9 @@ bool parse_node(Pb n, RawNode* o) {
 
 /* "/head/conv1/Conv" -> "head.conv1". Empty when the node has no path. */
 std::string node_path(const RawNode& n) {
-    std::string s = n.name;
-    while (!s.empty() && s[0] == '/') s.erase(0, 1);
+    const size_t first = n.name.find_first_not_of('/');
+    if (first == std::string::npos) return std::string();
+    std::string s = n.name.substr(first);
     const size_t cut = s.rfind('/');
     if (cut == std::string::npos) return std::string();
     s.resize(cut);
@@ -180,6 +181,11 @@ int OnnxFile::open(const std::string& path, std::string* why) {
         *why = std::strerror(errno);
         close();
         return RAD_E_IO;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        *why = "not a regular file";
+        close();
+        return RAD_E_FORMAT;
     }
     bytes_ = (uint64_t)st.st_size;
     void* m = bytes_ ? ::mmap(nullptr, (size_t)bytes_, PROT_READ, MAP_PRIVATE, fd_, 0) : MAP_FAILED;
@@ -258,6 +264,10 @@ int OnnxFile::parse(std::string* why) {
         if (!onnx_dtype(t.type, &o.dtype, &size)) {
             *why = what + " has ONNX data type " + std::to_string(t.type) + ", which is not read";
             return RAD_E_UNSUPPORTED;
+        }
+        if (t.dims.size() > RAD_MAX_RANK) {
+            *why = what + " exceeds maximum tensor rank";
+            return RAD_E_FORMAT;
         }
         uint64_t n = 1;
         for (int64_t d : t.dims) {

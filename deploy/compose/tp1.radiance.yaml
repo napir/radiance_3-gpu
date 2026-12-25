@@ -23,7 +23,8 @@
 # PRO R9700 (32 GB) and 61 GB of host memory: three rounds of one request to each model, in
 # changing order, all answered.
 server:
-  host: "::"
+  # Loopback by default; set "::" or a LAN address when serving beyond this host.
+  host: "127.0.0.1"
   port: 8000
   api-key-env: RADIANCE_API_KEY
 memory:
@@ -31,6 +32,37 @@ memory:
 scheduler:
   load-timeout: 600s
 models:
+  # NemoChonk-Nano-95B-A7B-Preview (IQ8R trunk + int8 head, native MXFP4 experts, MTP, vision)
+  # on one card. Converted with data/recipes/nemochonk-nano-iq8r-head.recipe. Overflow experts
+  # sit in a 38 GiB pinned host pool; an 8192-token prefill batch amortizes the per-step PCIe
+  # expert stream.
+  nemochonk-nano:
+    model: /models/nemochonk-nano-iq8r.rad
+    tp: 1
+    placement: expert_tiered
+    host-pool-mib: 38912
+    kv-cache-dtype: fp8
+    vision-tower-placement: ram
+    embedding-placement: ram
+    max-model-len: 1048576
+    max-num-seqs: 4
+    max-num-batched-tokens: 8192
+    prefill-span: 4
+    prefill-span-min: 0
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-tail-snapshot: off
+    checkpoint-dtype: bf16
+    num-speculative-tokens: 7
+    draft-coupling: on
+    draft-verify: traversal
+    draft-window: fixed
+    draft-depth: adaptive
+    draft-depth-stop: 0.90
+    draft-depth-lag: 1
+    draft-depth-load: on
+    draft-depth-load-from: 4
+    draft-hybrid: on
   # Qwen3.8-Flash-Next (IQR-V4 experts, int8 trunk, draft head, vision). The routed experts that
   # do not fit the card sit in a 42 GiB pinned host pool; the n-gram table is read from the model
   # file. A prefill chunk and the checkpoint interval are 4096 tokens: a prefill step copies every

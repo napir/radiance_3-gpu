@@ -104,7 +104,7 @@ constexpr uint64_t kGwIq2xxsGrid[256] = {
 };
 
 __device__ __forceinline__ unsigned swap16(unsigned v) {
-    return (unsigned)__builtin_amdgcn_permlanex16((int)v, (int)v, 0x76543210, (int)0xfedcba98, false, false);
+    return (unsigned)__builtin_amdgcn_permlanex16((int)v, (int)v, 0x76543210, (int)0xfedcba98, true, false);
 }
 /* IEEE half -> float exactly (subnormals, infinities, NaN payloads), as r4d_ds41_ggml's gg_h2f. */
 __device__ __forceinline__ float h2f(uint32_t h) {
@@ -441,7 +441,7 @@ __global__ __launch_bounds__(kGwDxMaxNb * 32) void iq2w_moe_dx_kernel(const uint
         long x_ld, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, int T, int ne,
         int top_k, int a_sorted, int AR, __hip_bfloat16* __restrict__ y, long y_ld, int N, int K) {
     if (CH::on) r4d_chain_wait();
-    __shared__ float s_dd[kGwDxMaxNb][8][16], s_db[kGwDxMaxNb][8][16], s_acc[KW][16];
+    __shared__ float s_dd[kGwDxMaxNb][8][32], s_db[kGwDxMaxNb][8][32], s_acc[KW][16];
     __shared__ unsigned s_has[kGwNe / 32];
     __shared__ int s_pass[kGwListMax];
     __shared__ int s_np;
@@ -531,7 +531,10 @@ __global__ __launch_bounds__(kGwDxMaxNb * 32) void iq2w_moe_dx_kernel(const uint
                 if (dead) a = v4f{0.f, 0.f, 0.f, 0.f};
                 dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, s ? dd : zero);
             }
-            if (h == 0) { s_dd[wave][u][c] = dd[0]; s_db[wave][u][c] = db; }
+            /* Store unconditionally across all 32 lanes (reduction reads lanes 0..15) so the
+             * compiler cannot sink the WMMA above into a half-wave branch. */
+            s_dd[wave][u][lane] = dd[0];
+            s_db[wave][u][lane] = db;
         }
         __syncthreads();
         if ((int)threadIdx.x < KW * 16) {   /* partial w of column cc: blocks w, w + 8, unit by unit */
@@ -894,19 +897,17 @@ extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long lo
     const unsigned gx = (unsigned)((N / 16 + tpb - 1) / tpb);
     /* A one-token launch (T <= top_k) whose rows hold 9 to 14 blocks takes iq2w_moe_dx_kernel, a
      * wave a block. iq2w_moe_sa_kernel takes rows of at least 4 blocks (3 measured slower) whose
-     * passes fit its list (a pass's first row takes 10 bits), where a block holds one expert slot.
-     * Both give the same bytes as the walking kernel. */
+     * passes fit its list (a pass's first row takes 10 bits). Both give the same bytes as the
+     * walking kernel. */
     const bool dx = nb > KW && nb <= kGwDxMaxNb && T <= top_k && T <= kGwListMax;
     const bool sa = nb >= 4 && T <= 1023 && L + (T + 15) / 16 + 1 <= kGwListMax;
     /* With fewer rows than experts (T < ne, a decode step) most of the L slots find no expert with
      * rows (one chat on a 156-expert rank of three: 2.2 of 6 live, the other slots' blocks a
      * quarter of the launch's time), so the rows of blocks walk the experts that have rows
      * instead: the same tiles of the same experts, the same bits. The grid keeps 256 blocks where
-     * it had them, so a short N still fills the card. T >= ne keeps a slot a block, and so does a
-     * launch over one x row that iq2w_moe_sa_kernel serves (one token's gate_up): there its pass
-     * list over a slot is faster than a block walking the live experts. */
+     * it had them, so a short N still fills the card. T >= ne keeps a slot a block. */
     unsigned gy = (unsigned)L;
-    if (T < ne && !(AR == 1 && sa && !dx)) {
+    if (T < ne) {
         gy = (gx + 255u) / gx;
         if (gy > (unsigned)L) gy = (unsigned)L;
     }
@@ -919,10 +920,11 @@ extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long lo
         return chain ? GW_MOE_DX(r4dchain) : GW_MOE_DX(R4dUnchained);
 #undef GW_MOE_DX
     }
-    /* iq2w_moe_sa_kernel where a block takes one expert slot (gy == L; on a decode step's walking
-     * grid a block walks several experts and its first thread's list costs more than it saves);
-     * the walking kernel otherwise. */
-    if (sa && gy == (unsigned)L) {
+    /* iq2w_moe_sa_kernel on either grid: its first thread lists the passes of the experts the
+     * block takes, one slot's or the live ones a walking block visits, in the walking kernel's
+     * order. One token's gate_up gains most: iq2w_moe_ls_kernel is faster walking the live experts
+     * than on a slot a block, where most blocks find no expert with rows. */
+    if (sa) {
         /* One token's rows (one x row): iq2w_moe_ls_kernel, the same bytes. */
         if (AR == 1 && T <= kGwLsRows && K <= kGwLsMaxK) {
             const dim3 gl((gx + kGwLsTiles - 1) / kGwLsTiles, gy);

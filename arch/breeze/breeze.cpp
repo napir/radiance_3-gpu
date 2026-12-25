@@ -1119,6 +1119,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.voc_chunk = kVocChunk;
         d.voc_context = kVocContext;
         RAD_ARCH_TRY(rad_declare_audio_generator(b, &d));
+        RAD_ARCH_TRY(rad_audio_kind(b, RAD_AUDIO_SPEECH));
     }
     rad_note(b, "Breeze-TTS-2 -- text encoder %lld layers, backbone %lld layers (%lld heads over "
                 "%lld KV), depth decoder %lld layers, codec transformer %zu layers, %lld lanes",

@@ -16,7 +16,8 @@
 # each): 64 tok/s decode, 130 tok/s over four streams, about 2550 tok/s prefill to 128k tokens.
 # It loads in about four minutes.
 server:
-  host: "::"
+  # Loopback by default; set "::" or a LAN address when serving beyond this host.
+  host: "127.0.0.1"
   port: 8000
   api-key-env: RADIANCE_API_KEY
   # plugin/glm first: libr4d's bf16 mla_attn rows state no kv_dtype and would also match the int8

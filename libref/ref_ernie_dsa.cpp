@@ -42,6 +42,15 @@ static bool parse_head_mat_f(const RadTensor* t, int64_t M, int64_t heads, int64
     return false;
 }
 
+static inline float dsa_ceil_pow2_bits(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, 4);
+    u = (u + 0x7FFFFFu) & 0x7F800000u;
+    float r;
+    std::memcpy(&r, &u, 4);
+    return r;
+}
+
 static inline uint32_t dsa_key_f32(float v, int32_t slot) {
     if (slot < 0 || !std::isfinite(v)) return 0u;
     uint32_t bits = 0u;
@@ -52,12 +61,24 @@ static inline uint32_t dsa_key_f32(float v, int32_t slot) {
 } /* namespace */
 
 int ref_dsa_index_store(const RadArgs* a, RadStream) {
-    if (!have(a, 4)) return RAD_E_INVAL;
     const RadTensor *k = t_in(a, 0), *ks = t_in(a, 1), *sm = t_in(a, 2), *cache = t_in(a, 3);
-    if (!k || !ks || !sm || !cache) return RAD_E_INVAL;
-    if (k->dtype != (uint32_t)RAD_F8E4M3 || ks->dtype != (uint32_t)RAD_F32 ||
-        sm->dtype != (uint32_t)RAD_I32 || cache->dtype != (uint32_t)RAD_U8)
+    const RadTensor *nw = t_in(a, 4), *nb = t_in(a, 5), *gin = t_in(a, 6), *gout = t_in(a, 7);
+    if (!k || !sm || !cache) return RAD_E_INVAL;
+    if (sm->dtype != (uint32_t)RAD_I32 || cache->dtype != (uint32_t)RAD_U8)
         return RAD_E_DTYPE;
+
+    const bool fused = k->dtype == (uint32_t)RAD_BF16;
+    if (!fused && k->dtype != (uint32_t)RAD_F8E4M3) return RAD_E_DTYPE;
+    if (!fused) {
+        if (!ks || nw || nb || gin || gout) return RAD_E_INVAL;
+        if (ks->dtype != (uint32_t)RAD_F32) return RAD_E_DTYPE;
+    } else {
+        if (ks || !nw || ((gin != nullptr) != (gout != nullptr))) return RAD_E_INVAL;
+        if (nw->dtype != (uint32_t)RAD_F32 || (nb && nb->dtype != (uint32_t)RAD_F32))
+            return RAD_E_DTYPE;
+        if (gin && (gin->dtype != (uint32_t)RAD_BF16 || gout->dtype != (uint32_t)RAD_F32))
+            return RAD_E_DTYPE;
+    }
 
     const int64_t M_t = sm->rank >= 1 ? sm->shape[0] : 0;
     const int64_t M_b = p_int(a, "M", M_t);
@@ -66,16 +87,6 @@ int ref_dsa_index_store(const RadArgs* a, RadStream) {
     const int64_t bs  = p_int(a, "block_size", 0);
     if (M_t < 1 || M_b < 1 || M < 1 || n < 4 || (n % 4) != 0 || bs < 1) return RAD_E_SHAPE;
 
-    if (k->rank != 2 || k->shape[0] < M || k->shape[1] != n || k->stride[1] != 1 ||
-        k->stride[0] < n)
-        return RAD_E_SHAPE;
-    if (ks->rank == 1) {
-        if (ks->shape[0] < M || ks->stride[0] < 1) return RAD_E_SHAPE;
-    } else if (ks->rank == 2) {
-        if (ks->shape[0] < M || ks->shape[1] != 1 || ks->stride[0] < 1) return RAD_E_SHAPE;
-    } else {
-        return RAD_E_SHAPE;
-    }
     if (sm->rank != 1 || sm->shape[0] < M || sm->stride[0] < 1) return RAD_E_SHAPE;
 
     if (cache->rank != 4 || cache->shape[0] < 1 || cache->shape[1] != 1 || cache->shape[2] != bs ||
@@ -86,20 +97,95 @@ int ref_dsa_index_store(const RadArgs* a, RadStream) {
         return RAD_E_SHAPE;
 
     const int64_t pages = cache->shape[0];
-    const int64_t k_rs  = k->stride[0];
-    const int64_t ks_rs = ks->stride[0];
     const int64_t sm_ds = sm->stride[0];
     const int64_t cp    = cache->stride[0];
     const int64_t ct    = cache->stride[2];
 
+    if (!fused) {
+        if (k->rank != 2 || k->shape[0] < M || k->shape[1] != n || k->stride[1] != 1 ||
+            k->stride[0] < n)
+            return RAD_E_SHAPE;
+        if (ks->rank == 1) {
+            if (ks->shape[0] < M || ks->stride[0] < 1) return RAD_E_SHAPE;
+        } else if (ks->rank == 2) {
+            if (ks->shape[0] < M || ks->shape[1] != 1 || ks->stride[0] < 1) return RAD_E_SHAPE;
+        } else {
+            return RAD_E_SHAPE;
+        }
+
+        const int64_t k_rs  = k->stride[0];
+        const int64_t ks_rs = ks->stride[0];
+        for (int64_t m = 0; m < M; ++m) {
+            const int64_t slot = ld_int(RAD_I32, sm->data, m * sm_ds);
+            if (slot < 0 || slot >= pages * bs) continue;
+            const int64_t page = slot / bs, off = slot % bs;
+            uint8_t* dst = (uint8_t*)cache->data + page * cp + off * ct;
+            const uint8_t* src = (const uint8_t*)k->data + m * k_rs;
+            std::memcpy(dst, src, (size_t)n);
+            const float sc = ((const float*)ks->data)[m * ks_rs];
+            std::memcpy(dst + n, &sc, 4);
+        }
+        return RAD_OK;
+    }
+
+    const float eps = p_f32(a, "eps", 1e-6f);
+    if (!std::isfinite(eps) || eps < 0.0f) return RAD_E_SHAPE;
+    if (k->rank != 2 || k->shape[0] < M || k->shape[1] < n || k->stride[1] != 1 ||
+        k->stride[0] < k->shape[1])
+        return RAD_E_SHAPE;
+    if (nw->rank != 1 || nw->shape[0] < n || nw->stride[0] != 1) return RAD_E_SHAPE;
+    if (nb && (nb->rank != 1 || nb->shape[0] < n || nb->stride[0] != 1)) return RAD_E_SHAPE;
+    int64_t gate_cols = 0;
+    if (gin) {
+        if (gin->rank != 2 || gout->rank != 2 || gin->shape[0] < M || gout->shape[0] < M ||
+            gin->shape[1] < 1 || gout->shape[1] != gin->shape[1] || gin->stride[1] != 1 ||
+            gin->stride[0] < gin->shape[1] || gout->stride[1] != 1 ||
+            gout->stride[0] < gout->shape[1])
+            return RAD_E_SHAPE;
+        gate_cols = gin->shape[1];
+    }
+
+    const int64_t k_rs = k->stride[0];
+    const float* nwp = (const float*)nw->data;
+    const float* nbp = nb ? (const float*)nb->data : nullptr;
+    std::vector<float> row((size_t)n);
+
     for (int64_t m = 0; m < M; ++m) {
+        if (gin) {
+            const uint16_t* gp = (const uint16_t*)gin->data + m * gin->stride[0];
+            float* op = (float*)gout->data + m * gout->stride[0];
+            for (int64_t j = 0; j < gate_cols; ++j) op[j] = bf16_to_f32(gp[j]);
+        }
+
         const int64_t slot = ld_int(RAD_I32, sm->data, m * sm_ds);
         if (slot < 0 || slot >= pages * bs) continue;
+
+        const uint16_t* xp = (const uint16_t*)k->data + m * k_rs;
+        float sum = 0.0f;
+        for (int64_t i = 0; i < n; ++i) sum += bf16_to_f32(xp[i]);
+        const float mean = sum / (float)n;
+        float ss = 0.0f;
+        for (int64_t i = 0; i < n; ++i) {
+            const float d = bf16_to_f32(xp[i]) - mean;
+            ss += d * d;
+        }
+        const float inv_std = 1.0f / std::sqrt(ss / (float)n + eps);
+
+        float amax = 0.0f;
+        for (int64_t i = 0; i < n; ++i) {
+            float v = (bf16_to_f32(xp[i]) - mean) * inv_std * nwp[i];
+            if (nbp) v += nbp[i];
+            const float y = bf16_to_f32(f32_to_bf16(v));
+            row[(size_t)i] = y;
+            amax = std::max(amax, std::fabs(y));
+        }
+
+        const float sc = dsa_ceil_pow2_bits(amax / 448.0f);
+        const float inv = sc == 0.0f ? 0.0f : 1.0f / sc;
         const int64_t page = slot / bs, off = slot % bs;
         uint8_t* dst = (uint8_t*)cache->data + page * cp + off * ct;
-        const uint8_t* src = (const uint8_t*)k->data + m * k_rs;
-        std::memcpy(dst, src, (size_t)n);
-        const float sc = ((const float*)ks->data)[m * ks_rs];
+        for (int64_t i = 0; i < n; ++i)
+            dst[i] = f32_to_fp8e4m3(std::clamp(row[(size_t)i] * inv, -448.0f, 448.0f));
         std::memcpy(dst + n, &sc, 4);
     }
     return RAD_OK;
@@ -118,7 +204,8 @@ int ref_dsa_token_score(const RadArgs* a, RadStream) {
     const int64_t bs     = p_int(a, "block_size", 0);
     const int64_t seqs_p = p_int(a, "seqs", 0);
     const int64_t part   = p_int(a, "row_part", -1);
-    const int64_t M_t    = out.rank >= 2 ? out.shape[0] : 0;
+    const int64_t M_t    = out.rank == 2 ? out.shape[0]
+                                         : (out.rank == 1 && gate.rank >= 1 ? gate.shape[0] : 0);
     const int64_t M_b    = p_int(a, "M", M_t);
     const int64_t M_p    = std::min(M_t, M_b);
 
@@ -150,9 +237,25 @@ int ref_dsa_token_score(const RadArgs* a, RadStream) {
 
     const int64_t rows = M_p;
     const int64_t row0 = part > 0 ? part * rows : 0;
-    if (out.rank != 2 || out.shape[0] < rows || out.shape[1] < 1 || out.stride[1] != 1 ||
-        out.stride[0] < out.shape[1])
+    if (bt.rank != 2 || bt.shape[0] < 1 || bt.shape[1] < 1 || bt.stride[1] < 1 ||
+        bt.stride[0] < bt.shape[1] * bt.stride[1])
         return RAD_E_SHAPE;
+    int64_t out_cols = 0, out_stride = 0;
+    if (out.rank == 2) {
+        if (out.shape[0] < rows || out.shape[1] < 1 || out.stride[1] != 1 ||
+            out.stride[0] < out.shape[1] || out.shape[1] > bt.shape[1] * bs)
+            return RAD_E_SHAPE;
+        out_cols   = out.shape[1];
+        out_stride = out.stride[0];
+    } else if (out.rank == 1) {
+        const int64_t live_cols = bt.shape[1] * bs;
+        if (live_cols < 1 || out.stride[0] != 1 || out.shape[0] < rows * live_cols)
+            return RAD_E_SHAPE;
+        out_cols   = live_cols;
+        out_stride = live_cols;
+    } else {
+        return RAD_E_SHAPE;
+    }
     if (q.rank != 3 || q.shape[0] < row0 + rows || q.shape[1] != h || q.shape[2] != n ||
         q.stride[2] != 1 || q.stride[1] < n || q.stride[0] < h * q.stride[1])
         return RAD_E_SHAPE;
@@ -169,11 +272,7 @@ int ref_dsa_token_score(const RadArgs* a, RadStream) {
         cache.stride[0] < bs * cache.stride[2] || (cache.stride[0] % 4) != 0 ||
         ((uintptr_t)cache.data & 3) != 0)
         return RAD_E_SHAPE;
-    if (bt.rank != 2 || bt.shape[0] < 1 || bt.shape[1] < 1 || bt.stride[1] < 1 ||
-        bt.stride[0] < bt.shape[1] * bt.stride[1])
-        return RAD_E_SHAPE;
     if (cu.rank != 1 || cu.shape[0] != bt.shape[0] + 1 || cu.stride[0] < 1) return RAD_E_SHAPE;
-    if (out.shape[1] > bt.shape[1] * bs) return RAD_E_SHAPE;
     if (cu_part && (cu_part->rank != 1 || cu_part->shape[0] != cu.shape[0] || cu_part->stride[0] < 1))
         return RAD_E_SHAPE;
 
@@ -185,7 +284,7 @@ int ref_dsa_token_score(const RadArgs* a, RadStream) {
 
     const int64_t seqs  = bt.shape[0];
     const int64_t pages = cache.shape[0];
-    const int64_t cols  = out.shape[1];
+    const int64_t cols  = out_cols;
     const float   norm  = 1.0f / std::sqrt((float)(h * n));
 
     REF_PAR_FOR(rows * cols * h * n)
@@ -203,13 +302,13 @@ int ref_dsa_token_score(const RadArgs* a, RadStream) {
 
         for (int64_t t = 0; t < cols; ++t) {
             if (seq < 0 || t >= remote_end) {
-                stt(&out, o * out.stride[0] + t, -INFINITY);
+                stt(&out, o * out_stride + t, -INFINITY);
                 continue;
             }
             const int64_t pg =
                 ld_int(RAD_I32, bt.data, seq * bt.stride[0] + (t / bs) * bt.stride[1]);
             if (pg < 0 || pg >= pages) {
-                stt(&out, o * out.stride[0] + t, -INFINITY);
+                stt(&out, o * out_stride + t, -INFINITY);
                 continue;
             }
             const uint8_t* kp =
@@ -229,7 +328,7 @@ int ref_dsa_token_score(const RadArgs* a, RadStream) {
                     ((const float*)gate.data)[r * gate.stride[0] + head * gate.stride[1]];
                 sum += std::max(dot, 0.0f) * qsv * gv;
             }
-            stt(&out, o * out.stride[0] + t, sum * k_sc * norm);
+            stt(&out, o * out_stride + t, sum * k_sc * norm);
         }
     }
     return RAD_OK;
@@ -270,12 +369,25 @@ int ref_dsa_token_select(const RadArgs* a, RadStream) {
         slots->stride[1] != 1 || slots->stride[0] < topk + win)
         return RAD_E_SHAPE;
     if (len->rank != 1 || len->shape[0] < M || len->stride[0] < 1) return RAD_E_SHAPE;
-    if (scores && (scores->rank != 2 || scores->shape[0] < M || scores->shape[1] < 1 ||
-                   scores->stride[1] != 1 || scores->stride[0] < scores->shape[1]))
-        return RAD_E_SHAPE;
-
     const int64_t seqs    = bt->shape[0];
     const int64_t max_tok = bt->shape[1] * bs;
+    int64_t sc_cols = max_tok, sc_ld = 0;
+    if (scores) {
+        if (scores->rank == 2) {
+            if (scores->shape[0] < M || scores->shape[1] < 1 ||
+                scores->stride[1] != 1 || scores->stride[0] < scores->shape[1])
+                return RAD_E_SHAPE;
+            sc_cols = scores->shape[1];
+            sc_ld   = scores->stride[0];
+        } else if (scores->rank == 1) {
+            if (max_tok < 1 || scores->stride[0] != 1 || scores->shape[0] < M * max_tok)
+                return RAD_E_SHAPE;
+            sc_cols = max_tok;
+            sc_ld   = max_tok;
+        } else {
+            return RAD_E_SHAPE;
+        }
+    }
 
     struct Cand {
         uint32_t key;
@@ -302,7 +414,7 @@ int ref_dsa_token_select(const RadArgs* a, RadStream) {
 
         const int64_t win_lo  = std::max<int64_t>(0, p - win + 1);
         const int64_t win_hi  = std::min<int64_t>(p + 1, max_tok);
-        const int64_t s_cols  = scores ? std::min<int64_t>(scores->shape[1], max_tok) : max_tok;
+        const int64_t s_cols  = scores ? std::min<int64_t>(sc_cols, max_tok) : max_tok;
         const int64_t rem_end = std::min<int64_t>(win_lo, s_cols);
 
         auto slot_of = [&](int64_t t) -> int32_t {
@@ -314,7 +426,7 @@ int ref_dsa_token_select(const RadArgs* a, RadStream) {
         std::vector<Cand> live;
         if (rem_end > 0) {
             live.reserve((size_t)rem_end);
-            const float* srow = scores ? (const float*)scores->data + m * scores->stride[0] : nullptr;
+            const float* srow = scores ? (const float*)scores->data + m * sc_ld : nullptr;
             for (int64_t t = 0; t < rem_end; ++t) {
                 const int32_t sl = slot_of(t);
                 const float   v  = srow ? srow[t] : 0.0f;

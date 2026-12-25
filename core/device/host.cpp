@@ -422,6 +422,23 @@ int h_enable_peer(int self, int peer) {
     return RAD_OK;   /* one address space; nothing to enable */
 }
 
+/* Every allocation here is host memory, and large ones are written whole soon after: on a host
+ * whose transparent huge pages are madvise-only (Ubuntu's default) each 4 KiB page is a fault of
+ * its own, ~2.5 us on a Threadripper 3960X, and device_test's paging cases spent 26 s of system
+ * time in 10.4M of them. Asking for huge pages over the 2 MiB-aligned interior makes that one
+ * fault per 2 MiB. Advice only: refused or ignored, nothing changes but the speed. */
+inline void advise_huge(void* addr, int64_t bytes) {
+#ifdef MADV_HUGEPAGE
+    constexpr uintptr_t kHuge = (uintptr_t)2 << 20;
+    const uintptr_t lo = ((uintptr_t)addr + kHuge - 1) & ~(kHuge - 1);
+    const uintptr_t hi = ((uintptr_t)addr + (uintptr_t)bytes) & ~(kHuge - 1);
+    if (hi > lo) (void)::madvise((void*)lo, (size_t)(hi - lo), MADV_HUGEPAGE);
+#else
+    (void)addr; (void)bytes;
+#endif
+}
+
+
 void* h_alloc(int64_t bytes, int kind) {
     if (bytes <= 0) {
         device_set_error("rad_dev_alloc(%lld): size must be positive", (long long)bytes);
@@ -440,6 +457,7 @@ void* h_alloc(int64_t bytes, int kind) {
                          (long long)bytes, kind);
         return nullptr;
     }
+    advise_huge(p, bytes);
     int dev = t_device;
     alloc_note(p, bytes, kind, dev);
     if (kind == RAD_MEM_DEVICE) g_used[dev].fetch_add(bytes, std::memory_order_relaxed);
@@ -942,6 +960,7 @@ int h_vmem_commit(void* addr, int64_t bytes) {
         device_set_error("vmem_commit(%p, %lld): mmap failed", addr, (long long)bytes);
         return RAD_E_NOMEM;
     }
+    advise_huge(addr, bytes);
     const uintptr_t lo = (uintptr_t)addr;
     (void)hostkind_remove(lo, lo + (uintptr_t)bytes);
     g_used[vmem_device_of(addr)].fetch_add(bytes, std::memory_order_relaxed);
@@ -980,6 +999,7 @@ int h_vmem_commit_host(void* addr, int64_t bytes) {
         device_set_error("vmem_commit_host(%p, %lld): mmap failed", addr, (long long)bytes);
         return RAD_E_NOMEM;
     }
+    advise_huge(addr, bytes);
     const uintptr_t lo = (uintptr_t)addr;
     hostkind_insert(lo, lo + (uintptr_t)bytes);
     return RAD_OK;

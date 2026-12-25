@@ -16,6 +16,7 @@
 // Each bit is defined where it is used (r4d_attn_prefill_h256_gqa6.hip,
 // r4d_attn_decode_h256_gqa6.hip) and can be turned off on its own after a geometry change.
 #include "r4d.h"
+#include "r4d_attn_gqa3.h"
 #include "r4d_attn_args.h"
 #include "r4d_common.h"
 #include <cmath>
@@ -289,6 +290,7 @@ static int64_t decode_scratch_bytes_of(const R4DArgs* r, int which) {
     if (which == 3) return (int64_t)r4d_attn_decode_h128_gqa2w_scratch_bytes(r);
     if (which == 4) return (int64_t)r4d_attn_decode_h128_gqa8w_scratch_bytes(r);
     if (which == 5) return (int64_t)r4d_attn_decode_h128_gqa4w_scratch_bytes(r);
+    if (which == 6) return (int64_t)r4d_attn_decode_h128_gqa3_scratch_bytes(r);
     return (int64_t)r4d_attn_decode_h256_gqa6_scratch_bytes(r);
 }
 
@@ -446,6 +448,26 @@ extern "C" int r4d_rad_attn_decode_h128_gqa4w_bf16(const RadArgs* a, RadStream s
     int rc = decode_common(a, &r, 128, 5);
     if (rc != RAD_OK) return rc;
     return r4d_attn_decode_h128_gqa4w_bf16kv(&r, (hipStream_t)s);
+}
+
+/* Head_dim 128, gqa 3 (window >= 0) decode; its prefill entry points are in r4d_attn_paged_h128_gqa3.hip. */
+extern "C" int64_t r4d_rad_attn_decode_h128_gqa3_scratch(const RadArgs* a) {
+    return decode_scratch(a, 128, 6);
+}
+extern "C" int64_t r4d_rad_attn_decode_h128_gqa3_i8_scratch(const RadArgs* a) {
+    return decode_scratch(a, 128, 6, 260);
+}
+extern "C" int r4d_rad_attn_decode_h128_gqa3_i8(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = decode_common(a, &r, 128, 6, 260);
+    if (rc != RAD_OK) return rc;
+    return r4d_attn_decode_h128_gqa3_i8kv(&r, (hipStream_t)s);
+}
+extern "C" int r4d_rad_attn_decode_h128_gqa3_bf16(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = decode_common(a, &r, 128, 6);
+    if (rc != RAD_OK) return rc;
+    return r4d_attn_decode_h128_gqa3_bf16kv(&r, (hipStream_t)s);
 }
 
 /* ...under attn_paged_qrow_tree: the same, with the tree verify's mask from `spec_parent`. */

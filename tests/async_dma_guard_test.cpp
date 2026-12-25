@@ -161,9 +161,10 @@ TEST(concurrent_streams_async_copies_and_event_waits_are_race_free) {
     CHECK_EQ(failures.load(), 0);
 }
 
-/* 4. Audit 51 / a93c1ef3: TpStepLock + TpCardPause concurrency contract under TSan.
- *    - Multiple TP=1 workers on card 0 may overlap inside shared TpStepLock({0}, true).
- *    - While a remapper holds TpCardPause({0}), ZERO workers may be active inside TpStepLock!
+/* 4. Audit 51 / a93c1ef3 / Bug #6: TpStepLock + TpCardPause concurrency contract under TSan.
+ *    - Per-card TpStepLock is exclusive for both TP=1 and TP>=2 so co-resident GPU queues never
+ *      overlap on the same card (preventing gfx1201 MES CWSR preemption hazards).
+ *    - While a remapper holds TpCardPause, ZERO workers may be active inside TpStepLock!
  *    - Overlapping multi-card TpStepLock({0, 1}) and TpCardPause({1, 0}) must never deadlock. */
 TEST(tp_step_lock_and_card_pause_exclude_vmem_remaps_under_concurrency) {
     TpGateActive g0({ 0 });
@@ -179,7 +180,8 @@ TEST(tp_step_lock_and_card_pause_exclude_vmem_remaps_under_concurrency) {
         workers.emplace_back([&] {
             for (int it = 0; it < 200 && !stop.load(std::memory_order_relaxed); ++it) {
                 TpStepLock lk({ 0 }, /*acquire=*/true);
-                active_on_0.fetch_add(1, std::memory_order_acq_rel);
+                if (active_on_0.fetch_add(1, std::memory_order_acq_rel) != 0)
+                    violations.fetch_add(1, std::memory_order_relaxed);
                 std::this_thread::yield();
                 active_on_0.fetch_sub(1, std::memory_order_acq_rel);
             }
@@ -189,7 +191,8 @@ TEST(tp_step_lock_and_card_pause_exclude_vmem_remaps_under_concurrency) {
     workers.emplace_back([&] {
         for (int it = 0; it < 150 && !stop.load(std::memory_order_relaxed); ++it) {
             TpStepLock lk({ 0, 1 }, /*acquire=*/true);
-            active_on_0.fetch_add(1, std::memory_order_acq_rel);
+            if (active_on_0.fetch_add(1, std::memory_order_acq_rel) != 0)
+                violations.fetch_add(1, std::memory_order_relaxed);
             std::this_thread::yield();
             active_on_0.fetch_sub(1, std::memory_order_acq_rel);
         }
@@ -210,6 +213,83 @@ TEST(tp_step_lock_and_card_pause_exclude_vmem_remaps_under_concurrency) {
     stop.store(true, std::memory_order_relaxed);
     for (auto& w : workers) w.join();
     CHECK_EQ(violations.load(), 0);
+}
+
+/* 5. CardGate FIFO fairness: a continuous TP=2 step loop must not starve a TP=1 waiter on a
+ *    shared card, and tp_gate_contended() must report waiting engines promptly. */
+TEST(tp_step_lock_does_not_starve_tp1_readers) {
+    TpGateActive g0({ 0 });
+    TpGateActive g1({ 0, 1 });
+
+    std::atomic<bool> stop{ false };
+    std::atomic<bool> saw_contended{ false };
+    std::atomic<int>  tp1_turns{ 0 };
+    std::atomic<int>  tp2_turns{ 0 };
+
+    std::thread tp2([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            TpStepLock lk({ 0, 1 }, /*acquire=*/true);
+            tp2_turns.fetch_add(1, std::memory_order_relaxed);
+            if (tp_gate_contended({ 0, 1 }))
+                saw_contended.store(true, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    });
+
+    /* Wait until TP=2 has started stepping, then run 30 TP=1 turns against it. */
+    while (tp2_turns.load(std::memory_order_relaxed) < 2) std::this_thread::yield();
+
+    std::thread tp1([&] {
+        for (int i = 0; i < 30; ++i) {
+            TpStepLock lk({ 0 }, /*acquire=*/true);
+            tp1_turns.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    });
+
+    tp1.join();
+    stop.store(true, std::memory_order_relaxed);
+    tp2.join();
+    CHECK_EQ(tp1_turns.load(), 30);
+    CHECK(saw_contended.load());
+}
+
+/* 6. CardGate FIFO fairness between two TP=1 engines on the same card: a continuous TP=1 loop
+ *    must report tp_gate_contended({0}) when a peer TP=1 waits and never starve it. */
+TEST(tp_step_lock_fair_between_two_tp1_engines) {
+    TpGateActive g0({ 0 });
+    TpGateActive g1({ 0 });
+
+    std::atomic<bool> stop{ false };
+    std::atomic<bool> saw_contended{ false };
+    std::atomic<int>  a_turns{ 0 };
+    std::atomic<int>  b_turns{ 0 };
+
+    std::thread eng_a([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            TpStepLock lk({ 0 }, /*acquire=*/true);
+            a_turns.fetch_add(1, std::memory_order_relaxed);
+            if (tp_gate_contended({ 0 }))
+                saw_contended.store(true, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    });
+
+    while (a_turns.load(std::memory_order_relaxed) < 2) std::this_thread::yield();
+
+    std::thread eng_b([&] {
+        for (int i = 0; i < 30; ++i) {
+            TpStepLock lk({ 0 }, /*acquire=*/true);
+            b_turns.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    });
+
+    eng_b.join();
+    stop.store(true, std::memory_order_relaxed);
+    eng_a.join();
+    CHECK_EQ(b_turns.load(), 30);
+    CHECK(saw_contended.load());
 }
 
 RAD_TEST_MAIN()

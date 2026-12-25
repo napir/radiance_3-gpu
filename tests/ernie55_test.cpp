@@ -5,6 +5,7 @@
 #include "plugin_loader.h"
 
 #include "../arch/ernie55/ernie55.cpp"
+#include <rad_expert_split.h>
 
 #include <map>
 #include <set>
@@ -95,7 +96,8 @@ TEST(ernie55_declares_43_layers_iq8r_trunk_mxfp4_experts_replicated_kv_and_head_
         CHECK_EQ(count_op(b, "mla_attn_sparse"), world == 3 ? 12 : 6);
         CHECK_EQ(count_op(b, "dsa_token_score"), 6);
         CHECK_EQ(count_op(b, "dsa_token_select"), 6);
-        CHECK_EQ(count_op(b, "situ_mul"), 42); /* 42 routed MXFP4 (dense + 42 shared fused) */
+        CHECK_EQ(count_op(b, "situ_mul"), 0); /* dense + 42 shared + 42 routed MXFP4 all fused */
+        CHECK_EQ(count_op(b, "gated_quant_fp8"), 42);
         CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 43);
         CHECK_EQ(count_op(b, "router_ernie_topk"), 42);
         CHECK_EQ(count_op(b, "multimax"), 1);
@@ -136,9 +138,10 @@ TEST(ernie55_declares_43_layers_iq8r_trunk_mxfp4_experts_replicated_kv_and_head_
                      count_op(b, "gate_had_quant_i8g"),
                  80 + want_ghq);
         CHECK_EQ(count_op(b, "gate_had_quant_i8g"), want_ghq);
-        CHECK_EQ(count_op(b, "quant_act_fp8"), 84);
+        CHECK_EQ(count_op(b, "quant_act_fp8"), 42);
+        CHECK_EQ(count_op(b, "gated_quant_fp8"), 42);
         for (const RecOp& o : b.ops) {
-            if (o.op == "quant_act_fp8") {
+            if (o.op == "quant_act_fp8" || o.op == "gated_quant_fp8") {
                 CHECK_EQ(pint(&o, "group"), 32);
                 CHECK_EQ(pint(&o, "ue8m0"), 1);
             }
@@ -248,7 +251,7 @@ TEST(ernie55_declares_and_runs_block_fp8_trunk) {
                     } else if (dt == "i8a8h") {
                         ++n_i8a8h;
                     }
-                } else if (o.op == "quant_act_fp8") {
+                } else if (o.op == "quant_act_fp8" || o.op == "gated_quant_fp8") {
                     CHECK_EQ(pint(&o, "ue8m0"), 1);
                     const int64_t grp = pint(&o, "group");
                     if (grp == 128) ++n_q128;
@@ -478,6 +481,61 @@ TEST(ernie55_expert_split_splits_tp3_and_rejects_invalid_lists) {
         CHECK_EQ(stderr_of_rc([&] { return ernie55::declare(&b, mk.meta(), &ctx); }),
                  RAD_E_INVAL);
     }
+}
+
+/* The per-rank limits are a named contract, not numbers hard-coded in the core: an architecture
+ * whose grouped GEMM differs passes its own RadExpertLimits, and the check follows it. */
+TEST(the_expert_split_kernels_limits_are_a_contract_not_hard_coded) {
+    /* The default contract is the grouped GEMM's: rank 0's 8 experts are below top_k 10. */
+    CHECK(!rad_expert_split_kernel_refusal(32, 2, 10, 2, "8,24").empty());
+    /* Without the top_k rule but with a cap of 100, both ranks are accepted. */
+    RadExpertLimits loose{};
+    loose.most = 100;
+    loose.needs_topk = false;
+    CHECK(rad_expert_split_kernel_refusal(32, 2, 10, 2, "8,24", loose).empty());
+    /* A narrower cap refuses the same list, naming the 24-expert rank and the cap. */
+    RadExpertLimits narrow{};
+    narrow.most = 8;
+    narrow.needs_topk = false;
+    const std::string why = rad_expert_split_kernel_refusal(32, 2, 10, 2, "8,24", narrow);
+    CHECK(why.find("rank 1") != std::string::npos);
+    CHECK(why.find("at most 8 experts") != std::string::npos);
+}
+
+/* A per-rank expert count no routed-expert kernel accepts is refused at startup, naming the rank,
+ * its count and the rule -- not on the first request. ERNIE-5.5 MXFP4 routes each token to 10
+ * experts; 506,6 gave rank 1 six, and moe_gemm_mxfp4a8 (libr4d, libhalo) refuses `top > ne`, which
+ * failed the step and left the other rank in the 2-rank all-reduce until the watchdog exited.
+ * 496,16, with every rank at or above top_k, ran. */
+TEST(an_expert_split_below_top_k_is_refused_naming_the_rank_and_the_rule) {
+    /* The list that failed: rank 1 gets 6 experts against a top_k of 10. */
+    const std::string why = rad_expert_split_kernel_refusal(512, 2, 10, 2, "506,6");
+    CHECK(why.find("rank 1") != std::string::npos);
+    CHECK(why.find("'506,6'") != std::string::npos);
+    CHECK(why.find("6 routed experts") != std::string::npos);
+    CHECK(why.find("top_k") != std::string::npos);
+    /* The list that ran: every rank holds at least top_k experts. */
+    CHECK(rad_expert_split_kernel_refusal(512, 2, 10, 2, "496,16").empty());
+    /* Exactly top_k is the floor's edge: accepted. */
+    CHECK(rad_expert_split_kernel_refusal(512, 2, 10, 2, "502,10").empty());
+    /* The refusing rank is named when it is not the first. */
+    const std::string late = rad_expert_split_kernel_refusal(512, 3, 16, 2, "16,486,10");
+    CHECK(late.find("rank 2") != std::string::npos);
+    CHECK(late.find("10 routed experts") != std::string::npos);
+    /* The kernels' other limit: no rank above 512 experts (an even count, so the parity rule
+     * does not reject it first). */
+    const std::string over = rad_expert_split_kernel_refusal(1024, 2, 8, 2, "514,510");
+    CHECK(over.find("rank 0") != std::string::npos);
+    CHECK(over.find("514 routed experts") != std::string::npos);
+    CHECK(over.find("512") != std::string::npos);
+    /* The hint matches the rule: a count over the limit is told the most, not the least. */
+    CHECK(over.find("at most 512 experts") != std::string::npos);
+    CHECK(over.find("at least") == std::string::npos);
+    /* No list is the even split, which is the block's own division to get right. */
+    CHECK(rad_expert_split_kernel_refusal(512, 2, 10, 2, nullptr).empty());
+    CHECK(rad_expert_split_kernel_refusal(512, 2, 10, 2, "").empty());
+    /* A list that does not parse is the block's refusal, with its own message: not repeated. */
+    CHECK(rad_expert_split_kernel_refusal(512, 2, 10, 2, "217,219,76").empty());
 }
 
 /* With --expert-profile at TP3 (rank 2 attention-free), each layer's hottest experts go to rank 2

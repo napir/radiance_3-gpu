@@ -1996,6 +1996,8 @@ extern "C" int r2d_rad_quant_fp8_pow2(const RadArgs* a, RadStream stream) {
 
 extern "C" int r2d_rad_dsa_index_store(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 4) return R2D_NO(RAD_E_INVAL);
+    if (r2d_opt(a, 4) || r2d_opt(a, 5) || r2d_opt(a, 6) || r2d_opt(a, 7))
+        return R2D_NO(RAD_E_UNSUPPORTED);
     const RadTensor &k = a->t[0], &ks = a->t[1], &sm = a->t[2], &cache = a->t[3];
     if (k.dtype != RAD_F8E4M3 || ks.dtype != RAD_F32 ||
         sm.dtype != RAD_I32 || cache.dtype != RAD_U8)

@@ -229,6 +229,17 @@ int chat_format_check(const ChatFormat& f, std::string* why) {
 
     if (f.section_open.empty() != f.section_close.empty())
         return no("section_open and section_close must be set together");
+    if (!f.call_channel_open.empty() || !f.call_channel_close.empty()) {
+        if (f.call_channel_open.empty() || f.call_channel_close.empty())
+            return no("call_channel_open and call_channel_close must be set together");
+        if (f.section_open.empty())
+            return no("call channels need a call section (section_open)");
+        if (f.content_open.empty() || f.reasoning_close.size() <= f.content_open.size() ||
+            f.reasoning_close.compare(f.reasoning_close.size() - f.content_open.size(),
+                                      f.content_open.size(), f.content_open) != 0)
+            return no("call channels need a reasoning_close that ends in content_open (the "
+                      "boundary between messages is what precedes it)");
+    }
     if (!f.section_open.empty()) {
         const std::string so = trim_ws(f.section_open), sc = trim_ws(f.section_close);
         if (so.empty() || sc.empty()) return no("section_open/section_close may not be whitespace");
@@ -428,6 +439,8 @@ int chat_format_from_abi(const RadChatFormat* in, ChatFormat* out, std::string* 
     f.object_args_key     = s(c.object_args_key);
     f.message_open        = s(c.message_open);
     f.content_close       = s(c.content_close);
+    f.call_channel_open   = s(c.call_channel_open);
+    f.call_channel_close  = s(c.call_channel_close);
     *out = std::move(f);
     return RAD_OK;
 }
@@ -553,6 +566,9 @@ std::string chat_format_describe(const ChatFormat& f) {
     if (!f.message_open.empty()) s += "; messages open with " + show(f.message_open);
     if (f.has_tools() && !f.section_open.empty())
         s += "; section " + show(f.section_open) + ".." + show(f.section_close);
+    if (f.has_tools() && !f.call_channel_open.empty())
+        s += "; each call its own message " + show(f.call_channel_open) + "NAME" +
+             show(f.call_channel_close);
     if (f.has_tools() && f.object_args()) {
         s += "; calls " + show(f.call_open) + show(f.name_prefix) + "NAME" + show(f.name_suffix) +
              " {OBJECT";
@@ -574,7 +590,7 @@ std::string chat_format_describe(const ChatFormat& f) {
             s += "; grammar on";
             for (const std::string& t : f.triggers) s += " " + show(t);
         } else {
-            s += "; no grammar";
+            s += "; no grammar triggers (a required or named tool_choice still constrains the reply)";
         }
     } else {
         s += "; no tool calls";
@@ -980,7 +996,12 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
         out->lazy = false;
         return RAD_OK;
     }
-    if (!has_rf && !(has_tools && !f.triggers.empty())) return RAD_OK;
+    /* Unconstrained: no response format, no call required, and no trigger to arm a lazy call
+     * grammar. A format without triggers (a plugin that runs unconstrained, or a template whose
+     * calls open with a bare name) still gets the whole-reply grammar when tool_choice requires a
+     * call or names a tool: that grammar is active from the first token, so nothing has to find a
+     * trigger in the model's text, and without it the choice is silently ignored. */
+    if (!has_rf && !req.require_call && !(has_tools && !f.triggers.empty())) return RAD_OK;
 
     const std::string opener = f.call_open.empty() ? f.name_prefix : f.call_open;
     std::vector<std::string> breaks;
@@ -1036,16 +1057,27 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             /* A text value: to its suffix, or, where values sit on lines of their own (Qwen's
              * format) and the request takes several calls, over any suffix too (value-text,
              * below). With one call allowed, a value that could run on over its suffix could
-             * also take in a second call as text, which that grammar exists to refuse. */
-            const bool widen = f.value_newlines && req.parallel_tool_calls;
+             * also take in a second call as text, which that grammar exists to refuse. A forced
+             * call (required, or a named function) is the same: a value read on over its
+             * suffix could take in a call to another tool, prose, or the answer's channel,
+             * and end at a later call's closer, so the grammar would admit what it exists to
+             * refuse and the parser would read it back as such. */
+            /* A named function is one call, as the harmony grammar above makes every forced
+             * call: the client asked for that call, and a model steered off the tool it meant
+             * to call otherwise repeats the named one (Muse Glimmer, named get_time and asked
+             * for the weather, called it for up to a dozen made-up time zones). */
+            const bool parallel = req.parallel_tool_calls && req.only_tool.empty();
+            const bool widen = f.value_newlines && parallel && !req.require_call;
             const std::string value_text = widen ? "value-text" : "until-suffix";
             std::vector<G> choices;
+            std::vector<std::string> names;   /* the tools a call may name, in order */
             uint8_t json_rules = COMMON_SCHEMA_TYPE_NONE;
             for (const auto& tool : tools) {
                 if (!chat_function_tool(tool)) continue;
                 const auto& fn = tool.at("function");
                 const std::string name = fn.at("name");
                 if (!req.only_tool.empty() && name != req.only_tool) continue;
+                names.push_back(name);
                 if (f.object_args()) {
                     /* The name, then the object; the object's own closing brace may be all
                      * that ends the call. */
@@ -1193,7 +1225,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             G calls;
             if (!f.call_open.empty()) {
                 G wrapped = seq({ lit(f.call_open), space(), choice, space(), lit(f.call_close) });
-                calls = req.parallel_tool_calls
+                calls = parallel
                             ? seq({ wrapped, rep(seq({ space(), wrapped }), 0, -1), space() })
                             : seq({ wrapped, space() });
             } else {
@@ -1202,17 +1234,52 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 G next = f.section_open.empty()
                              ? seq({ space(), opt(wrap(leaf(until_pattern({ opener })))), choice })
                              : seq({ space(), choice });
-                calls = req.parallel_tool_calls
+                calls = parallel
                             ? seq({ choice, rep(next, 0, -1), space() })
                             : seq({ choice, space() });
             }
             if (!f.section_open.empty())
                 calls = seq({ lit(f.section_open), space(), calls, space(), lit(f.section_close) });
+            /* Calls that are messages of their own, in a reply that must call: the reply runs on
+             * a declared tool's channel from its first message on. Reasoning, if it reasons, runs
+             * to the boundary between messages (it cannot close into the answer's channel, where
+             * a section is text, or open commentary); then a tool's header and its section, and
+             * for parallel calls more of the same, one message each. */
+            const bool channels = req.require_call && !f.call_channel_open.empty();
+            std::string boundary;
+            if (channels) {
+                boundary = f.reasoning_close.substr(0, f.reasoning_close.size() -
+                                                           f.content_open.size());
+                std::vector<G> heads;
+                for (const std::string& n : names)
+                    heads.push_back(lit(f.call_channel_open + n + f.call_channel_close));
+                const G head = alt(heads);
+                const G section = calls;
+                calls = parallel
+                            ? seq({ head, space(), section,
+                                    rep(seq({ space(), lit(boundary), head, space(), section }),
+                                        0, -1) })
+                            : seq({ head, space(), section });
+            }
             b.add_rule("tool-call", render(calls));
             if (req.require_call) {
                 /* Nothing after the calls: a complete grammar admits only the end of the turn,
                  * so the reply stops at the last call's closer. */
-                std::vector<G> root = whole_reply();
+                std::vector<G> root;
+                if (channels) {
+                    std::string gp = req.generation_prompt;
+                    if (f.has_reasoning() && !f.reasoning_open.empty()) {
+                        const size_t at = gp.find(f.reasoning_open);
+                        if (at != std::string::npos) gp = gp.substr(0, at);
+                    }
+                    root = { gp.empty() ? eps() : lit(gp), space() };
+                    if (f.has_reasoning() && req.extract_reasoning && !f.reasoning_open.empty())
+                        root.push_back(opt(seq({ optspace(f.reasoning_open),
+                                                 wrap(leaf(until_pattern({ boundary }))),
+                                                 lit(boundary) })));
+                } else {
+                    root = whole_reply();
+                }
                 root.push_back(rule_ref("tool-call"));
                 b.add_rule("root", render(seq(std::move(root))));
             } else {

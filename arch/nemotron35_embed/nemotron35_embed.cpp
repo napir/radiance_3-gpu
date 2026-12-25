@@ -12,6 +12,7 @@
 #include <arch/rad_arch.h>
 #include "pixtral.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -19,6 +20,10 @@
 
 namespace nemotron35_embed {
 using namespace rad::arch;
+/* Run the FFN over a step's rows in chunks of at most this many tokens. Sizing gate_up (2 * n_ff)
+ * and ff (n_ff) by the chunk rather than max_tok keeps long-context / large-batch activation VRAM
+ * bounded. A step at or under the chunk runs as one piece; ffn-chunk=0 runs the whole step. */
+constexpr int64_t kFfnChunk = 8192;
 
 struct Layer {
     rad_weight norm = 0, qkv = 0, out = 0, ff_norm = 0, gate_up = 0, down = 0;
@@ -31,6 +36,7 @@ struct Model {
     Geom g{};
     Names nm{""}, source{""};
     rad_buf x = 0, h = 0, qkv = 0, attn = 0, o = 0, gu = 0, ff = 0, mean = 0, pooled = 0;
+    int64_t ffn_rows = 0; /* rows of gu and ff: ffn-chunk (0: max_tok), at most max_tok */
     rad_weight tok = 0, norm = 0, score = 0;
     rad_op embed = 0, inject = 0, final_norm = 0, final_gain = 0, pool = 0, cast = 0, head = 0;
     std::vector<Layer> layers;
@@ -139,13 +145,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (g.n_head_kv <= 0 || g.n_head % g.n_head_kv || g.head_dim % 2) return RAD_E_INVAL;
     RAD_ARCH_TRY(read_rope(g, meta));
     const int64_t T = g.max_tok, E = g.n_embd, Q = g.q_dim(), K = g.kv_dim(), F = g.n_ff;
+    const int64_t chunk = rad_param_geti(meta->options, meta->n_options, "ffn-chunk", kFfnChunk);
+    if (chunk < 0) {
+        std::fprintf(stderr,
+                     "radiance: nemotron35_embed: ffn-chunk is %lld; it takes 0 (the whole "
+                     "step) or a token count\n",
+                     (long long)chunk);
+        return RAD_E_INVAL;
+    }
+    const int64_t C = m.ffn_rows = chunk ? std::min(T, chunk) : T;
     m.x = decl_b(b, nm.f("x"), RAD_BF16, {T, E});
     m.h = decl_b(b, nm.f("h"), RAD_BF16, {T, E});
     m.qkv = decl_b(b, nm.f("qkv"), RAD_BF16, {T, Q + 2 * K});
     m.attn = decl_b(b, nm.f("attn"), RAD_BF16, {T, Q});
     m.o = decl_b(b, nm.f("o"), RAD_BF16, {T, E});
-    m.gu = decl_b(b, nm.f("gate_up"), RAD_BF16, {T, 2 * F});
-    m.ff = decl_b(b, nm.f("ff"), RAD_BF16, {T, F});
+    m.gu = decl_b(b, nm.f("gate_up"), RAD_BF16, {C, 2 * F});
+    m.ff = decl_b(b, nm.f("ff"), RAD_BF16, {C, F});
     m.mean = decl_b(b, nm.f("mean"), RAD_BF16, {g.max_seqs, E});
     m.pooled = decl_b(b, nm.f("pooled"), RAD_F32, {g.max_seqs, m.rerank ? 1 : E}, RAD_BUF_PERSIST);
     RAD_ARCH_TRY(rad_declare_pooled(b, m.pooled));
@@ -154,10 +169,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (map_copy(b, dest, src) < 0) return rad_weight(0);
         return decl_w(b, dest, RAD_BF16, shape, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, group);
     };
-    auto gemm = [&](int64_t N, int64_t kk, rad_weight w) {
+    auto gemm = [&](int64_t N, int64_t kk, rad_weight w, int64_t rows = 0) {
         return RAD_OP(b, "gemm_nt",
-                      RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("N", N), RAD_INT("K", kk),
-                                 RAD_STR("dtype", "bf16")),
+                      RAD_PARAMS(RAD_RANGE("M", 1, rows > 0 ? rows : T), RAD_INT("N", N),
+                                 RAD_INT("K", kk), RAD_STR("dtype", "bf16")),
                       RAD_WEIGHTS(w));
     };
     auto rms = [&] {
@@ -238,7 +253,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                    RAD_NOWEIGHTS),
             {m.qkv}, {m.qkv});
         l.attn = rw(b,
-                    RAD_OP(b, "embed_attn",
+                    RAD_OP(b, "attn_dense",
                            RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", g.head_dim),
                                       RAD_INT("gqa", g.gqa()), RAD_INT("causal", 0),
                                       RAD_INT("max_seqlen", std::min(T, g.max_ctx)),
@@ -250,20 +265,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         l.add_attn = rw(b, add(), {m.x, m.o}, {m.x});
         l.pre_ff = rw(b, rms(), {m.x}, {m.h});
         l.ff_gain = rw(b, gain(l.ff_norm), {m.h}, {m.h});
-        l.gate = rw(b, gemm(2 * F, E, l.gate_up), {m.h}, {m.gu});
+        l.gate = rw(b, gemm(2 * F, E, l.gate_up, C), {m.h}, {m.gu});
         l.act =
             rw(b,
                RAD_OP(b, "silu",
-                      RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", F), RAD_STR("dtype", "bf16")),
+                      RAD_PARAMS(RAD_RANGE("M", 1, C), RAD_INT("n", F), RAD_STR("dtype", "bf16")),
                       RAD_NOWEIGHTS),
                {m.gu}, {m.gu});
         l.gate_mul =
             rw(b,
                RAD_OP(b, "mul",
-                      RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", F), RAD_STR("dtype", "bf16")),
+                      RAD_PARAMS(RAD_RANGE("M", 1, C), RAD_INT("n", F), RAD_STR("dtype", "bf16")),
                       RAD_NOWEIGHTS),
                {m.gu}, {m.ff});
-        l.ffn = rw(b, gemm(E, F, l.down), {m.ff}, {m.o});
+        l.ffn = rw(b, gemm(E, F, l.down, C), {m.ff}, {m.o});
         l.add_ff = rw(b, add(), {m.x, m.o}, {m.x});
     }
     m.final_norm = rw(b, rms(), {m.x}, {m.h});
@@ -379,11 +394,16 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE(c, l.add_attn, brows(m.x, T), brows(m.o, T), brows(m.x, T));
         RAD_ISSUE(c, l.pre_ff, brows(m.x, T), brows(m.h, T));
         RAD_ISSUE(c, l.ff_gain, brows(m.h, T), RAD_W(l.ff_norm), brows(m.h, T));
-        RAD_ISSUE(c, l.gate, brows(m.h, T), RAD_W(l.gate_up), brows(m.gu, T));
-        RAD_ISSUE(c, l.act, bcol(m.gu, 0, g.n_ff, T), bcol(m.gu, 0, g.n_ff, T));
-        RAD_ISSUE(c, l.gate_mul, bcol(m.gu, 0, g.n_ff, T), bcol(m.gu, g.n_ff, g.n_ff, T),
-                  brows(m.ff, T));
-        RAD_ISSUE(c, l.ffn, brows(m.ff, T), RAD_W(l.down), brows(m.o, T));
+        for (int64_t r0 = 0; r0 < T; r0 += m.ffn_rows) {
+            const int64_t n = std::min(m.ffn_rows, T - r0);
+            RAD_ISSUE_N(c, l.gate, n, brow_slice(m.h, r0, n, g.n_embd), RAD_W(l.gate_up),
+                        brows(m.gu, n));
+            RAD_ISSUE_N(c, l.act, n, bcol(m.gu, 0, g.n_ff, n), bcol(m.gu, 0, g.n_ff, n));
+            RAD_ISSUE_N(c, l.gate_mul, n, bcol(m.gu, 0, g.n_ff, n),
+                        bcol(m.gu, g.n_ff, g.n_ff, n), brows(m.ff, n));
+            RAD_ISSUE_N(c, l.ffn, n, brows(m.ff, n), RAD_W(l.down),
+                        brow_slice(m.o, r0, n, g.n_embd));
+        }
         RAD_ISSUE(c, l.add_ff, brows(m.x, T), brows(m.o, T), brows(m.x, T));
     }
     RAD_ISSUE(c, m.final_norm, brows(m.x, T), brows(m.h, T));
@@ -399,6 +419,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
 #ifndef RAD_ARCH_NO_EXPORTS
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
+static const RadOptionSpec kOptions[] = {
+    { "ffn-chunk", RAD_OPT_INT, "8192", nullptr, 0,
+      "tokens the FFN runs at a time within a step; its buffers are sized by it, 0 = the whole step" },
+};
+extern "C" int rad_plugin_option_count(void) { return 1; }
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return i == 0 ? &kOptions[0] : nullptr;
+}
 RAD_ARCH_PLUGIN(nemotron35_embed, "mistral3", "", "0.5.0",
                 "Nemotron-3.5-Embed/Rerank: experimental BF16 text/image retrieval, TP1")
 RAD_ARCH_PROBE(nemotron35_embed)

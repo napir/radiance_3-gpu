@@ -1,0 +1,7 @@
+# Relic-Y2K dense IQ8R-V4. Keep token embeddings and norms unquantized.
+# CALIB points at the model's RADGRAM2 files in the source activation domain.
+blk.*.attn_qkv.weight    gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_output.weight gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_gate_up.weight gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_down.weight    gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
+output.weight            gptq codes=i8 group=128 scale=bf16 clamp=sym rule=search damp=0.01 calib=$CALIB

@@ -1521,6 +1521,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.ref_max_samples = kMaxRefSamples;
         d.ref_max = kMaxRefs;
         RAD_ARCH_TRY(rad_declare_audio_generator(b, &d));
+        RAD_ARCH_TRY(rad_audio_kind(b, RAD_AUDIO_SPEECH));
     }
     rad_note(b, "rank %d/%d: drama-3 -- backbone %lld layers (%lld heads, %lld KV a rank; %lld "
                 "experts of %lld a rank, %lld a token), tower %d layers at KV layers %lld..%lld "

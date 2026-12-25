@@ -946,8 +946,85 @@ struct Grammar {
  * with its self-references marked, so identical repetitions merge. Larger cycles are left
  * distinct (rare in generated grammars, and correct unmerged). Returns each rule's canonical id;
  * merged rules share one, and no id is a rule index. */
+/* Minimum number of code points any match of each rule consumes, capped at `cap` (0 for nullable
+ * rules, `cap` for rules that match nothing). Conservative for token elements (0). */
+static std::vector<uint32_t> min_cps_rules(const GbnfRuleSet& R, uint32_t cap, OpWork& work) {
+    const size_t NR = R.n_rules(), NE = R.elems.size();
+    std::vector<uint32_t> min_c(NR, cap);
+    std::vector<uint32_t> alt_owner;
+    std::vector<uint32_t> alt_start, alt_end;
+    std::vector<std::vector<uint32_t>> waiting(NR);
+    std::vector<uint32_t> todo;
+    std::vector<char> in_todo(NR, 0);
+
+    auto eval_alt = [&](uint32_t a, uint32_t b) -> uint32_t {
+        uint32_t sum = 0;
+        for (uint32_t i = a; i < b;) {
+            const GbnfElement& el = R.elems[i];
+            if (is_char_elem(&el)) {
+                if (sum < cap) ++sum;
+                ++i;
+                while (i < b && (R.elems[i].type == GRE_CHAR_ALT ||
+                                 R.elems[i].type == GRE_CHAR_RNG_UPPER))
+                    ++i;
+            } else if (el.type == GRE_RULE_REF) {
+                const uint32_t m = min_c[el.value];
+                if (m >= cap) return cap;
+                sum = (sum + m >= cap) ? cap : (sum + m);
+                ++i;
+            } else {
+                ++i;
+            }
+        }
+        return sum;
+    };
+
+    for (size_t r = 0; r < NR; ++r) {
+        uint32_t i = R.start[r];
+        for (;;) {
+            uint32_t j = i;
+            bool has_ref = false;
+            for (; !is_end_of_sequence(&R.elems[j]); ++j)
+                if (R.elems[j].type == GRE_RULE_REF) has_ref = true;
+            const uint32_t alt = (uint32_t)alt_owner.size();
+            alt_owner.push_back((uint32_t)r);
+            alt_start.push_back(i);
+            alt_end.push_back(j);
+            if (has_ref) {
+                for (uint32_t k = i; k < j; ++k)
+                    if (R.elems[k].type == GRE_RULE_REF) waiting[R.elems[k].value].push_back(alt);
+            } else {
+                const uint32_t m = eval_alt(i, j);
+                if (m < min_c[r]) {
+                    min_c[r] = m;
+                    if (!in_todo[r]) { in_todo[r] = 1; todo.push_back((uint32_t)r); }
+                }
+            }
+            if (R.elems[j].type == GRE_END) break;
+            i = j + 1;
+        }
+    }
+    while (!todo.empty()) {
+        const uint32_t x = todo.back();
+        todo.pop_back();
+        in_todo[x] = 0;
+        for (uint32_t alt : waiting[x]) {
+            const uint32_t r = alt_owner[alt];
+            const uint32_t m = eval_alt(alt_start[alt], alt_end[alt]);
+            if (m < min_c[r]) {
+                min_c[r] = m;
+                if (!in_todo[r]) { in_todo[r] = 1; todo.push_back(r); }
+            }
+        }
+        work.add(waiting[x].size() + 1);
+    }
+    work.add(NE * 2 + NR);
+    return min_c;
+}
+
 static std::vector<uint32_t> canonical_rules(const Grammar& G, const std::vector<char>& nullable,
-                                             uint32_t max_cps, OpWork& work) {
+                                             const std::vector<uint32_t>& min_c, uint32_t max_cps,
+                                             OpWork& work) {
     const GbnfRuleSet& R = G.R;
     const size_t NR = R.n_rules(), NE = R.elems.size();
     auto rule_end = [&](size_t r) { return r + 1 < NR ? R.start[r + 1] : (uint32_t)NE; };
@@ -1017,15 +1094,22 @@ static std::vector<uint32_t> canonical_rules(const Grammar& G, const std::vector
      * that is indistinguishable from `x*` and gets the star's canonical id. `depth` and `operand`
      * hold, per link, its remaining repetitions and the signature of what it repeats; a star
      * (self-referencing) is not a link. */
+    const uint32_t cap = max_cps + 1;
     std::vector<uint32_t>    depth(NR, 0);
     std::vector<std::string> operand(NR);
-    auto consumes = [&](uint32_t a, uint32_t e) {
+    auto min_span = [&](uint32_t a, uint32_t e) -> uint32_t {
+        uint32_t sum = 0;
         for (uint32_t i = a; i < e; i = G.next_unit(i)) {
             const GbnfElement& el = R.elems[i];
-            if (is_char_elem(&el)) return true;
-            if (el.type == GRE_RULE_REF && !nullable[el.value]) return true;
+            if (is_char_elem(&el)) {
+                if (sum < cap) ++sum;
+            } else if (el.type == GRE_RULE_REF) {
+                const uint32_t m = min_c[el.value];
+                const uint32_t step = (m == 0 && !nullable[el.value]) ? 1u : m;
+                sum = (sum + step >= cap) ? cap : (sum + step);
+            }
         }
-        return false;
+        return sum;
     };
     auto has_token_elem = [&](uint32_t a, uint32_t e) {
         for (uint32_t i = a; i < e; ++i)
@@ -1068,9 +1152,10 @@ static std::vector<uint32_t> canonical_rules(const Grammar& G, const std::vector
                 const GbnfElement& el = R.elems[i];
                 put(op, el, el.type == GRE_RULE_REF ? canon[el.value] : el.value);
             }
-            if (op_end > a && consumes(a, op_end) &&
-                (below == kNone || operand[below] == op)) {
-                depth[r]   = below == kNone ? 1 : depth[below] + 1;
+            const uint32_t op_min = op_end > a ? min_span(a, op_end) : 0u;
+            if (op_min > 0 && (below == kNone || operand[below] == op)) {
+                const uint32_t prev = below == kNone ? 0u : depth[below];
+                depth[r]   = (prev + op_min >= cap) ? cap : (prev + op_min);
                 operand[r] = op;
                 if (depth[r] > max_cps) {
                     std::string star = op;
@@ -1138,10 +1223,11 @@ static std::vector<char> nullable_rules(const GbnfRuleSet& R, OpWork& work) {
  * in a row, and an entry with more than `max_cps` of a code-point-consuming unit ahead of it
  * behaves, for every token, like one with one fewer, so it takes the next entry's class. */
 static void compute_classes(Grammar& G, MaskPlan& P, const std::vector<char>& nullable,
-                            uint32_t max_cps, OpWork& work) {
+                            const std::vector<uint32_t>& min_c, uint32_t max_cps, OpWork& work) {
     const GbnfRuleSet& R = G.R;
     const size_t NE = R.elems.size();
-    const std::vector<uint32_t> canon = canonical_rules(G, nullable, max_cps, work);
+    const uint32_t cap = max_cps + 1;
+    const std::vector<uint32_t> canon = canonical_rules(G, nullable, min_c, max_cps, work);
     P.cls.assign(NE, 0);
     G.rep.assign(1, 0);
     std::unordered_map<std::string, uint32_t> ids;
@@ -1168,9 +1254,13 @@ static void compute_classes(Grammar& G, MaskPlan& P, const std::vector<char>& nu
                     unit.append((const char*)&v, 4);
                 }
                 const GbnfElement& ue = R.elems[units[u]];
-                const bool consumes = is_char_elem(&ue) ||
-                                      (ue.type == GRE_RULE_REF && !nullable[ue.value]);
-                if (consumes && nextc != 0 && run[nextc] > max_cps && lead[nextc] == unit) {
+                const uint32_t umin = is_char_elem(&ue)
+                                          ? 1u
+                                          : (ue.type == GRE_RULE_REF
+                                                 ? (min_c[ue.value] > 0 ? min_c[ue.value]
+                                                                        : (!nullable[ue.value] ? 1u : 0u))
+                                                 : 0u);
+                if (umin > 0 && nextc != 0 && run[nextc] > max_cps && lead[nextc] == unit) {
                     P.cls[units[u]] = nextc;
                     continue;
                 }
@@ -1180,8 +1270,9 @@ static void compute_classes(Grammar& G, MaskPlan& P, const std::vector<char>& nu
                 auto ins = ids.emplace(key, (uint32_t)G.rep.size());
                 if (ins.second) {
                     G.rep.push_back(units[u]);
-                    const uint32_t r = consumes && nextc != 0 && lead[nextc] == unit
-                                           ? run[nextc] + 1 : (consumes ? 1u : 0u);
+                    const uint32_t r = umin > 0 && nextc != 0 && lead[nextc] == unit
+                                           ? (run[nextc] + umin >= cap ? cap : run[nextc] + umin)
+                                           : (umin >= cap ? cap : umin);
                     lead.push_back(unit);
                     run.push_back(r);
                 }
@@ -1575,12 +1666,14 @@ int plan_build(const GbnfRuleSet& R, uint32_t root, const std::shared_ptr<const 
 
     OpWork work;
     work.limit = kMaxCompileWork;
+    work.compile = true;
 
     Grammar G(R, root);
     /* The longest token in code points: how far any mask can see into the grammar. */
     const uint32_t max_cps = X.trie.depth > 0 ? X.trie.depth - 1 : 0;
     const std::vector<char> nullable = nullable_rules(R, work);
-    compute_classes(G, P, nullable, max_cps, work);
+    const std::vector<uint32_t> min_c = min_cps_rules(R, max_cps + 1, work);
+    compute_classes(G, P, nullable, min_c, max_cps, work);
     analyse(G, P, work);
     st.classes = G.rep.size() - 1;
 

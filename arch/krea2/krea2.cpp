@@ -1026,6 +1026,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.rope_text_l = 0;
         d.cond_opts = RAD_GEN_COND_REBALANCE | RAD_GEN_COND_REBALANCE_PRESET;
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+        /* Turbo at its trained steps without guidance (0 is off here); the base around its 28 at
+         * 4.5. */
+        if (m.turbo) RAD_ARCH_TRY(rad_gen_recommend(b, 8, 8, 0.0, 0.0));
+        else RAD_ARCH_TRY(rad_gen_recommend(b, 20, 40, 3.5, 5.5));
     }
     rad_note(b, "rank %d/%d: Krea 2%s -- text encoder %d of %lld layers, text fusion %zu + %zu "
                 "blocks, DiT %lld blocks (%lld/%lld heads a rank, ff %lld), %s linears",

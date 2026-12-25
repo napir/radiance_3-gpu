@@ -2158,6 +2158,73 @@ std::vector<std::string> gguf_split(const VocabBuild& vb, const std::string& tex
 
 }  /* namespace */
 
+/* A SentencePiece GGUF (Mistral's, Llama 2's: tokenizer.ggml.model "llama") carries scores and no
+ * merges. The merges are derived from the scores as transformers derives a tokenizer.json (every
+ * split of a piece into two pieces, ranked by the piece's score), so BPE joins the adjacent pair
+ * whose union scores highest, SentencePiece's rule: "abc" is a|bc before ▁a, not ab|c. A character
+ * with no piece falls back to its bytes. add_space_prefix false (Gemma's) drops the leading U+2581. */
+TEST(a_sentencepiece_gguf_merges_by_its_scores) {
+    const std::string sp = "\xe2\x96\x81";
+    auto spm = [&](bool prefix_key, bool prefix) {
+        TokGguf t;
+        t.str("tokenizer.ggml.model", "llama");
+        t.strs("tokenizer.ggml.tokens", { "<unk>", "<s>", "</s>", sp, "a", "b", "c", "ab", "bc",
+                                          sp + "a", "abc", "<0x7A>" });
+        t.f32s("tokenizer.ggml.scores", { 0, 0, 0, -1, -2, -3, -4, -5, -0.5f, -6, -7, 0 });
+        t.i32s("tokenizer.ggml.token_type", { 2, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 6 });
+        t.u32("tokenizer.ggml.bos_token_id", 1);
+        t.u32("tokenizer.ggml.eos_token_id", 2);
+        t.u32("tokenizer.ggml.unknown_token_id", 0);
+        if (prefix_key)
+            t.kvs.push_back([prefix](GgufBytes& f) {
+                f.str("tokenizer.ggml.add_space_prefix"); f.pod<uint32_t>(GGUF_BOOL);
+                f.pod<uint8_t>(prefix ? 1 : 0);
+            });
+        return t;
+    };
+    VocabBuild vb;
+    (void)stderr_of([&] { CHECK_OK(spm(false, true).build(&vb)); });
+    /* By score, highest first; a piece's own splits by the ids of their halves. */
+    const std::vector<std::pair<uint32_t, uint32_t>> want = { { 5, 6 }, { 4, 5 }, { 3, 4 },
+                                                              { 4, 8 }, { 7, 6 } };
+    CHECK(vb.merges == want);
+    REQUIRE_EQ(vb.steps.size(), (size_t)3);
+    CHECK_EQ(vb.steps[0].iarg, (int64_t)2);
+    auto v = std::make_shared<Vocab>();
+    REQUIRE_OK(v->load(std::move(vb)));
+    Tokenizer t;
+    REQUIRE_OK(t.init(v));
+    std::vector<int32_t> ids;
+    CHECK_OK(t.encode("abc", ids, false, true));
+    CHECK(ids == std::vector<int32_t>({ 9, 8 }));        /* ▁a bc */
+    ids.clear();
+    CHECK_OK(t.encode("zab", ids, false, true));
+    CHECK(ids == std::vector<int32_t>({ 3, 11, 7 }));    /* ▁ <0x7A> ab */
+    ids.clear();
+    CHECK_OK(t.encode("bc ab", ids, false, true));
+    CHECK(ids == std::vector<int32_t>({ 3, 8, 3, 7 }));  /* ▁ bc ▁ ab */
+
+    /* add_space_prefix false: no U+2581 in front, in or out. */
+    VocabBuild nb;
+    (void)stderr_of([&] { CHECK_OK(spm(true, false).build(&nb)); });
+    REQUIRE_EQ(nb.steps.size(), (size_t)3);
+    CHECK_EQ(nb.steps[0].kind, (uint32_t)RAD_PRE_METASPACE);
+    CHECK_EQ(nb.steps[0].iarg, (int64_t)0);
+    CHECK_EQ(nb.steps[2].kind, (uint32_t)RAD_DEC_METASPACE);
+    CHECK_EQ(nb.steps[2].iarg, (int64_t)0);
+    auto nv = std::make_shared<Vocab>();
+    REQUIRE_OK(nv->load(std::move(nb)));
+    Tokenizer nt;
+    REQUIRE_OK(nt.init(nv));
+    ids.clear();
+    CHECK_OK(nt.encode("abc", ids, false, true));
+    CHECK(ids == std::vector<int32_t>({ 10 }));          /* abc: bc first, then a+bc */
+    /* add_space_prefix true says what the default does. */
+    VocabBuild pb;
+    (void)stderr_of([&] { CHECK_OK(spm(true, true).build(&pb)); });
+    CHECK_EQ(pb.steps[0].iarg, (int64_t)2);
+}
+
 /* GGUF carries no chain, only `tokenizer.ggml.pre`, so the chain is rebuilt from a table of names:
  * byte-level BPE with the named pattern, SentencePiece-shaped BPE, unigram and WordPiece, with the
  * header's ids and merges. A name not in the table is refused rather than given a default split.
@@ -2211,6 +2278,22 @@ TEST(gguf_vocabularies_are_rebuilt_from_the_pre_name) {
             hf.steps = { tokfix::split_step(tokfix::k_llama3) };
             CHECK(gguf_split(vb, text) == gguf_split(hf, text));
         }
+    }
+    {
+        /* qwen4 splits as qwen35 and also takes whole pre-tokens from the vocab unmerged. */
+        TokGguf t4 = tok_gguf("gpt2", "qwen4"), t35 = tok_gguf("gpt2", "qwen35");
+        VocabBuild v4, v35;
+        CHECK_OK(t4.build(&v4));
+        CHECK_OK(t35.build(&v35));
+        REQUIRE_EQ(v4.steps.size(), (size_t)3);
+        CHECK_EQ(v4.steps[0].kind, (uint32_t)RAD_PRE_SPLIT);
+        CHECK(v4.steps[0].arg0 == v35.steps[0].arg0);
+        CHECK_EQ(v4.steps[1].kind, (uint32_t)RAD_PRE_BYTELEVEL);
+        CHECK_EQ(v4.steps[2].kind, (uint32_t)RAD_DEC_BYTELEVEL);
+        CHECK(v4.ignore_merges);
+        REQUIRE_EQ(v35.steps.size(), (size_t)3);
+        CHECK(v35.steps[0].arg0.find("\\p{L}\\p{M}") != std::string::npos);   /* the qwen35 split */
+        CHECK(!v35.ignore_merges);
     }
     {
         TokGguf t = tok_gguf("gpt2", "no-such-pre");

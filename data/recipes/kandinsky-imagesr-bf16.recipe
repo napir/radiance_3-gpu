@@ -1,11 +1,13 @@
-# kandinsky-imagesr-bf16.recipe -- Kandinsky ImageSR 2.0 at bf16.
+# kandinsky-imagesr-bf16.recipe -- Kandinsky ImageSR 2.0 and 2.0 Flash at bf16.
 #
 #   rad-convert ~/models/hf/kandinsky-imagesr-2.0 --recipe data/recipes/kandinsky-imagesr-bf16.recipe \
 #       -o kandinsky-imagesr-2.0-bf16.rad
 #
-# The rotary positions, the cross-attention bias tables and the q/k norm gains stay f32 (the plugin
-# declares them so); the transformer, its modulation tables and the VAE are bf16.
+# The rotary positions, the cross-attention bias tables, the Flash bridge bias and the q/k norm
+# gains stay f32 (the plugin declares them so); the transformer, its modulation tables and the VAE
+# are bf16.
 ksr.rope_pos                         cast dtype=f32
+ksr.bridge.bias                      cast dtype=f32
 ksr.blk.*.xbias                      cast dtype=f32
 ksr.blk.*.q_norm                     cast dtype=f32
 ksr.blk.*.k_norm                     cast dtype=f32

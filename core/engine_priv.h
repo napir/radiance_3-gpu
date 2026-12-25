@@ -42,6 +42,7 @@ struct Engine::Rank {
     Plan      plan;
     Pools     pools;
     Mover     mover;
+    uint64_t  xp_pool_epoch = 0;
     /* The policy half of tiered placement, bound to the plan at bring-up and off unless the plan
      * is dynamic. `heat_seen[l]` is the last step whose layer-l histogram was credited: a
      * histogram stays in its bank until the next report overwrites it, and must not be counted
@@ -157,18 +158,17 @@ struct TpGateActive {
 };
 struct TpStepLock {
     std::vector<CardGate*> gates;
-    bool exclusive = false;
     TpStepLock(const std::vector<int>& cards, bool acquire);
     TpStepLock(const TpStepLock&) = delete;
     TpStepLock& operator=(const TpStepLock&) = delete;
     ~TpStepLock();
 };
-/* Pause active GPU steps (both TP=1 and TP>=2) on `cards` around KFD page-table remaps and
- * VMem/pool unmaps (park/unpark vmem_swap, vmem_decommit, dev_settle_maps, engine bring-up /
- * teardown, live promotion, flex unback) so KFD never sends REMOVE_QUEUE/UNMAP_QUEUES to MES
- * while GPU kernels are actively executing on those cards (which can trigger MES(0) REMOVE_QUEUE
- * timeouts and GPU hangs on gfx1201, or AB-BA deadlocks on TP>=2 all-reduce). Writer-preferring
- * so continuous TP=1 traffic cannot starve VMem remaps. No-op when no engine is active on `cards`. */
+/* Pause active GPU steps (both TP=1 and TP>=2) around KFD page-table remaps and VMem/host-pin
+ * map/unmap operations (park/unpark vmem_swap, vmem_decommit, dev_settle_maps, host-pinned
+ * alloc/free, engine bring-up / teardown, live promotion, flex unback) so KFD never sends
+ * REMOVE_QUEUE/UNMAP_QUEUES to MES while GPU kernels are actively executing (which triggers
+ * gfx1201 CWSR wave preemption / MES REMOVE_QUEUE timeouts / GPU faults). Strict FIFO ticket
+ * locking in CardGate ensures fair turn-taking without starving TP=1, TP>=2, or VMem remaps. */
 struct TpCardPause {
     std::vector<int> cards;
     std::vector<CardGate*> gates;

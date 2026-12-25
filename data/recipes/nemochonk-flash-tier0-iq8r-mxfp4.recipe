@@ -1,0 +1,26 @@
+# nemochonk-flash-tier0-iq8r-mxfp4.recipe -- Tier-0 Oracle container (~224.5 GiB) for
+# mistralai/NemoChonk-Flash-422B-A24B-Preview: IQ8R rotated int8 trunk + TP4-safe group=128
+# gdp_out / ffn_latent_out + int8 output.weight head, keeping 100% of Mistral's native
+# OCP-MXFP4 routed experts untouched for zero-loss expert quality baseline and live
+# RADIANCE_CALIB_ROWS_EXPERT Gram Hessian capture.
+#
+# TP4 group divisibility note: Flash `gdp_out` (K = 2560 -> K/4 = 640) and column-sharded
+# `ffn_latent_out` (K = 1536 -> K/4 = 384) divide 128 cleanly but not 256, so they use
+# rotated `group=128` (`scale=bf16`). All other trunk projections divide 256 cleanly at TP4.
+#
+# Note: Requires arch/mistrallarge5 Flash variant support (gdp.decay.lower_bound = -20.0,
+# moe.router_bias_space = "logit", runtime SDSA 5632/32/8 geometry, sequential MTP
+# shortcut_moe = false, per-linear g8 probe on gdp_o/ln, and sff/ln i8 pairs).
+
+blk.*.gdp_in.weight                 rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.gdp_out.weight                rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*blk.*.attn_qkv.weight              rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_output.weight           rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_idx_wq_b.weight         rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_up.weight                 rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_latent_in.weight         rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_latent_out.weight        rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_up_shexp.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_down_shexp.weight        rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+output.weight                       rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search

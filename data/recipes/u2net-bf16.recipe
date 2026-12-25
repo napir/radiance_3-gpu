@@ -1,0 +1,12 @@
+# u2net-bf16.recipe -- a U^2-Net or IS-Net subject mask (u2netp, u2net, isnet-general-use and their
+# retrainings) at bf16.
+#
+#   rad-convert u2netp.pth|.safetensors --recipe data/recipes/u2net-bf16.recipe -o u2netp.rad
+#
+# The releases ship f32; the importer folds every BatchNorm into its convolution, and every
+# convolution is served bf16. xuebinqin/U-2-Net's own u2netp.pth and u2net.pth predate torch 1.6's
+# zip format, which torch.load reads only with weights_only=False, so save them again first (their
+# pickles name only OrderedDict, FloatStorage and _rebuild_tensor_v2):
+#
+#   python -c "import torch, safetensors.torch as st; st.save_file(torch.load('u2netp.pth', weights_only=False), 'u2netp.safetensors')"
+*                                    cast dtype=bf16

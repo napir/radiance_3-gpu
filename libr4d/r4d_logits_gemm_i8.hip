@@ -24,6 +24,7 @@
 #include "r4d_lm_row.h"
 #include "r4d_fp8_wmma.h"
 #include "r4d_chain.h"
+#include "r4d_emit.h"
 #include "r4d_iqr.h"
 
 #include <algorithm>
@@ -387,11 +388,11 @@ __device__ __forceinline__ lm_s8v codes8_to_bf16(uint32_t lo, uint32_t hi) {
 // the activation re-read (a wider workgroup reading it fewer times is slower: NW = 16 does not
 // tile a WGP, and NW = 12 still loses). The cause is unknown.
 //
-// Waves per SIMD (R4D_WAVES): FKB = 2 holds 33 KB of LDS, capping a SIMD at six waves; at one
-// block per round, MT = 3 targets seven and MT = 4 six. Without the target the scheduler trades
-// the activation loads' overlap for occupancy, which cost 40% at MT = 4.
+// Waves per SIMD (R4D_WAVES): zero-padding 16B XOR-swizzled s_w fits 32 KiB exactly at FKB = 2
+// (4 WGs/WGP = 8 waves/SIMD on gfx1201's 128 KiB LDS/WGP); at FKB = 1, MT = 3 targets seven and
+// MT = 4 six.
 constexpr uint32_t lm_waves(uint32_t mt, uint32_t fkb) {
-    return fkb == 2u ? 6u : mt >= 4u ? 6u : mt == 3u ? 7u : mt == 2u ? 9u : 12u;
+    return fkb == 2u ? 6u : mt >= 4u ? 6u : mt == 3u ? 7u : mt == 2u ? 9u : 10u;
 }
 
 // The body; lm_wmma_kernel and its chained form (RadKernelChainFn) wrap it.
@@ -404,11 +405,14 @@ __device__ __forceinline__ void lm_wmma_body(
     /* Weight rows a workgroup covers: 16 a wave, the waves split into MH halves along M that share
      * the staged tile (MH = 2: 64 rows, each half four 16-row activation tiles). */
     constexpr uint32_t kRows  = kDenseWaves * 16u / MH;
-    constexpr uint32_t kPitch = lds_pitch<kFK>();          /* BYTES a staged weight row */
+    /* Exact kFK pitch with 16-byte XOR swizzle ((r & 7) << 4) keeps FKB = 2 at 32 KiB exactly
+     * (4 WGs/WGP) while delivering 0-conflict 2-cycle ds_load_b64 fragment reads. */
     constexpr uint32_t kWUnits = kRows * (kFK / 16u);      /* 16-byte staging units, weight */
+    constexpr uint32_t kWIters = kWUnits / kDenseThreads;
     constexpr bool     kPre    = MT <= 3u;                  /* activation a K step ahead, below */
+    constexpr bool     kPreW   = (TB == 0u && MT == 1u && FKB == 2u && MH == 1u);
 
-    __shared__ uint8_t s_w[kRows * kPitch];
+    __shared__ __align__(16) uint8_t s_w[kRows * kFK];
 
     const uint32_t tid  = (uint32_t)threadIdx.x;
     const uint32_t lane = tid & (kWave - 1u);
@@ -426,10 +430,35 @@ __device__ __forceinline__ void lm_wmma_body(
         const uint32_t nc  = (n < rows) ? n : (rows - 1u);
         const uint16_t* scl =
             (const uint16_t*)(W + (size_t)nc * w_ld + (TB ? cols / 8u * TB : cols));
+        const bool full_blk = (base + kRows <= rows);
+        const uint32_t r_base0 = tid / (kFK / 16u);
+        const uint32_t off_base0 = (tid % (kFK / 16u)) * 16u;
+        const uint8_t* const w_row0 =
+            W + (size_t)(full_blk ? (base + r_base0) : min(base + r_base0, rows - 1u)) * w_ld;
+        const size_t w_stride_i = (size_t)(kDenseThreads / (kFK / 16u)) * w_ld;
 
         f8v acc[MT];
 #pragma unroll
         for (uint32_t t = 0; t < MT; ++t) acc[t] = (f8v)(0.0f);
+
+        [[maybe_unused]] uint4 wp0, wp1, wp2, wp3, wp4, wp5, wp6, wp7;
+        auto load_wpre = [&](uint32_t kt_load) __attribute__((always_inline)) {
+            if constexpr (kPreW) {
+                static_assert(kWIters == 8u, "kPreW expects 8 staging uint4s per thread");
+                auto ld = [&](uint32_t i) __attribute__((always_inline)) -> uint4 {
+                    if (full_blk) {
+                        return *(const uint4*)(w_row0 + i * w_stride_i + kt_load + off_base0);
+                    }
+                    const uint32_t r = r_base0 + i * (kDenseThreads / (kFK / 16u));
+                    const uint32_t g = base + r;
+                    const uint8_t* src = W + (size_t)((g < rows) ? g : (rows - 1u)) * w_ld;
+                    return *(const uint4*)(src + kt_load + off_base0);
+                };
+                wp0 = ld(0u); wp1 = ld(1u); wp2 = ld(2u); wp3 = ld(3u);
+                wp4 = ld(4u); wp5 = ld(5u); wp6 = ld(6u); wp7 = ld(7u);
+            }
+        };
+        if constexpr (kPreW) load_wpre(0u);
 
         for (uint32_t kt = 0; kt < cols; kt += kFK) {
             /* At MT <= 3 (kPre) activation fragments are loaded one K step ahead, so their round
@@ -448,65 +477,130 @@ __device__ __forceinline__ void lm_wmma_body(
             /* The tile's block scales are read ahead of the staging barrier so they arrive while
              * the tile stages and computes, rather than as an exposed round trip after the WMMAs. */
             uint16_t sraw[FKB];
-#pragma unroll
-            for (uint32_t sb = 0; sb < FKB; ++sb) sraw[sb] = scl[(kt + sb * kBlock) / kBlock];
+            if constexpr (FKB == 2u) {
+                const uint32_t s2 = *(const uint32_t*)(scl + kt / kBlock);
+                sraw[0] = (uint16_t)(s2 & 0xFFFFu);
+                sraw[1] = (uint16_t)(s2 >> 16);
+            } else {
+                sraw[0] = scl[kt / kBlock];
+            }
             /* Before the store: the previous tile's fragment reads may still be in flight. Both
              * barriers order LDS only (no thread reads global memory another writes); on gfx12
              * __syncthreads() would also wait for the scale and fragment loads in flight. */
-            lds_barrier();
+            if (kt > 0u) lds_barrier();
+            if constexpr (kPreW) {
+                auto st = [&](uint32_t i, uint4 v) __attribute__((always_inline)) {
+                    const uint32_t r = r_base0 + i * (kDenseThreads / (kFK / 16u));
+                    const uint32_t sw = (r & 7u) << 4;
+                    *(uint4*)(s_w + (size_t)r * kFK + (off_base0 ^ sw)) = v;
+                };
+                st(0u, wp0); st(1u, wp1); st(2u, wp2); st(3u, wp3);
+                st(4u, wp4); st(5u, wp5); st(6u, wp6); st(7u, wp7);
+            } else {
 /* Staging loads in flight is a register decision: a round is kFK/32 uint4 units per thread (eight
  * at FKB = 2), and a full unroll holds them all live. At MT >= 3 that spills, so the unroll
  * narrows. */
-#pragma unroll MT >= 3 ? 4 : 8
-            for (uint32_t i = 0; i < kWUnits / kDenseThreads; ++i) {
-                const uint32_t u = tid + i * kDenseThreads;
-                const uint32_t r = u / (kFK / 16u), off = (u % (kFK / 16u)) * 16u;
-                const uint32_t g = base + r;
-                const uint8_t* src = W + (size_t)((g < rows) ? g : (rows - 1u)) * w_ld;
-                *(uint4*)(s_w + (size_t)r * kPitch + off) = lm_codes16<TB>(src, kt + off, tv);
+#pragma unroll MT >= 4 ? 2 : (MT >= 3 ? 4 : 8)
+                for (uint32_t i = 0; i < kWIters; ++i) {
+                    const uint32_t u = tid + i * kDenseThreads;
+                    const uint32_t r = u / (kFK / 16u), off = (u % (kFK / 16u)) * 16u;
+                    const uint32_t g = base + r;
+                    const uint8_t* src = W + (size_t)((g < rows) ? g : (rows - 1u)) * w_ld;
+                    const uint32_t sw = (r & 7u) << 4;
+                    *(uint4*)(s_w + (size_t)r * kFK + (off ^ sw)) = lm_codes16<TB>(src, kt + off, tv);
+                }
             }
             lds_barrier();
 
             /* One scale block at a time inside the staged tile, so each block scale multiplies the
              * same partial a one-block round forms. */
+            if constexpr (kPreW) {
+                const uint32_t lr = wn * 16u + c;
+                const uint32_t lsw = (lr & 7u) << 4;
+                const uint32_t m0 = mo + c;
+                const uint32_t mr0 = (m0 < m_real) ? m0 : (m_real - 1u);
+                const uint16_t* const arow0 = A + (size_t)mr0 * a_ld + kt + h * 8u;
+                {
+                    f8v part = (f8v)(0.0f);
+#pragma unroll 4
+                    for (uint32_t ks = 0; ks < kBlock; ks += 16u) {
+                        const lm_s8v ac = an[0];
+                        an[0] = *(const lm_s8v*)(arow0 + ks + 16u);
+                        const i2v raw = *(const i2v*)(s_w + (size_t)lr * kFK + (ks ^ lsw) + h * 8u);
+                        const lm_s8v bf = codes8_to_bf16((uint32_t)raw[0], (uint32_t)raw[1]);
+                        lm_s8v af = ac;
+                        if (m0 >= m_real) af = (lm_s8v)(short)0;
+                        part = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, part);
+                    }
+                    const float sc = bscale(sraw[0]);
 #pragma unroll
-            for (uint32_t sb = 0; sb < FKB; ++sb) {
-                f8v part[MT];
+                    for (int j = 0; j < 8; ++j) acc[0][j] = fmaf(part[j], sc, acc[0][j]);
+                }
+                /* Issue all remaining sb=1 activation loads ahead of next-tile weight prefetch so
+                 * L1-hot activation loads never stall behind HBM weight fetches in the VMEM FIFO. */
+                lm_s8v a1[8];
+                a1[0] = an[0];
 #pragma unroll
-                for (uint32_t t = 0; t < MT; ++t) part[t] = (f8v)(0.0f);
+                for (uint32_t s = 1u; s < 8u; ++s)
+                    a1[s] = *(const lm_s8v*)(arow0 + kBlock + s * 16u);
+                if (kt + kFK < cols) load_wpre(kt + kFK);
+                {
+                    f8v part = (f8v)(0.0f);
+#pragma unroll
+                    for (uint32_t s = 0u; s < 8u; ++s) {
+                        const uint32_t kf = kBlock + s * 16u;
+                        const i2v raw = *(const i2v*)(s_w + (size_t)lr * kFK + (kf ^ lsw) + h * 8u);
+                        const lm_s8v bf = codes8_to_bf16((uint32_t)raw[0], (uint32_t)raw[1]);
+                        lm_s8v af = a1[s];
+                        if (m0 >= m_real) af = (lm_s8v)(short)0;
+                        part = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, part);
+                    }
+                    const float sc = bscale(sraw[1]);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[0][j] = fmaf(part[j], sc, acc[0][j]);
+                }
+            } else {
+#pragma unroll
+                for (uint32_t sb = 0; sb < FKB; ++sb) {
+                    f8v part[MT];
+#pragma unroll
+                    for (uint32_t t = 0; t < MT; ++t) part[t] = (f8v)(0.0f);
 /* Four K steps in flight below MT = 4; at MT = 4 the registers (249 VGPRs) favour two. */
 #pragma unroll MT >= 4 ? 2 : 4
-                for (uint32_t ks = 0; ks < kBlock; ks += 16u) {
-                    const uint32_t kf = sb * kBlock + ks;          /* K inside the staged tile */
-                    [[maybe_unused]] lm_s8v ac[kPre ? MT : 1];
-                    if constexpr (kPre) {
+                    for (uint32_t ks = 0; ks < kBlock; ks += 16u) {
+                        const uint32_t kf = sb * kBlock + ks;          /* K inside the staged tile */
+                        [[maybe_unused]] lm_s8v ac[kPre ? MT : 1];
+                        if constexpr (kPre) {
 #pragma unroll
-                        for (uint32_t t = 0; t < MT; ++t) ac[t] = an[t];
-                        aload(kf + 16u < kFK ? kf + 16u : kf);
-                    }
-                    const i2v raw = frag<kFK>(s_w, wn * 16u, kf, lane);
-                    const lm_s8v bf =
-                        codes8_to_bf16((uint32_t)raw[0], (uint32_t)raw[1]);
+                            for (uint32_t t = 0; t < MT; ++t) ac[t] = an[t];
+                            aload(kf + 16u < kFK ? kf + 16u : kf);
+                        }
+                        const uint32_t lr = wn * 16u + c;
+                        const uint32_t lsw = (lr & 7u) << 4;
+                        const i2v raw = *(const i2v*)(s_w + (size_t)lr * kFK + (kf ^ lsw) + h * 8u);
+                        const lm_s8v bf =
+                            codes8_to_bf16((uint32_t)raw[0], (uint32_t)raw[1]);
 /* The activation load is unconditional: a padding row re-reads the last real row and a select
  * zeroes it. A guarded load would sit in its own branch and serialise the loads (MT round trips
  * per K step). */
 #pragma unroll
-                    for (uint32_t t = 0; t < MT; ++t) {
-                        const uint32_t m = mo + t * 16u + c;
-                        [[maybe_unused]] const uint32_t mr = (m < m_real) ? m : (m_real - 1u);
-                        lm_s8v af;
-                        if constexpr (kPre) af = ac[t];
-                        else af = *(const lm_s8v*)(A + (size_t)mr * a_ld + kt + kf + h * 8u);
-                        if (m >= m_real) af = (lm_s8v)(short)0;
-                        part[t] =
-                            __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, part[t]);
+                        for (uint32_t t = 0; t < MT; ++t) {
+                            const uint32_t m = mo + t * 16u + c;
+                            [[maybe_unused]] const uint32_t mr = (m < m_real) ? m : (m_real - 1u);
+                            lm_s8v af;
+                            if constexpr (kPre) af = ac[t];
+                            else af = *(const lm_s8v*)(A + (size_t)mr * a_ld + kt + kf + h * 8u);
+                            if (m >= m_real) af = (lm_s8v)(short)0;
+                            part[t] =
+                                __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, part[t]);
+                        }
                     }
+                    const float sc = bscale(sraw[sb]);
+#pragma unroll
+                    for (uint32_t t = 0; t < MT; ++t)
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) acc[t][j] = fmaf(part[t][j], sc, acc[t][j]);
                 }
-                const float sc = bscale(sraw[sb]);
-#pragma unroll
-                for (uint32_t t = 0; t < MT; ++t)
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) acc[t][j] = fmaf(part[t][j], sc, acc[t][j]);
             }
         }
 
@@ -586,28 +680,26 @@ static int logits_gemm_8(long a, long wq, long c, int M, int K, int N, int a_ld,
         /* Passes of up to 128 rows. Up to 64, one tile of four WMMA accumulator tiles (32
          * registers) a wave; past 64, the same four a wave in two M halves over one staged weight
          * tile (MH = 2), so the head is read once a pass. */
+        const RadStream st = (RadStream)(uintptr_t)stream;
         for (int m0 = 0; m0 < M; m0 += 128) {
             const int Mc = (M - m0) < 128 ? (M - m0) : 128;
             if (Mc > 64) {
                 uint32_t fkb = lm_fkb_rule(4u);
                 while (fkb > 1u && (cols % (fkb * kBlock)) != 0u) fkb >>= 1;
                 const uint32_t per = kDenseWaves * 16u / 2u;
-                const uint32_t blocks = std::min<uint32_t>(4096u, (rows + per - 1u) / per);
+                const uint32_t raw_b = std::min<uint32_t>(4096u, (rows + per - 1u) / per);
+                const bool ch_run = chain && r4d_chain_rows_ok(Mc);
+                const uint32_t blocks = ch_run ? raw_b : r4d_cliff_rows(raw_b, 1u, (uint32_t)kDenseWaves);
                 const uint16_t* ac = (const uint16_t*)a + (size_t)m0 * a_ld;
                 float* cc = (float*)c + (size_t)m0 * c_ld;
-                if (fkb == 2u)
-                    hipLaunchKernelGGL((chain ? r4dchain_lm_wmma<4, 2, 2, TB>
-                                              : lm_wmma_kernel<4, 2, 2, TB>),
-                                       dim3(blocks), dim3(kDenseThreads), 0,
-                                       (hipStream_t)stream, (const uint8_t*)wq, ac, (uint32_t)a_ld, cc,
-                                       (uint32_t)c_ld, rows, cols, (uint32_t)w_ld, (uint32_t)Mc);
-                else
-                    hipLaunchKernelGGL((chain ? r4dchain_lm_wmma<4, 1, 2, TB>
-                                              : lm_wmma_kernel<4, 1, 2, TB>),
-                                       dim3(blocks), dim3(kDenseThreads), 0,
-                                       (hipStream_t)stream, (const uint8_t*)wq, ac, (uint32_t)a_ld, cc,
-                                       (uint32_t)c_ld, rows, cols, (uint32_t)w_ld, (uint32_t)Mc);
-                if (hipGetLastError() != hipSuccess) return -6;
+                const int rc = (fkb == 2u)
+                    ? R4D_EMIT(st, (ch_run ? r4dchain_lm_wmma<4, 2, 2, TB> : lm_wmma_kernel<4, 2, 2, TB>),
+                               dim3(blocks), dim3(kDenseThreads), 0, (const uint8_t*)wq, ac,
+                               (uint32_t)a_ld, cc, (uint32_t)c_ld, rows, cols, (uint32_t)w_ld, (uint32_t)Mc)
+                    : R4D_EMIT(st, (ch_run ? r4dchain_lm_wmma<4, 1, 2, TB> : lm_wmma_kernel<4, 1, 2, TB>),
+                               dim3(blocks), dim3(kDenseThreads), 0, (const uint8_t*)wq, ac,
+                               (uint32_t)a_ld, cc, (uint32_t)c_ld, rows, cols, (uint32_t)w_ld, (uint32_t)Mc);
+                if (rc != RAD_OK || hipGetLastError() != hipSuccess) return -6;
                 continue;
             }
             const uint32_t mt = (uint32_t)((Mc + 15) / 16);
@@ -616,15 +708,17 @@ static int logits_gemm_8(long a, long wq, long c, int M, int K, int N, int a_ld,
             /* FK must divide K, or a staging round would read the row's scales as codes. */
             while (fkb > 1u && (cols % (fkb * kBlock)) != 0u) fkb >>= 1;
             const uint32_t per = kDenseWaves * 16u;      /* weight rows a workgroup covers */
-            const uint32_t blocks = std::min<uint32_t>(4096u, (rows + per - 1u) / per);
+            const uint32_t raw_b = std::min<uint32_t>(4096u, (rows + per - 1u) / per);
+            const bool ch_run = chain && r4d_chain_rows_ok(Mc);
+            const uint32_t blocks = ch_run ? raw_b : r4d_cliff_rows(raw_b, 1u, (uint32_t)kDenseWaves);
             const uint16_t* ac = (const uint16_t*)a + (size_t)m0 * a_ld;
             float* cc = (float*)c + (size_t)m0 * c_ld;
+            int rc = RAD_OK;
 #define R4D_LMW2(MTV, FKV)                                                                  \
-    hipLaunchKernelGGL((chain ? r4dchain_lm_wmma<MTV, FKV, 1, TB>                       \
-                              : lm_wmma_kernel<MTV, FKV, 1, TB>),                        \
-                       dim3(blocks), dim3(kDenseThreads), 0,                                 \
-                       (hipStream_t)stream, (const uint8_t*)wq, ac, (uint32_t)a_ld, cc,      \
-                       (uint32_t)c_ld, rows, cols, (uint32_t)w_ld, (uint32_t)Mc)
+    rc = R4D_EMIT(st, (ch_run ? r4dchain_lm_wmma<MTV, FKV, 1, TB>                           \
+                              : lm_wmma_kernel<MTV, FKV, 1, TB>),                           \
+                  dim3(blocks), dim3(kDenseThreads), 0, (const uint8_t*)wq, ac,             \
+                  (uint32_t)a_ld, cc, (uint32_t)c_ld, rows, cols, (uint32_t)w_ld, (uint32_t)Mc)
 #define R4D_LMW(MTV) do { if (fkb == 2u) R4D_LMW2(MTV, 2); else R4D_LMW2(MTV, 1); } while (0)
             switch (mt) {
                 case 1:  R4D_LMW(1); break;
@@ -634,21 +728,24 @@ static int logits_gemm_8(long a, long wq, long c, int M, int K, int N, int a_ld,
             }
 #undef R4D_LMW
 #undef R4D_LMW2
-            if (hipGetLastError() != hipSuccess) return -6;
+            if (rc != RAD_OK || hipGetLastError() != hipSuccess) return -6;
         }
         return 0;
     }
 
-    const uint32_t blocks = std::min<uint32_t>(2048u, (rows + kDenseWaves - 1) / kDenseWaves);
+    const RadStream st = (RadStream)(uintptr_t)stream;
+    const uint32_t raw_b = std::min<uint32_t>(2048u, (rows + kDenseWaves - 1) / kDenseWaves);
+    const uint32_t blocks = r4d_cliff_rows(raw_b, 1u, (uint32_t)kDenseWaves);
+    int rc = RAD_OK;
 #define R4D_LGF8(NM)                                                                            \
-    hipLaunchKernelGGL((mvm_kernel<NM, true, float, 1, TB>), dim3(blocks), dim3(kDenseThreads),  \
-                       0, (hipStream_t)stream, (const uint8_t*)wq, (const uint16_t*)nullptr,     \
-                       (const uint16_t*)a, (uint32_t)a_ld, (float*)c, (uint32_t)c_ld,            \
-                       rows, cols, (uint32_t)w_ld, 0u, (uint32_t)M)
+    rc = R4D_EMIT(st, (mvm_kernel<NM, true, float, 1, TB>), dim3(blocks), dim3(kDenseThreads),  \
+                  0, (const uint8_t*)wq, (const uint16_t*)nullptr, (const uint16_t*)a,          \
+                  (uint32_t)a_ld, (float*)c, (uint32_t)c_ld, rows, cols, (uint32_t)w_ld, 0u,    \
+                  (uint32_t)M)
     if (M == 1) R4D_LGF8(1);
     else        R4D_LGF8(2);
 #undef R4D_LGF8
-    return hipGetLastError() == hipSuccess ? 0 : -6;
+    return (rc == RAD_OK && hipGetLastError() == hipSuccess) ? 0 : -6;
 }
 
 // ============================================================== the plugin ABI entry point

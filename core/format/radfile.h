@@ -286,6 +286,12 @@ public:
     int64_t add_weight(const Weight& w);
     /* Reserve and write in one call: `planes[k]` is plane k's whole bytes. */
     int64_t add_weight(const Weight& w, const void* const* planes);
+    /* A weight whose planes are, byte for byte, those of weight `of` (reserved by add_weight in
+     * this file, not an expert, of the same encoding and shape): its entry names `of`'s bytes and
+     * nothing is written for it. Two names that read one checkpoint tensor the same way -- a tied
+     * output head and the embedding table -- so take its bytes once. Not while extending in place.
+     * Returns the directory index, or a negative status. */
+    int64_t add_same_as(const Weight& w, int64_t of);
 
     /* `bytes` of plane `k` of weight `idx`, at byte `off` within the plane. */
     int write_plane(int64_t idx, int k, int64_t off, const void* data, int64_t bytes);
@@ -345,6 +351,8 @@ private:
     uint64_t old_data_off_ = 0;
     RadFileHeader old_hdr_{};
     std::vector<uint8_t> dir_abs_;
+    /* add_same_as's entries: their planes are another entry's, written through it. */
+    std::unordered_set<int64_t> same_as_;
     /* While extending in place: the layers an expert was kept in (add_existing) and the layers a
      * new expert was reserved in. A layer is in one of them only. */
     std::unordered_set<int32_t> kept_expert_layers_, new_expert_layers_;

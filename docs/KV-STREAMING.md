@@ -124,7 +124,7 @@ resolve, seeing it resident, would not copy it. `res` is written by `kv_resolve`
 
 A layer's order is **store, then resolve, then attention**, so a block copied in from the mirror
 carries this step's tokens; the indexer runs before the store and so cannot resolve. The streamed
-store has int8, E4M3 and bf16 rows.
+store has int8, E4M3, FP8-DS, and bf16 rows.
 
 ### 3.4 The resolve
 
@@ -339,7 +339,7 @@ times; the mirror is the tier); the prefix cache's host tier (§3.8); the expert
 ### 4.3 Device changes
 
 1. `kv_resolve`: a libr4d kernel, a libavx form and the libref oracle (§3.4).
-2. `kv_store_streamed` (int8, E4M3 and bf16) and its prologue fold (§3.3; int8 and bf16).
+2. `kv_store_streamed` (int8, E4M3, FP8-DS and bf16) and its prologue fold (§3.3; int8 and bf16).
 3. The stage copy, a DMA list per layer (§5.3); no kernel.
 
 ### 4.4 Arch changes

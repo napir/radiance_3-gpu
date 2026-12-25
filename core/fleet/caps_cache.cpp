@@ -15,11 +15,9 @@ namespace fleet {
 
 CapsCache::CapsCache(std::string path) : path_(std::move(path)) {
     if (path_.empty()) return;
-    std::ifstream in(path_);
-    if (!in) return;
-    std::stringstream text;
-    text << in.rdbuf();
-    const Json j = Json::parse_container(text.str());
+    std::string text;
+    if (read_text_file(path_, text, (size_t)16 << 20) != RAD_OK) return;
+    const Json j = Json::parse_container(text);
     if (!j.is_object()) {
         RAD_WARN("%s: not a capabilities cache; starting empty", path_.c_str());
         return;

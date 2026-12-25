@@ -138,6 +138,34 @@ AVX_KERNEL(situ_mul) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ relu2_clamped */
+/* Mistral's tanh-clamped squared ReLU, the contract of libref's ref_relu2_clamped (`round` 1
+ * rounds the clamp to y's dtype before squaring). Scalar libm tanh, as situ_mul: the op is not hot
+ * on the host and a vector tanh would not reproduce libref's rounding of t. */
+AVX_KERNEL(relu2_clamped) {
+    if (a->n_t < 2 || !a->t[0].data || !a->t[1].data) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *y = &a->t[1];
+    const int64_t n = p_int(a, "n", numel(y));
+    const float limit = p_f32(a, "limit", 0.0f);
+    const bool rnd = p_int(a, "round", 0) != 0;
+    if (n <= 0 || !std::isfinite(limit) || !(limit > 0.0f)) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || numel(x) < rows * n) return RAD_E_SHAPE;
+
+    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t xb = rowoff(x, r, n), yb = rowoff(y, r, n);
+        const int64_t xs = laststride(x), ys = laststride(y);
+        for (int64_t i = 0; i < n; ++i) {
+            float t = limit * std::tanh(ldt(x, xb + i * xs) / limit);
+            if (rnd) t = narrow1(y->dtype, t);
+            if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
+            stt(y, yb + i * ys, t * t);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ act_mul */
 /* y = act(a) * b. As in libref, the activation is rounded to y's dtype before the product,
  * because the unfused pair stores it.
@@ -286,12 +314,15 @@ AVX_KERNEL(conv2d) {
     const int64_t st = p_int(a, "stride", 1), pad = p_int(a, "pad", 0);
     const int64_t sw = p_int(a, "stride_w", st);
     const int64_t cdiv = p_int(a, "cu_div", 1), vst = p_int(a, "valid_stride", 1);
+    const int64_t groups = p_int(a, "groups", 1);
     if (W <= 0 || cin <= 0 || cout <= 0 || kh <= 0 || kw <= 0 || st <= 0 || sw <= 0 || pad < 0 ||
-        cdiv <= 0 ||
-        vst <= 0)
+        cdiv <= 0 || vst <= 0 || groups <= 0 || cin % groups || cout % groups)
         return RAD_E_SHAPE;
+    /* As libref's: the output channels [g cout / groups, (g + 1) cout / groups) meet the input
+     * channels [g cin / groups, (g + 1) cin / groups) of their own group. */
+    const int64_t cpg = cin / groups, cpo = cout / groups;
     const int64_t Wo = (W + 2 * pad - kw) / sw + 1;
-    if (Wo <= 0 || numel(Wt) < cout * cin * kh * kw) return RAD_E_SHAPE;
+    if (Wo <= 0 || numel(Wt) < cout * cpg * kh * kw) return RAD_E_SHAPE;
     if (B && numel(B) < cout) return RAD_E_SHAPE;
     const int64_t S = numel(cu) - 1;
     if (S <= 0) return RAD_E_SHAPE;
@@ -305,12 +336,12 @@ AVX_KERNEL(conv2d) {
     for (int64_t co = 0; co < cout; ++co) bias[co] = B ? ldt(B, offlin(B, co)) : 0.0f;
     const int64_t ws = laststride(Wt);
     for (int64_t co = 0; co < cout; ++co)
-        for (int64_t ci = 0; ci < cin; ++ci)
+        for (int64_t gci = 0; gci < cpg; ++gci)
             for (int64_t i = 0; i < kh; ++i)
                 for (int64_t j = 0; j < kw; ++j)
-                    wt[((i * kw + j) * cin + ci) * cout + co] =
-                        ldt(Wt, (tlast ? ((co * cin + ci) * kw + j) * kh + i
-                                       : ((co * cin + ci) * kh + i) * kw + j) * ws);
+                    wt[((i * kw + j) * cpg + gci) * cout + co] =
+                        ldt(Wt, (tlast ? ((co * cpg + gci) * kw + j) * kh + i
+                                       : ((co * cpg + gci) * kh + i) * kw + j) * ws);
 
     for (int64_t s = 0; s < S; ++s) {
         const int64_t c0 = ldi(cu, offlin(cu, s)), c1 = ldi(cu, offlin(cu, s + 1));
@@ -322,31 +353,39 @@ AVX_KERNEL(conv2d) {
         if (t0 + T > Min || o0 + To > Mout) return RAD_E_SHAPE;
         if (V && numel(V) < (t0 + T - 1) * vst + 1) return RAD_E_SHAPE;
 
-        AVX_PARALLEL_FOR_IF(To * rout * cin * kh * kw >= AVX_PAR_MIN)
+        AVX_PARALLEL_FOR_IF(To * rout * cpg * kh * kw >= AVX_PAR_MIN)
         for (int64_t to = 0; to < To; ++to) {
             float* acc = scratch_f32((size_t)rout);
             float* sx = scratch_f32_b((size_t)rin);
             for (int64_t e = 0; e < rout; ++e) acc[e] = 0.0f;
-            for (int64_t i = 0; i < kh; ++i) {
+            /* One group at a time: the vector FMA runs over a group's own output channels, which
+             * are the only ones that group's input channels feed. With one group that is every
+             * channel, as before. */
+            for (int64_t gp = 0; gp < groups; ++gp) {
+                const int64_t co0 = gp * cpo, ci0 = gp * cpg;
+                for (int64_t i = 0; i < kh; ++i) {
                 const int64_t ti = to * st - pad + i;
                 if (ti < 0 || ti >= T) continue;
                 const int64_t tg = t0 + ti;
                 if (V && ldi(V, offlin(V, tg * vst)) == 0) continue;
                 const float* xr = in_row(X, rowoff(X, tg, rin), rin, sx);
                 for (int64_t wo = 0; wo < Wo; ++wo) {
-                    float* ar = acc + wo * cout;
+                    float* ar = acc + wo * cout + co0;
                     for (int64_t j = 0; j < kw; ++j) {
                         const int64_t wi = wo * sw - pad + j;
                         if (wi < 0 || wi >= W) continue;
-                        const float* xv = xr + wi * cin;
-                        const float* wb = wt + (i * kw + j) * cin * cout;
-                        for (int64_t ci = 0; ci < cin; ++ci) {
+                        const float* xv = xr + wi * cin + ci0;
+                        const float* wb = wt + (i * kw + j) * cpg * cout + co0;
+                        for (int64_t ci = 0; ci < cpg; ++ci) {
                             const vf b = vf_set1(xv[ci]);
                             const float* wr = wb + ci * cout;
                             int64_t c = 0;
-                            for (; c + VF_N <= cout; c += VF_N)
-                                vf_storeu(ar + c, vf_fma(b, vf_loadu(wr + c), vf_loadu(ar + c)));
-                            for (; c < cout; ++c) ar[c] += xv[ci] * wr[c];
+                            for (; c + VF_N <= cpo; c += VF_N)
+                                vf_storeu(ar + c,
+                                          vf_fma(b, vf_loadu(wr + c), vf_loadu(ar + c)));
+                            for (; c < cpo; ++c) ar[c] += xv[ci] * wr[c];
+                        }
+
                         }
                     }
                 }
@@ -363,6 +402,39 @@ AVX_KERNEL(conv2d) {
                 out_row(Y, rowoff(Y, o0 + to, rout), rout, acc);
             }
         }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ subframe_expand */
+/* libref's: every one of an encoder row's `mult` subframes carrying the row's projection and its
+ * own learned embedding, the f32 sum rounded once. */
+AVX_KERNEL(subframe_expand) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *W = &a->t[1], *Y = &a->t[2];
+    const int64_t n = p_int(a, "n", 0), mult = p_int(a, "mult", 0);
+    if (n <= 0 || mult <= 0 || numel(W) < mult * n) return RAD_E_SHAPE;
+    const int64_t xr = rows_of(X, n), yr = rows_of(Y, n);
+    if (xr <= 0 || yr < 0) return RAD_E_SHAPE;
+    const int64_t xs = laststride(X), ws = laststride(W), ys = laststride(Y);
+    const int64_t ni = std::min<int64_t>(xr, (yr + mult - 1) / mult);
+    AVX_PARALLEL_FOR_IF(ni * n >= AVX_PAR_MIN)
+    for (int64_t i = 0; i < ni; ++i) {
+        const int64_t xb = rowoff(X, i, n);
+        for (int64_t j = 0; j < mult && i * mult + j < yr; ++j) {
+            const int64_t yb = rowoff(Y, i * mult + j, n);
+            AVX_PARALLEL_FOR_IF(n >= AVX_PAR_MIN)
+            for (int64_t c = 0; c < n; ++c)
+                stt(Y, yb + c * ys, ldt(X, xb + c * xs)
+                                   + ldt(W, rowoff(W, j, n) + c * ws));
+        }
+    }
+    /* The schema says the rows past x's are zero, so a caller reading one gets zero from every
+     * backend rather than whatever the buffer happened to hold. */
+    AVX_PARALLEL_FOR_IF(n >= AVX_PAR_MIN)
+    for (int64_t r = ni * mult; r < yr; ++r) {
+        const int64_t yb = rowoff(Y, r, n);
+        for (int64_t c = 0; c < n; ++c) stt(Y, yb + c * ys, 0.0f);
     }
     return RAD_OK;
 }
@@ -434,8 +506,11 @@ AVX_KERNEL(conv1d_dw) {
     const RadTensor *X = &a->t[0], *Wt = &a->t[1], *cu = &a->t[2], *Y = &a->t[3];
     const RadTensor* B = rad_arg_in(a, 4);
     const int64_t C = p_int(a, "n", 0), K = p_int(a, "k", 0), cdiv = p_int(a, "cu_div", 1);
-    if (C <= 0 || K <= 0 || cdiv <= 0 || numel(Wt) < C * K || (B && numel(B) < C))
+    const int64_t dil = p_int(a, "dil", 1);
+    const int64_t causal = p_int(a, "causal", 1), pad = p_int(a, "pad", K - 1);
+    if (C <= 0 || K <= 0 || cdiv <= 0 || dil <= 0 || numel(Wt) < C * K || (B && numel(B) < C))
         return RAD_E_SHAPE;
+    if (!causal && (!(K & 1) || pad != (K - 1) / 2)) return RAD_E_SHAPE;
     const int64_t S = numel(cu) - 1;
     if (S <= 0) return RAD_E_SHAPE;
     const int64_t Mx = rows_of(X, C), My = rows_of(Y, C);
@@ -461,8 +536,8 @@ AVX_KERNEL(conv1d_dw) {
             float* sx = scratch_f32_b((size_t)C);
             for (int64_t c = 0; c < C; ++c) acc[c] = 0.0f;
             for (int64_t j = 0; j < K; ++j) {
-                const int64_t tt = t - (K - 1) + j;
-                if (tt < t0) continue;
+                const int64_t tt = causal ? t - (K - 1 - j) * dil : t - (pad - j) * dil;
+                if (tt < t0 || tt >= t1) continue;
                 const float* xr = in_row(X, rowoff(X, tt, C), C, sx);
                 const float* wr = wt + j * C;
                 int64_t c = 0;

@@ -736,6 +736,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.pad_multiple = kSeqMulti;
         d.pad_token = (int32_t)rad_meta_geti(meta, "bos_token_id", 151643);
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+        RAD_ARCH_TRY(rad_gen_recommend(b, 8, 8, 0.0, 0.0));
     }
     rad_note(b, "rank %d/%d: Z-Image -- text encoder %zu of %lld layers, DiT %zu + %zu + %zu "
                 "blocks (%lld heads a rank, ff %lld), %s linears",

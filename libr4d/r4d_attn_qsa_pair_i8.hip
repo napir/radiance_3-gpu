@@ -43,7 +43,7 @@ constexpr int kGqGroup     = 128;
 constexpr int kPairMinSeqs = 32;
 constexpr int kPairWaves   = 4;                  /* 4 waves = 128 threads = 8 query rows / WG */
 constexpr float kLog2E     = 1.4426950408889634f;
-constexpr float kVBoost    = 128.0f;             /* keeps p * (128 * v_scale) in normal f16 range */
+constexpr float kVBoost    = 64.0f;              /* 515 * 64 = 32960 <= f16 max; keeps p * (64 * v_scale) normal */
 
 struct QsaAttnArgs {
     const uint16_t* q;
@@ -120,7 +120,7 @@ __device__ __forceinline__ uint16_t qsa_gq_gate(uint16_t gb, uint16_t xb) {
  * No LDS, no barriers. */
 __device__ __forceinline__ void qsa_step_16keys(
     const uint8_t* __restrict__ kv_head, long kv_block_stride, int n_blocks,
-    const int (&blk_id)[4], uint32_t my_mask,
+    const int (&blk_id)[4], uint32_t my_mask, uint32_t stored_values,
     float mul, float vboost,
     const v8hf (&qf)[16], v8f (&acc)[16], float& m_ref, float& l_i,
     int c, int h)
@@ -137,13 +137,15 @@ __device__ __forceinline__ void qsa_step_16keys(
         if (ok) valid_blks |= (0xFu << (4 * b));
     }
     my_mask &= valid_blks;
+    stored_values &= valid_blks;
 
     /* Key pointer for QK: lane (c, h) reads key c, dims 16*t + 8*h .. +7. */
     const uint8_t* kptr = kv_head + (size_t)safe_blk[c >> 2] * kv_block_stride
                         + (size_t)(c & 3) * kRowBytes;
 
-    /* Load f16 k_scale and v_scale for key c (bytes 512..515, 4-byte aligned). */
-    const uint32_t sv = *(const uint32_t*)(kptr + 2 * kHeadDim);
+    /* Load f16 k_scale and v_scale for key c (bytes 512..515, 4-byte aligned), guarded by
+     * stored_values so unwritten tail slots on recycled pages never inject NaN/Inf scales. */
+    const uint32_t sv = ((stored_values >> c) & 1u) ? *(const uint32_t*)(kptr + 2 * kHeadDim) : 0u;
     const float ks_c  = (float)__builtin_bit_cast(_Float16, (uint16_t)(sv & 0xFFFFu));
     const float vs_c  = (float)__builtin_bit_cast(_Float16, (uint16_t)(sv >> 16));
 
@@ -224,9 +226,14 @@ __device__ __forceinline__ void qsa_step_16keys(
     }
     l_i += lsum;
 
+    /* Round pv to f16 with RNE rather than RTZ so pv does not shrink systematically below fp32 l_i. */
+    typedef _Float16 h2 __attribute__((ext_vector_type(2)));
     uint32_t pw[4];
 #pragma unroll
-    for (int e = 0; e < 8; e += 2) pw[e >> 1] = DT16<1>::pk(pv[e], pv[e + 1]);
+    for (int e = 0; e < 8; e += 2) {
+        const h2 p2 = { (_Float16)pv[e], (_Float16)pv[e + 1] };
+        pw[e >> 1] = __builtin_bit_cast(uint32_t, p2);
+    }
     const v8hf pf = DT16<1>::mk(make_uint2(pw[0], pw[1]), make_uint2(pw[2], pw[3]));
 
     /* PV: 8x load_tr_b128 directly from global int8 V cache (ZERO LDS, ZERO shuffles).
@@ -509,7 +516,7 @@ void r4d_attn_qsa_pair_ghq_i8_kernel(const QsaAttnArgs a) {
                 }
             }
             const uint32_t my_mask = (qi == 0) ? m0 : m1;
-            qsa_step_16keys(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
+            qsa_step_16keys(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask, m0 | m1,
                             mul, vboost, qf, acc, m_ref, l_i, c, h);
         }
 
@@ -539,7 +546,7 @@ void r4d_attn_qsa_pair_ghq_i8_kernel(const QsaAttnArgs a) {
                 m1 = (1u << tail1) - 1u;
             }
             const uint32_t my_mask = (qi == 0) ? m0 : m1;
-            qsa_step_16keys(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
+            qsa_step_16keys(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask, m0 | m1,
                             mul, vboost, qf, acc, m_ref, l_i, c, h);
         }
     }
@@ -733,7 +740,7 @@ void r4d_attn_qsa_quad_ghq_i8_kernel(const QsaAttnArgs a) {
 
             const uint32_t my_mask = (qi == 0) ? m0 : (qi == 1) ? m1 : (qi == 2) ? m2 : m3;
             qsa_step_16keys(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
-                            mul, vboost, qf, acc, m_ref, l_i, c, h);
+                            m0 | m1 | m2 | m3, mul, vboost, qf, acc, m_ref, l_i, c, h);
         }
 
         /* Optional partial tail pages (0..3 valid slots each): up to 4 unique tail pages fit
@@ -771,7 +778,7 @@ void r4d_attn_qsa_quad_ghq_i8_kernel(const QsaAttnArgs a) {
             };
             const uint32_t my_mask = (qi == 0) ? m0 : (qi == 1) ? m1 : (qi == 2) ? m2 : m3;
             qsa_step_16keys(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
-                            mul, vboost, qf, acc, m_ref, l_i, c, h);
+                            m0 | m1 | m2 | m3, mul, vboost, qf, acc, m_ref, l_i, c, h);
         }
     }
 

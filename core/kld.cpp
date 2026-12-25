@@ -3,12 +3,15 @@
 
 #include "rad_internal.h"
 #include "rad_plugin.h"
+#include "mm/processor.h"
+#include "server/iface.h"
 #include "text/tokenizer.h"
 
 #include "util/json.h"
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <ctime>
@@ -244,7 +247,7 @@ Kld::Kld() {
 }
 
 Kld::~Kld() {
-    for (int fd : { fd_logp_, fd_top_, fd_rows_ }) if (fd >= 0) ::close(fd);
+    for (int fd : { fd_logp_, fd_top_, fd_rows_, fd_prog_, fd_prog_kl_ }) if (fd >= 0) ::close(fd);
 }
 
 std::vector<int32_t> Kld::tokens(size_t d) const {
@@ -254,13 +257,14 @@ std::vector<int32_t> Kld::tokens(size_t d) const {
 
 int Kld::open(const Config& cfg, std::shared_ptr<const Vocab> vocab, int64_t n_vocab,
               const std::string& model) {
-    if (cfg.kld_record.empty()) return score_against(cfg.kld_ref, cfg.kld_out, n_vocab, model);
+    if (cfg.kld_record.empty())
+        return score_against(cfg.kld_ref, cfg.kld_out, n_vocab, model, cfg.kld_progress);
     RAD_TRY(load_corpus(cfg.kld_corpus, vocab));
     return record_into(cfg.kld_record, n_vocab, model, cfg.kld_top);
 }
 
 int Kld::score_against(const std::string& dir, const std::string& out, int64_t n_vocab,
-                       const std::string& model) {
+                       const std::string& model, const std::string& progress) {
     record_  = false;
     dir_     = dir;
     out_     = out;
@@ -268,6 +272,20 @@ int Kld::score_against(const std::string& dir, const std::string& out, int64_t n
     n_vocab_ = n_vocab;
     RAD_TRY(load_ref(dir_));
     size_rows();
+    progress_ = progress;
+    if (!progress_.empty()) {
+        for (auto [fd, path] : { std::pair<int*, std::string>{ &fd_prog_kl_, progress_ + ".kl" },
+                                 std::pair<int*, std::string>{ &fd_prog_, progress_ } }) {
+            *fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+            if (*fd < 0) {
+                RAD_ERR("kld: cannot create %s: %s", path.c_str(), std::strerror(errno));
+                return RAD_E_IO;
+            }
+        }
+        doc_out_.assign(docs_.size(), 0);
+        prog_off_ = 0;
+        t_open_ = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
     return RAD_OK;
 }
 
@@ -320,12 +338,73 @@ int Kld::load_corpus(const std::string& path, const std::shared_ptr<const Vocab>
         }
         /* Tokenised as the server tokenises a rendered template: control tokens parsed, nothing
          * prepended. */
+        const std::string prompt = j["prompt"].get<std::string>();
         std::vector<int32_t> ids;
-        RAD_TRY(tok.encode(j["prompt"].get<std::string>(), ids, false, true));
+        std::vector<std::string> files;
+        std::vector<int64_t> at;
+        auto pm = std::make_shared<mm::PromptMedia>();
+        if (j.contains("media")) {
+            if (!j["media"].is_array()) {
+                RAD_ERR("kld: %s line %lld: \"media\" is not a list of file names", corpus_.c_str(),
+                        (long long)lineno);
+                return RAD_E_FORMAT;
+            }
+            for (const json& f : j["media"]) {
+                if (!f.is_string()) {
+                    RAD_ERR("kld: %s line %lld: \"media\" is not a list of file names", corpus_.c_str(),
+                            (long long)lineno);
+                    return RAD_E_FORMAT;
+                }
+                files.push_back(f.get<std::string>());
+            }
+            if (!files.empty() && !media_prep_) {
+                RAD_ERR("kld: %s line %lld carries media and this run has no vision tower (a "
+                        "model with one, --mm-max-patches > 0)", corpus_.c_str(), (long long)lineno);
+                return RAD_E_UNSUPPORTED;
+            }
+        }
+        /* As the server's chat path (tokenize_with_media): each marker becomes its picture's run. */
+        const std::string marker = RAD_MEDIA_MARKER;
+        size_t pos = 0, mi = 0;
+        for (;;) {
+            const size_t m = files.empty() ? std::string::npos : prompt.find(marker, pos);
+            const std::string seg = prompt.substr(pos, m == std::string::npos ? std::string::npos : m - pos);
+            std::vector<int32_t> part;
+            if (!seg.empty()) RAD_TRY(tok.encode(seg, part, false, true));
+            ids.insert(ids.end(), part.begin(), part.end());
+            if (m == std::string::npos) break;
+            if (mi >= files.size()) {
+                RAD_ERR("kld: %s line %lld has more media markers than files", corpus_.c_str(),
+                        (long long)lineno);
+                return RAD_E_FORMAT;
+            }
+            std::shared_ptr<mm::Item> item;
+            std::string why;
+            const int s = media_prep_(files[mi], &item, &why);
+            if (s < 0 || !item) {
+                RAD_ERR("kld: %s line %lld: %s: %s", corpus_.c_str(), (long long)lineno,
+                        files[mi].c_str(), why.empty() ? rad_strerror(s) : why.c_str());
+                return s < 0 ? s : RAD_E_INVAL;
+            }
+            mm::Placed pl;
+            pl.item = item;
+            pl.tok  = (int32_t)ids.size();
+            at.push_back((int64_t)ids.size());
+            ids.insert(ids.end(), item->expand.begin(), item->expand.end());
+            pm->items.push_back(std::move(pl));
+            ++mi;
+            pos = m + marker.size();
+        }
+        if (mi != files.size()) {
+            RAD_ERR("kld: %s line %lld has %zu media files and %zu markers", corpus_.c_str(),
+                    (long long)lineno, files.size(), mi);
+            return RAD_E_FORMAT;
+        }
         int64_t from = 0;
         std::string source;
         try {
             from = j.value("score_from", (int64_t)0);
+            if (j.contains("score_tail")) from = (int64_t)ids.size() - 1 - j["score_tail"].get<int64_t>();
             source = j.value("source", std::string());
         } catch (const std::exception& e) {
             RAD_ERR("kld: %s line %lld has invalid metadata field: %s", corpus_.c_str(),
@@ -336,6 +415,13 @@ int Kld::load_corpus(const std::string& path, const std::shared_ptr<const Vocab>
             RAD_ERR("kld: %s line %lld: %zu tokens leave nothing to score from position %lld",
                     corpus_.c_str(), (long long)lineno, ids.size(), (long long)from);
             return RAD_E_FORMAT;
+        }
+        if (!files.empty()) {
+            pm->layout();
+            Doc& d = docs_.back();
+            d.media    = std::move(files);
+            d.media_at = std::move(at);
+            d.pm       = std::move(pm);
         }
     }
     if (docs_.empty()) { RAD_ERR("kld: %s holds no documents", corpus_.c_str()); return RAD_E_FORMAT; }
@@ -383,6 +469,41 @@ int Kld::record_into(const std::string& dir, int64_t n_vocab, const std::string&
 }
 
 /* ------------------------------------------------------------------ the reference (ref) */
+int Kld::prepare_media(Doc& d, const std::string& where) {
+    if (!media_prep_) {
+        RAD_ERR("kld: %s holds documents with media and this run has no vision tower (a model "
+                "with one, --mm-max-patches > 0)", where.c_str());
+        return RAD_E_UNSUPPORTED;
+    }
+    auto pm = std::make_shared<mm::PromptMedia>();
+    for (size_t i = 0; i < d.media.size(); ++i) {
+        std::shared_ptr<mm::Item> item;
+        std::string why;
+        const int s = media_prep_(d.media[i], &item, &why);
+        if (s < 0 || !item) {
+            RAD_ERR("kld: %s, document '%s': %s: %s", where.c_str(), d.source.c_str(),
+                    d.media[i].c_str(), why.empty() ? rad_strerror(s) : why.c_str());
+            return s < 0 ? s : RAD_E_INVAL;
+        }
+        const int64_t at = d.media_at[i], len = (int64_t)item->expand.size();
+        if (at < 0 || at + len > d.n ||
+            !std::equal(item->expand.begin(), item->expand.end(), tokens_.begin() + d.off + at)) {
+            RAD_ERR("kld: %s, document '%s': %s does not expand to the reference's %lld tokens at "
+                    "position %lld (another processor configuration: --image-*-pixels, "
+                    "--mm-max-patches?)", where.c_str(), d.source.c_str(), d.media[i].c_str(),
+                    (long long)len, (long long)at);
+            return RAD_E_INVAL;
+        }
+        mm::Placed pl;
+        pl.item = item;
+        pl.tok  = (int32_t)at;
+        pm->items.push_back(std::move(pl));
+    }
+    pm->layout();
+    d.pm = std::move(pm);
+    return RAD_OK;
+}
+
 int Kld::load_ref(const std::string& dir) {
     std::ifstream in(dir + "/kld.json");
     if (!in) {
@@ -430,8 +551,13 @@ int Kld::load_ref(const std::string& dir) {
             d.n          = jd.at("tokens").get<int64_t>();
             d.score_from = jd.at("score_from").get<int64_t>();
             d.row0       = jd.at("row0").get<int64_t>();
+            if (jd.contains("media")) {
+                d.media    = jd["media"].get<std::vector<std::string>>();
+                d.media_at = jd.at("media_at").get<std::vector<int64_t>>();
+            }
             if (d.n < 2 || d.score_from < 0 || d.row0 != n_rows_ || d.rows() < 1 ||
-                d.rows() > INT64_MAX - n_rows_ || d.n > INT64_MAX - n_tok) {
+                d.rows() > INT64_MAX - n_rows_ || d.n > INT64_MAX - n_tok ||
+                d.media.size() != d.media_at.size()) {
                 RAD_ERR("kld: %s/kld.json: document %zu does not follow on", dir.c_str(), docs_.size());
                 return RAD_E_FORMAT;
             }
@@ -467,6 +593,13 @@ int Kld::load_ref(const std::string& dir) {
         RAD_ERR("kld: the files in %s are missing or not the size kld.json says", dir.c_str());
         return RAD_E_FORMAT;
     }
+    size_t n_media = 0;
+    for (Doc& d : docs_) {
+        if (d.media.empty()) continue;
+        RAD_TRY(prepare_media(d, dir));
+        n_media += d.media.size();
+    }
+    if (n_media) RAD_INFO("kld: %zu pictures in the reference's documents, processed again", n_media);
     RAD_INFO("kld: scoring %lld positions over %zu documents against %s (%s, %s)",
              (long long)n_rows_, docs_.size(), dir.c_str(), ref_model_.c_str(),
              sparse_ ? fmt("its %d most likely tokens and the tail", top_).c_str()
@@ -513,6 +646,54 @@ int Kld::score(const std::vector<KldSpan>& spans, const std::vector<KldShard>& s
     if (io_err_.load()) {
         RAD_ERR("kld: reading or writing the reference in %s failed", dir_.c_str());
         return RAD_E_IO;
+    }
+    if (fd_prog_ >= 0) return progress(spans);
+    return RAD_OK;
+}
+
+int Kld::progress(const std::vector<KldSpan>& spans) {
+    for (const KldSpan& s : spans) {
+        if (s.id == 0 || s.id > docs_.size() || doc_out_[(size_t)(s.id - 1)]) continue;
+        const Doc& d = docs_[(size_t)(s.id - 1)];
+        int64_t t1 = 0;
+        double sum = 0;
+        bool all = true;
+        for (int64_t r = d.row0; r < d.row0 + d.rows() && all; ++r) all = seen_[(size_t)r] != 0;
+        if (!all) continue;
+        for (int64_t r = d.row0; r < d.row0 + d.rows(); ++r) {
+            sum += (double)kl_[(size_t)r];
+            t1 += top1_[(size_t)r];
+        }
+        doc_out_[(size_t)(s.id - 1)] = 1;
+        const size_t nb = (size_t)d.rows() * sizeof(float);
+        const auto* b = reinterpret_cast<const char*>(kl_.data() + d.row0);
+        for (size_t done = 0; done < nb;) {
+            const ssize_t w = ::write(fd_prog_kl_, b + done, nb - done);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { RAD_ERR("kld: cannot write %s.kl", progress_.c_str()); return RAD_E_IO; }
+            done += (size_t)w;
+        }
+        const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - t_open_;
+        json j;
+        j["doc"] = (int64_t)(s.id - 1);
+        j["source"] = d.source;
+        j["row0"] = d.row0;
+        j["rows"] = d.rows();
+        j["kl_sum"] = sum;
+        j["top1"] = t1;
+        j["kl_off"] = prog_off_;
+        j["t"] = std::round(t * 1000.0) / 1000.0;
+        prog_off_ += (int64_t)nb;
+        const std::string line = j.dump() + "\n";
+        for (size_t done = 0; done < line.size();) {
+            const ssize_t w = ::write(fd_prog_, line.data() + done, line.size() - done);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) {
+                RAD_ERR("kld: cannot write %s", progress_.c_str());
+                return RAD_E_IO;
+            }
+            done += (size_t)w;
+        }
     }
     return RAD_OK;
 }
@@ -758,9 +939,12 @@ int Kld::finish() {
     m["top"]            = top_;
     m["rows"]           = n_rows_;
     json docs = json::array();
-    for (const Doc& d : docs_)
-        docs.push_back({ {"source", d.source}, {"tokens", d.n}, {"score_from", d.score_from},
-                         {"row0", d.row0} });
+    for (const Doc& d : docs_) {
+        json jd = { {"source", d.source}, {"tokens", d.n}, {"score_from", d.score_from},
+                    {"row0", d.row0} };
+        if (!d.media.empty()) { jd["media"] = d.media; jd["media_at"] = d.media_at; }
+        docs.push_back(std::move(jd));
+    }
     m["docs"] = std::move(docs);
     const std::string tmp = dir_ + "/kld.json.tmp", path = dir_ + "/kld.json";
     {

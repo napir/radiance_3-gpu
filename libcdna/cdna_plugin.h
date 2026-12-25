@@ -53,6 +53,45 @@ int cdna_rad_gdn_recurrent_update      (const RadArgs*, RadStream);
 int cdna_rad_gdn_conv_recurrent_update (const RadArgs*, RadStream);
 int64_t cdna_rad_gdn_conv_recurrent_update_scratch(const RadArgs*);
 
+/* cdna_gdp*.hip (NemoChonk's gated DeltaProduct mixer) */
+int cdna_rad_gdp_update  (const RadArgs*, RadStream);
+int cdna_rad_gdp_chunk   (const RadArgs*, RadStream);
+int cdna_rad_ple_conv_w4 (const RadArgs*, RadStream);
+int cdna_rad_gdp_gate_norm_had_quant_i8g(const RadArgs*, RadStream);
+int cdna_rad_relu2_clamped_quant_fp8(const RadArgs*, RadStream);
+int cdna_rad_relu2_clamped_had_quant_i8g(const RadArgs*, RadStream);
+int cdna_rad_gate_had_quant_i8g(const RadArgs*, RadStream);
+int cdna_rad_attn_paged_rel_h128_gqa3(const RadArgs*, RadStream);
+int cdna_rad_sconv_res(const RadArgs*, RadStream);
+int cdna_rad_sconv_res_add(const RadArgs*, RadStream);
+int cdna_rad_attn_res_mix(const RadArgs*, RadStream);
+int64_t cdna_rad_loop_ctl_scratch(const RadArgs*);
+int cdna_rad_loop_ctl(const RadArgs*, RadStream);
+int cdna_rad_loop_ctl_blend(const RadArgs*, RadStream);
+int cdna_rad_plane_copy(const RadArgs*, RadStream);
+int cdna_rad_kv_clip_norm_store(const RadArgs*, RadStream);
+int cdna_rad_qr_l2_clip(const RadArgs*, RadStream);
+int cdna_rad_attn_res_mix3(const RadArgs*, RadStream);
+int cdna_shape_loop_ctl(const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_loop_ctl_blend(const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_kv_clip_norm_store(const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_qr_l2_clip(const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_attn_res_mix3(const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_attn_res_mix4(const RadParam*, int, int, RadOpdDesc*);
+int cdna_rad_attn_res_mix4(const RadArgs*, RadStream);
+int64_t cdna_rad_attn_paged_rel_h128_gqa3_scratch(const RadArgs*);
+int cdna_shape_relu2_clamped_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int cdna_rad_gemm_nt_q_quant_fp8(const RadArgs*, RadStream);
+int cdna_rad_gemm_nt_q_relu2_had_i8g(const RadArgs*, RadStream);
+int64_t cdna_rad_gemm_nt_q_epi_scratch(const RadArgs*);
+int cdna_rad_wres_read_had_quant_i8g(const RadArgs*, RadStream);
+int cdna_rad_wres_read_had_quant_i8g_dual(const RadArgs*, RadStream);
+int cdna_shape_wres_read_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_wres_read_had_quant_i8g_dual(const RadParam*, int, int, RadOpdDesc*);
+int cdna_rad_router_sigmoid_topk_scatter(const RadArgs*, RadStream);
+int cdna_rad_router_sigmoid_gemm_topk_scatter(const RadArgs*, RadStream);
+int64_t cdna_rad_gdp_update_scratch(const RadArgs*);
+
 /* cdna_quant.hip */
 int cdna_rad_quant_act_fp8      (const RadArgs*, RadStream);
 int cdna_rad_quant_act_i8g      (const RadArgs*, RadStream);
@@ -78,6 +117,8 @@ int cdna_rad_gemm_nt_bf16_smalln(const RadArgs*, RadStream);
 int cdna_rad_router_gemm_topk_scatter(const RadArgs*, RadStream);
 int cdna_rad_hc_read           (const RadArgs*, RadStream);
 int cdna_rad_moe_gemm_w4nl     (const RadArgs*, RadStream);
+int cdna_rad_moe_gemm_mxfp4    (const RadArgs*, RadStream);
+int cdna_layout_moe_mxfp4      (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
 int64_t cdna_rad_moe_gemm_w4nl_scratch(const RadArgs*);
 int cdna_layout_moe_cb   (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
 int cdna_relayout_moe_cb (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
@@ -152,6 +193,16 @@ int cdna_unrelayout_gemm_nt_q_w4s       (const RadParam*, int, int, const RadEnc
 /* cdna_vae2d.hip */
 int cdna_rad_conv2d_nhwc (const RadArgs*, RadStream);
 int cdna_shape_conv2d_nhwc(const RadParam*, int, int, RadOpdDesc*);
+
+/* cdna_sdsa.hip, cdna_dsa_index.hip: NemoChonk's sparse attention and the DSA indexer */
+int cdna_rad_dsa_quant_pow2   (const RadArgs*, RadStream);
+int cdna_rad_kv_store_fp8ds   (const RadArgs*, RadStream);
+int cdna_rad_dsa_index_store  (const RadArgs*, RadStream);
+int cdna_rad_mqa_attn_sparse  (const RadArgs*, RadStream);
+int64_t cdna_rad_mqa_attn_sparse_scratch(const RadArgs*);
+int cdna_rad_dsa_token_score  (const RadArgs*, RadStream);
+int cdna_rad_dsa_token_select (const RadArgs*, RadStream);
+int64_t cdna_rad_dsa_token_select_scratch(const RadArgs*);
 
 /* cdna_attn_cross.hip */
 int cdna_rad_attn_cross(const RadArgs*, RadStream);
@@ -253,6 +304,9 @@ int cdna_rad_attn_dense(const RadArgs*, RadStream);
 /* ---- RadShapeFn declarations (cdna_shapes.cpp) ---------------------------------------------- */
 int cdna_shape_rmsnorm_quant_fp8    (const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_rmsnorm_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_gdp_gate_norm_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_unary(const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_relu2_clamped_quant_fp8(const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_embed_lookup         (const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_gemm_nt_bias         (const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_attn_dense           (const RadParam*, int, int, RadOpdDesc*);
@@ -267,6 +321,19 @@ int cdna_shape_gemm_nt              (const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_gemm_nt_q_fp8        (const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_gemm_nt_q_i8a8       (const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_attn_paged           (const RadParam*, int, int, RadOpdDesc*);
+
+
+/* NemoChonk (mistrallarge5) elementwise ops: cdna_nemochonk_elem.hip, ported from libr4d. */
+int cdna_rad_relu2_clamped(const RadArgs*, RadStream);
+int cdna_rad_embed_attn(const RadArgs*, RadStream);
+int cdna_rad_gemm_nt_f32(const RadArgs*, RadStream);
+int cdna_rad_router_sigmoid_topk(const RadArgs*, RadStream);
+int cdna_rad_wres_read(const RadArgs*, RadStream);
+int cdna_rad_wres_write(const RadArgs*, RadStream);
+int cdna_rad_wres_write_read_rmsnorm(const RadArgs*, RadStream);
+int cdna_shape_wres_read(const RadParam*, int, int operand, RadOpdDesc*);
+int cdna_shape_wres_write(const RadParam*, int, int operand, RadOpdDesc*);
+int cdna_shape_wres_write_read_rmsnorm(const RadParam*, int, int operand, RadOpdDesc*);
 
 #ifdef __cplusplus
 }

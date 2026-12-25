@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -263,6 +264,39 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
     const char* vmt = rad_meta_gets(&m, "vision_config.model_type", "");
     const char* mt  = rad_meta_gets(&m, "model_type", "");
 
+    /* Pixtral in Mistral's native release (params.json's `vision_encoder` block, flattened by
+     * meta_from_params_json; NemoChonk's mistrallarge5): mistral_common's ImageEncoder is the
+     * processor (nemochonk-ref spec mtp_vision_io.md §2.6), its geometry tekken.json's `image`
+     * section, which repeats vision_encoder's patch_size / max_image_size / spatial_merge_size.
+     * The placeholder ids are the block's own; the spellings are tekken's. */
+    if (!std::strcmp(rad_meta_gets(&m, "mistral.params_json", ""), "1") &&
+        rad_meta_geti(&m, "vision_encoder.hidden_size", 0) > 0) {
+        family = Family::Pixtral;
+        pixtral_mistral_common = true;
+        patch = (int32_t)rad_meta_geti(&m, "vision_encoder.patch_size", 0);
+        merge = (int32_t)rad_meta_geti(&m, "vision_encoder.spatial_merge_size", 0);
+        temporal = 1;
+        if (patch != 14 || merge != 2)
+            return fail(RAD_E_UNSUPPORTED, "Mistral's Pixtral processor is served for patch 14 "
+                                           "and merge 2");
+        pixtral_longest_edge = (int32_t)rad_meta_geti(
+            &m, "vision_encoder.max_image_size",
+            rad_meta_geti(&m, "vision_encoder.image_size", 0));
+        tok_image = (int32_t)rad_meta_geti(&m, "vision_encoder.image_token_id", -1);
+        image_token = "[IMG]";
+        image_break_token = "[IMG_BREAK]";
+        image_end_token = "[IMG_END]";
+        /* mistral_common's DATASET_MEAN / DATASET_STD, the CLIP statistics. */
+        for (int i = 0; i < 3; ++i) {
+            mean[i] = kClipMean[i];
+            stdv[i] = kClipStd[i];
+        }
+        const int64_t f2 = (int64_t)factor() * factor();
+        const int64_t cap = (int64_t)pixtral_longest_edge * pixtral_longest_edge;
+        set_bands(f2, cap, f2, cap);
+        return check(why);
+    }
+
     /* Pixtral (Mistral3 / Ministral3 and NemoChonk) has a compound match predicate. */
     const bool pixtral_mistral3 =
         !std::strcmp(mt, "mistral3") &&
@@ -450,14 +484,30 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
         tok_video_start = (int32_t)rad_meta_geti(&m, "video_start_token_id", -1);
         tok_video_end   = (int32_t)rad_meta_geti(&m, "video_end_token_id", -1);
         tok_video_sep   = (int32_t)rad_meta_geti(&m, "video_frame_separator_token_id", -1);
+        const int64_t vcr = meta_geti_any(m, {
+            "vision_config.video_compression_ratio",
+            "processor.video_processor.video_compression_ratio" }, 1);
+        if (vcr < 1)
+            return fail(RAD_E_INVAL, "vision_config.video_compression_ratio must be a positive "
+                        "perfect square");
+        int64_t vp = (int64_t)std::sqrt((double)vcr);
+        while (vp > 0 && vp > vcr / vp) --vp;
+        while (vp + 1 <= vcr / (vp + 1)) ++vp;
+        if (vp < 1 || vcr % vp != 0 || vcr / vp != vp)
+            return fail(RAD_E_INVAL, "vision_config.video_compression_ratio must be a positive "
+                        "perfect square");
+        if (vcr != 1 && vcr != 4)
+            return fail(RAD_E_UNSUPPORTED, "museglimmer serves video_compression_ratio 1 or 4");
+        video_compression_ratio = (int32_t)vcr;
         max_image_tokens = (int32_t)rad_meta_geti(&m, "processor.image_processor.max_image_tokens", 4096);
         max_frame_rows   = (int32_t)rad_meta_geti(&m, "processor.video_processor.max_video_frame_tokens", 144);
         max_frames       = (int32_t)rad_meta_geti(&m, "processor.video_processor.num_frames", 96);
         fps              = rad_meta_getf(&m, "processor.video_processor.fps", 2.0);
         min_frames       = temporal;
         const int64_t f2 = (int64_t)factor() * factor();
+        const int64_t vf2 = (int64_t)video_factor() * video_factor();
         set_bands(f2, std::max<int64_t>(f2, (int64_t)std::max(1, max_image_tokens) * f2),
-                  f2, std::max<int64_t>(f2, (int64_t)std::max(1, max_frame_rows) * f2));
+                  vf2, std::max<int64_t>(vf2, (int64_t)std::max(1, max_frame_rows) * vf2));
         return finish(spec->check_label,
                       (max_image_tokens < 1 || max_frame_rows < 1)
                       ? "max_image_tokens and max_video_frame_tokens must be positive" : "");
@@ -568,6 +618,15 @@ int VisionConfig::check(std::string* why) const {
                       ") is not a range of whole merged patches");
         if (!(max_pixels_tolerance > 0.0) || max_segment_patches <= 0)
             return no("max_pixels_tolerance and max_num_patches must be positive");
+    }
+    if (family == Family::MuseGlimmer) {
+        const int32_t vp = video_pool_factor();
+        if (video_compression_ratio < 1 || (int64_t)vp * vp != video_compression_ratio)
+            return no("vision_config.video_compression_ratio must be a positive perfect square");
+        if (video_compression_ratio != 1 && video_compression_ratio != 4)
+            return no("museglimmer serves video_compression_ratio 1 or 4");
+        if (max_image_tokens < 1 || max_frame_rows < 1)
+            return no("max_image_tokens and max_video_frame_tokens must be positive");
     }
     if (family == Family::UnlimitedOcr) {
         if (patch <= 0 || downsample <= 0 || merge != downsample)
@@ -1837,14 +1896,25 @@ int Processor::init(const VisionConfig& cfg,
                 cfg_.tok_video_end < 0 || cfg_.tok_video_sep < 0)
                 return RAD_E_NOTFOUND;
         }
+        const int32_t vp = cfg_.video_pool_factor();
+        if (cfg_.video_compression_ratio < 1 ||
+            (int64_t)vp * vp != cfg_.video_compression_ratio)
+            return RAD_E_INVAL;
+        if (cfg_.video_compression_ratio != 1 && cfg_.video_compression_ratio != 4)
+            return RAD_E_UNSUPPORTED;
         const int64_t pass_tok = cfg.max_patches / ((int64_t)cfg.merge * cfg.merge);
-        if (pass_tok < 1 || (int64_t)cfg_.max_frame_rows * cfg.merge * cfg.merge > cfg.max_patches)
+        const int64_t v_per_row =
+            (int64_t)cfg.merge * cfg.merge * cfg_.video_compression_ratio;
+        const int64_t pass_vtok = cfg.max_patches / v_per_row;
+        if (pass_tok < 1 || pass_vtok < 1 || cfg_.max_image_tokens < 1 ||
+            cfg_.max_frame_rows < 1 ||
+            (int64_t)cfg_.max_frame_rows * v_per_row > cfg.max_patches)
             return RAD_E_INVAL;
         if (cfg_.max_image_tokens > pass_tok) cfg_.max_image_tokens = (int32_t)pass_tok;
         if (cfg_.max_video_patches <= 0)
             cfg_.max_video_patches =
                 (int64_t)((cfg.max_frames + cfg.temporal - 1) / cfg.temporal) *
-                (int64_t)cfg_.max_frame_rows * cfg.merge * cfg.merge;
+                (int64_t)cfg_.max_frame_rows * v_per_row;
         encode_text_ = std::move(encode_text);
         return RAD_OK;
     }
@@ -2426,6 +2496,7 @@ int Processor::image_glm5next(const Frame& f, std::shared_ptr<Item>* out, std::s
 int Processor::image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const {
     const VisionConfig& c = cfg_;
     RAD_TRY(check_rgb_frame(c, f, out, "Pixtral", why));
+    if (c.pixtral_mistral_common) return image_pixtral_mistral(f, out, why);
     const double ratio =
         std::max((double)f.h / c.pixtral_longest_edge, (double)f.w / c.pixtral_longest_edge);
     int64_t h = f.h, w = f.w;
@@ -2451,6 +2522,168 @@ int Processor::image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::st
             lut[ch][v] = rad_f32_to_bf16((scaled - c.mean[ch]) / c.stdv[ch]);
         }
     pack_raster_patches(resized, c.patch, lut, it.get());
+    it->seg_at.push_back(0);
+    for (int y = 0; y < it->rows_h; ++y) {
+        for (int x = 0; x < it->rows_w; ++x) {
+            it->row_tokens.push_back((int32_t)it->expand.size());
+            it->expand.push_back(c.tok_image);
+        }
+        it->expand.push_back(y + 1 == it->rows_h ? c.tok_end : c.tok_break);
+    }
+    content_key(*it, &it->key_hi, &it->key_lo);
+    *out = std::move(it);
+    return RAD_OK;
+}
+
+/* OpenCV's cv2.resize(src_f32, (dw, dh), interpolation=INTER_AREA) on an 8-bit RGB picture
+ * converted to float, as mistral_common's transform_image calls it (modules/imgproc/src/resize.cpp,
+ * hal::resize): an unchanged size copies; when neither side grows it is the true area average
+ * (resizeAreaFast_ for whole-number factors, else computeResizeAreaTab's fractional cells);
+ * otherwise it is OpenCV's linear emulation of area (sx = floor(dx * scale), fx = (dx + 1) -
+ * (sx + 1) / scale wrapped into [0, 1), edges clamped). Float arithmetic in OpenCV's order, so
+ * the result matches to float rounding. `out` is [dh, dw, 3]. */
+void resize_area_cv(const Frame& src, int32_t dw, int32_t dh, std::vector<float>* out) {
+    const int32_t sw = src.w, sh = src.h;
+    out->assign((size_t)dw * dh * 3, 0.0f);
+    float* d = out->data();
+    auto S = [&](int64_t y, int64_t x, int c) {
+        return (float)src.rgb[((size_t)y * sw + (size_t)x) * 3 + c];
+    };
+    if (sw == dw && sh == dh) {
+        for (size_t i = 0; i < out->size(); ++i) d[i] = (float)src.rgb[i];
+        return;
+    }
+    const double inv_x = (double)dw / sw, inv_y = (double)dh / sh;
+    const double scale_x = 1. / inv_x, scale_y = 1. / inv_y;
+    const int iscale_x = (int)std::lround(scale_x), iscale_y = (int)std::lround(scale_y);
+    const bool fast = std::abs(scale_x - iscale_x) < DBL_EPSILON &&
+                      std::abs(scale_y - iscale_y) < DBL_EPSILON;
+    if (scale_x >= 1 && scale_y >= 1) {
+        if (fast) {
+            const float k = 1.f / (float)(iscale_x * iscale_y);
+            for (int32_t y = 0; y < dh; ++y)
+                for (int32_t x = 0; x < dw; ++x)
+                    for (int c = 0; c < 3; ++c) {
+                        float sum = 0;
+                        for (int sy = 0; sy < iscale_y; ++sy)
+                            for (int sx = 0; sx < iscale_x; ++sx)
+                                sum += S((int64_t)y * iscale_y + sy, (int64_t)x * iscale_x + sx, c);
+                        d[((size_t)y * dw + x) * 3 + c] = sum * k;
+                    }
+            return;
+        }
+        struct Tab { int di, si; float alpha; };
+        auto tab = [](int ssize, int dsize, double scale) {
+            std::vector<Tab> t;
+            for (int dx = 0; dx < dsize; ++dx) {
+                const double fsx1 = dx * scale, fsx2 = fsx1 + scale;
+                const double cell = std::min(scale, ssize - fsx1);
+                int sx1 = (int)std::ceil(fsx1), sx2 = (int)std::floor(fsx2);
+                sx2 = std::min(sx2, ssize - 1);
+                sx1 = std::min(sx1, sx2);
+                if (sx1 - fsx1 > 1e-3) t.push_back({dx, sx1 - 1, (float)((sx1 - fsx1) / cell)});
+                for (int sx = sx1; sx < sx2; ++sx) t.push_back({dx, sx, (float)(1.0 / cell)});
+                if (fsx2 - sx2 > 1e-3)
+                    t.push_back({dx, sx2, (float)(std::min(std::min(fsx2 - sx2, 1.), cell) / cell)});
+            }
+            return t;
+        };
+        const std::vector<Tab> xt = tab(sw, dw, scale_x), yt = tab(sh, dh, scale_y);
+        std::vector<float> row((size_t)dw * 3), acc((size_t)dw * 3);
+        size_t k = 0;
+        for (int32_t dy = 0; dy < dh; ++dy) {
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            for (; k < yt.size() && yt[k].di == dy; ++k) {
+                std::fill(row.begin(), row.end(), 0.0f);
+                for (const Tab& t : xt)
+                    for (int c = 0; c < 3; ++c)
+                        row[(size_t)t.di * 3 + c] += S(yt[k].si, t.si, c) * t.alpha;
+                const float beta = yt[k].alpha;
+                for (size_t i = 0; i < acc.size(); ++i) acc[i] += beta * row[i];
+            }
+            std::copy(acc.begin(), acc.end(), d + (size_t)dy * dw * 3);
+        }
+        return;
+    }
+    /* Some side grows: the linear emulation, coefficients per axis in float as OpenCV keeps them. */
+    auto coeffs = [](int ssize, int dsize, double scale, double inv, std::vector<int>* ofs,
+                     std::vector<float>* f) {
+        ofs->resize((size_t)dsize);
+        f->resize((size_t)dsize);
+        for (int dx = 0; dx < dsize; ++dx) {
+            int sx = (int)std::floor(dx * scale);
+            float fx = (float)((dx + 1) - (sx + 1) * inv);
+            fx = fx <= 0 ? 0.f : fx - (float)std::floor(fx);
+            if (sx >= ssize - 1) { fx = 0; sx = ssize - 1; }
+            (*ofs)[(size_t)dx] = sx;
+            (*f)[(size_t)dx] = fx;
+        }
+    };
+    std::vector<int> xo, yo;
+    std::vector<float> xf, yf;
+    coeffs(sw, dw, scale_x, inv_x, &xo, &xf);
+    coeffs(sh, dh, scale_y, inv_y, &yo, &yf);
+    std::vector<float> r0((size_t)dw * 3), r1((size_t)dw * 3);
+    auto hrow = [&](int64_t sy, std::vector<float>& r) {
+        for (int32_t x = 0; x < dw; ++x) {
+            const int sx = xo[(size_t)x];
+            const float a1 = xf[(size_t)x], a0 = 1.f - a1;
+            for (int c = 0; c < 3; ++c)
+                r[(size_t)x * 3 + c] = sx + 1 < sw ? S(sy, sx, c) * a0 + S(sy, sx + 1, c) * a1
+                                                   : S(sy, sx, c) * a0;
+        }
+    };
+    for (int32_t y = 0; y < dh; ++y) {
+        const int sy = yo[(size_t)y];
+        const float b1 = yf[(size_t)y], b0 = 1.f - b1;
+        hrow(std::min(sy, sh - 1), r0);
+        hrow(std::min(sy + 1, sh - 1), r1);
+        for (size_t i = 0; i < r0.size(); ++i)
+            d[(size_t)y * dw * 3 + i] = r0[i] * b0 + r1[i] * b1;
+    }
+}
+
+/* mistral_common's ImageEncoder (>= 2.0.0rc1, tokens/tokenizers/image.py): a picture over
+ * max_image_size on either side is scaled by the larger ratio with Python's round (half to even,
+ * at least 1 pixel); each side then ceils to whole merged patches, the picture is resized there
+ * with resize_area_cv, and every value is (v / 255 - mean) / std in float32, rounded to bf16.
+ * Placeholders as image_pixtral's: [IMG] x cols then [IMG_BREAK] per merged row, the last break
+ * [IMG_END]. */
+int Processor::image_pixtral_mistral(const Frame& f, std::shared_ptr<Item>* out,
+                                     std::string* why) const {
+    const VisionConfig& c = cfg_;
+    int64_t w = f.w, h = f.h;
+    const double ratio = std::max((double)h / c.pixtral_longest_edge,
+                                  (double)w / c.pixtral_longest_edge);
+    if (ratio > 1) {
+        w = std::max<int64_t>((int64_t)std::nearbyint((double)w / ratio), 1);
+        h = std::max<int64_t>((int64_t)std::nearbyint((double)h / ratio), 1);
+    }
+    const int64_t factor = c.factor();
+    w = ((w - 1) / factor + 1) * factor;
+    h = ((h - 1) / factor + 1) * factor;
+    if (h <= 0 || w <= 0 || (h / c.patch) * (w / c.patch) > c.max_patches) {
+        if (why) *why = "Pixtral image is empty after resize or exceeds one encoder pass";
+        return RAD_E_INVAL;
+    }
+    std::vector<float> px;
+    resize_area_cv(f, (int32_t)w, (int32_t)h, &px);
+    auto it = make_grid_item(c, Kind::Image, 1, (int32_t)(h / c.patch), (int32_t)(w / c.patch),
+                             /*rope_1d=*/true, /*raster=*/true);
+    const int32_t P = c.patch;
+    const int64_t raw = 3LL * P * P, tail = it->patch_dim - raw;
+    it->pixels.assign((size_t)it->n_patch * (size_t)it->patch_dim, 0);
+    uint16_t* dst = it->pixels.data();
+    for (int py = 0; py < it->grid_h; ++py)
+        for (int pxi = 0; pxi < it->grid_w; ++pxi) {
+            for (int ch = 0; ch < 3; ++ch)
+                for (int y = 0; y < P; ++y)
+                    for (int x = 0; x < P; ++x) {
+                        const float v = px[((size_t)(py * P + y) * w + pxi * P + x) * 3 + ch];
+                        *dst++ = rad_f32_to_bf16((v / 255.0f - c.mean[ch]) / c.stdv[ch]);
+                    }
+            dst += tail;
+        }
     it->seg_at.push_back(0);
     for (int y = 0; y < it->rows_h; ++y) {
         for (int x = 0; x < it->rows_w; ++x) {
@@ -2505,7 +2738,11 @@ int Processor::image_deepseek41(const Frame& f, std::shared_ptr<Item>* out, std:
     }
     int64_t bh = 0, bw = 0;
     ds41_plan(h, w, c.patch, c.merge, c.max_image_tokens, &bh, &bw);
-    if (bh <= 0 || bw <= 0 || (bh / c.patch) * (bw / c.patch) > c.max_patches) {
+    const int64_t gh = bh / c.patch, gw = bw / c.patch;
+    const int64_t rh = (gh + c.merge - 1) / c.merge;
+    const int64_t rw = (gw + c.merge - 1) / c.merge;
+    if (bh <= 0 || bw <= 0 || gh * gw > c.max_patches ||
+        rh * rw > c.max_patches / ((int64_t)c.merge * c.merge)) {
         if (why) *why = "DeepSeek-V4.1 image is empty after resize or exceeds one encoder pass";
         return RAD_E_INVAL;
     }
@@ -2731,9 +2968,15 @@ int Processor::video_muse(const Video& v, std::shared_ptr<Item>* out, std::strin
     std::vector<int64_t> idx;
     RAD_TRY(pad_video_frames(v, c.temporal, &frames, &idx, why));
     int64_t h = 0, w = 0;
-    RAD_TRY(muse_size(v.frames[0].h, v.frames[0].w, c.factor(), c.max_frame_rows, &h, &w, why));
+    RAD_TRY(muse_size(v.frames[0].h, v.frames[0].w, c.video_factor(), c.max_frame_rows, &h, &w, why));
     auto it = make_grid_item(c, Kind::Video, (int32_t)(frames.size() / (size_t)c.temporal),
                              (int32_t)(h / c.patch), (int32_t)(w / c.patch));
+    if (c.video_compression_ratio > 1) {
+        const int32_t vm = c.merge * c.video_pool_factor();
+        it->rows_h   = it->grid_h / vm;
+        it->rows_w   = it->grid_w / vm;
+        it->seg_rows = it->rows_h * it->rows_w;
+    }
     if (const int st = check_video_patches(c, (int64_t)it->grid_h * it->grid_w, *it, why);
         st != RAD_OK)
         return st;
@@ -2913,7 +3156,8 @@ int Processor::video_hy(const Video& v, std::shared_ptr<Item>* out, std::string*
     return RAD_OK;
 }
 
-int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::string* why) const {
+int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::string* why,
+                          int64_t max_frame_pixels) const {
     const VisionConfig& c = cfg_;
     if (c.family == Family::Gemma4) return video_gemma4(v, out, why);
     if (c.family == Family::Radio) return video_radio(v, out, why);
@@ -2936,6 +3180,11 @@ int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::strin
         const int64_t per = std::max<int64_t>(std::min(cap, share),
                                               (int64_t)((double)c.video_min_pixels * 1.05));
         max_px = per * nf;
+    }
+    if (max_frame_pixels > 0) {
+        const int64_t floor_per = (int64_t)((double)c.video_min_pixels * 1.05);
+        const int64_t per = std::max<int64_t>(max_frame_pixels, floor_per);
+        max_px = std::min(max_px, per * nf);
     }
     int64_t h = 0, w = 0;
     RAD_TRY(smart_resize_video(nf, v.frames[0].h, v.frames[0].w, c.temporal, c.factor(),
@@ -3000,6 +3249,12 @@ int Processor::image(const uint8_t* bytes, size_t n, int32_t image_tokens,
         FrameRGBA fa;
         RAD_TRY(decode_image_rgba(bytes, n, cfg_.max_source_pixels, &fa, why));
         composite_checkerboard(fa, &f);
+    } else if (cfg_.family == Family::Pixtral && cfg_.pixtral_mistral_common) {
+        /* mistral_common's _convert_to_rgb: alpha pasted onto white (PIL's paste with the
+         * picture's own mask); an opaque picture is its RGB. */
+        FrameRGBA fa;
+        RAD_TRY(decode_image_rgba(bytes, n, cfg_.max_source_pixels, &fa, why));
+        composite_white(fa, &f);
     } else {
         RAD_TRY(decode_image(bytes, n, cfg_.max_source_pixels, &f, why));
     }
@@ -3014,18 +3269,31 @@ int Processor::image(const uint8_t* bytes, size_t n, int32_t image_tokens,
 }
 
 namespace {
-/* A picture's sides for a video encoder: the longer one scaled to at most `max_side`, aspect
- * kept, then each floored to a multiple of `ratio`, at least one multiple. */
+/* A picture or video frame's sides for a video VAE encoder: scaled down (never upscaled) to fit
+ * within the `max_side * max_side` pixel-area budget with aspect kept, then each floored to a
+ * multiple of `ratio`, at least one multiple. Using area rather than max(w, h) lets 9:16/16:9
+ * reference videos keep ~7x more detail within the same VAE volume budget (e.g. 384x672 for
+ * max_side=512). */
 void encoder_sides(int32_t fw, int32_t fh, int32_t ratio, int32_t max_side, int32_t* w,
                    int32_t* h) {
+    const int64_t max_area = (int64_t)max_side * (int64_t)max_side;
+    const int64_t src_area = (int64_t)fw * (int64_t)fh;
+    double scale = src_area > max_area ? std::sqrt((double)max_area / (double)src_area) : 1.0;
+    const int32_t max_edge = std::max(max_side * 2, ratio);
     const int32_t longest = std::max(fw, fh);
-    const double  scale = longest > max_side ? (double)max_side / (double)longest : 1.0;
+    if (longest * scale > max_edge) scale = (double)max_edge / (double)longest;
     auto snap = [&](int32_t s) {
         const int64_t v = (int64_t)std::floor(s * scale) / ratio * ratio;
-        return (int32_t)std::min<int64_t>(std::max<int64_t>(v, ratio), max_side / ratio * ratio);
+        return (int32_t)std::max<int64_t>(v, ratio);
     };
-    *w = snap(fw);
-    *h = snap(fh);
+    int32_t rw = snap(fw), rh = snap(fh);
+    while ((int64_t)rw * (int64_t)rh > max_area && (rw > ratio || rh > ratio)) {
+        if (rw >= rh && rw > ratio) rw -= ratio;
+        else if (rh > ratio) rh -= ratio;
+        else break;
+    }
+    *w = rw;
+    *h = rh;
 }
 }  /* namespace */
 
@@ -3154,7 +3422,7 @@ std::vector<int64_t> muse_sample_cb(const VideoInfo& info, const void* user) {
 }  /* namespace */
 
 int Processor::video(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out,
-                     std::string* why) const {
+                     std::string* why, int64_t max_frame_pixels) const {
     if (cfg_.family != Family::QwenVL && cfg_.family != Family::Gemma4 &&
         cfg_.family != Family::Radio && cfg_.family != Family::MuseGlimmer) {
         if (why) *why = "this model's processor takes pictures, not video";
@@ -3164,12 +3432,12 @@ int Processor::video(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out,
     if (cfg_.family == Family::MuseGlimmer) {
         const SampleArgs a{ cfg_.fps, cfg_.min_frames, cfg_.max_frames, false, cfg_.temporal };
         RAD_TRY(decode_video(bytes, n, muse_sample_cb, &a, cfg_.max_source_pixels, &v, why));
-        return video_from(v, out, why);
+        return video_from(v, out, why, max_frame_pixels);
     }
     const SampleArgs a{ cfg_.fps, cfg_.min_frames, cfg_.max_frames,
                         cfg_.family == Family::Gemma4, cfg_.temporal };
     RAD_TRY(decode_video(bytes, n, sample_cb, &a, cfg_.max_source_pixels, &v, why));
-    return video_from(v, out, why);
+    return video_from(v, out, why, max_frame_pixels);
 }
 
 /* ================================================================== audio */
@@ -3251,13 +3519,62 @@ static int unified_from_meta(const RadModelMeta& m, AudioConfig* c, std::string*
     return RAD_OK;
 }
 
+/* CohereAsrFeatureExtractor's framing: processor_config.json's `feature_extractor`, and the
+ * encoder's own subsampling factor from `encoder_config` (the container's `processor.` prefix, as
+ * for Qwen3-ASR). The clip cap is the extractor's `max_audio_clip_s`: the transcription route cuts
+ * a longer recording at that length, so one clip is never longer than one encoder pass. */
+static int cohere_from_meta(const RadModelMeta& m, AudioConfig* c, std::string* why) {
+    auto gi = [&](const char* k, int64_t d) {
+        char key[128];
+        std::snprintf(key, sizeof key, "processor.feature_extractor.%s", k);
+        return rad_meta_geti(&m, key, d);
+    };
+    c->family       = AudioFamily::CohereAsr;
+    c->rate         = (int32_t)gi("sampling_rate", 16000);
+    c->hop          = (int32_t)gi("hop_length", 160);
+    c->fft          = (int32_t)gi("n_fft", 512);
+    c->win_length   = (int32_t)gi("win_length", c->fft);
+    c->frame_length = c->win_length;
+    c->n_mels       = (int32_t)gi("feature_size",
+                                  rad_meta_geti(&m, "encoder_config.num_mel_bins", 128));
+    c->preemphasis  = rad_meta_getf(&m, "processor.feature_extractor.preemphasis", 0.97);
+    c->dither       = rad_meta_getf(&m, "processor.feature_extractor.dither", 0.0);
+    c->min_freq     = 0.0;
+    c->max_freq     = 8000.0;
+    c->mel_floor    = std::ldexp(1.0, -24);       /* the extractor's LOG_ZERO_GUARD_VALUE */
+    const int64_t clip_s = rad_meta_getf(&m, "processor.feature_extractor.max_audio_clip_s", 35.0);
+    c->max_samples  = (int64_t)(clip_s * (double)c->rate);
+    c->merge        = (int32_t)rad_meta_geti(&m, "processor.subsampling_factor",
+                                             rad_meta_geti(&m, "encoder_config.subsampling_factor", 8));
+    /* The word times' constants: the reference processor's, and the word-start token the blank is
+     * spelled by (processor_config.json's prompt_slots, whose `language.auto` names no blank). */
+    c->align_word = rad_meta_gets(&m, "processor.word_start_token", "\xe2\x96\x81");
+    c->align_window = rad_meta_getf(&m, "processor.word_boundary_window_frames", 48.0);
+    c->align_penalty = rad_meta_getf(&m, "processor.word_boundary_penalty", 0.05);
+    c->align_min_duration =
+        rad_meta_geti(&m, "processor.word_boundary_min_duration_frames", 6);
+    if (c->rate <= 0 || c->hop <= 0 || c->fft < 2 || (c->fft & (c->fft - 1)) != 0 ||
+        c->win_length <= 1 || c->win_length > c->fft || c->n_mels <= 0 || c->merge <= 0 ||
+        c->max_samples <= 0 || c->preemphasis < 0.0 || c->dither < 0.0 ||
+        2.0 * c->max_freq > (double)c->rate) {
+        if (why) *why = "the container's Cohere Transcribe feature configuration is incomplete or "
+                        "inconsistent (sampling_rate, n_fft, win_length, hop_length, feature_size, "
+                        "subsampling_factor, max_audio_clip_s)";
+        return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+
 int AudioConfig::from_meta(const RadModelMeta& m, std::string* why) {
+    const char* enc = rad_meta_gets(&m, "encoder_config.model_type", "");
+    if (enc && !std::strcmp(enc, "cohere_asr_v2_encoder")) return cohere_from_meta(m, this, why);
     const char* mt = rad_meta_gets(&m, "audio_config.model_type", "");
     if (mt && !std::strcmp(mt, "qwen3_asr_encoder")) return qwen3asr_from_meta(m, this, why);
     if (mt && !std::strcmp(mt, "gemma4_unified_audio")) return unified_from_meta(m, this, why);
     if (!mt || std::strcmp(mt, "gemma4_audio")) {
         if (why) *why = "the container states no audio tower this processor knows (audio_config."
-                        "model_type gemma4_audio, gemma4_unified_audio or qwen3_asr_encoder)";
+                        "model_type gemma4_audio, gemma4_unified_audio or qwen3_asr_encoder, or "
+                        "encoder_config.model_type cohere_asr_v2_encoder)";
         return RAD_E_NOTFOUND;
     }
     /* preprocessor_config.json's keys (`preprocessor.`), else processor_config.json's
@@ -3401,6 +3718,10 @@ int Processor::init_audio(const AudioConfig& cfg, std::string* why) {
         return RAD_OK;
     }
     const bool qwen = cfg.family == AudioFamily::Qwen3ASR;
+    /* Cohere Transcribe 2 shares Qwen3-ASR's Slaney mel bank (transformers' `norm="slaney"`,
+     * `mel_scale="slaney"` over 0 to 8 kHz) and runs the radix-2 transform its power-of-two n_fft
+     * allows. */
+    const bool slaney = qwen || cfg.family == AudioFamily::CohereAsr;
     /* Gemma 4's FFT is radix 2; Qwen3-ASR's runs mixed radix over any length. */
     if (!qwen && (cfg.fft < 2 || (cfg.fft & (cfg.fft - 1)) != 0))
         return refuse(RAD_E_UNSUPPORTED, "the feature extractor's " + std::to_string(cfg.fft) +
@@ -3420,16 +3741,20 @@ int Processor::init_audio(const AudioConfig& cfg, std::string* why) {
             return refuse(RAD_E_INVAL, "the clip's opening or closing token is unresolved");
         acfg_.max_samples = cfg.max_frames / staged * cfg.chunk * cfg.hop;
     }
-    /* np.hanning(frame_length + 1)[:-1] -- torch.hann_window's periodic window -- stored as
-     * float32. */
-    hann_.resize((size_t)cfg.frame_length);
-    for (int32_t i = 0; i < cfg.frame_length; ++i)
+    /* The window, stored as float32. Gemma 4's and Qwen3-ASR's are torch.hann_window's periodic
+     * window (np.hanning(frame_length + 1)[:-1]); Cohere Transcribe 2's is the symmetric one,
+     * torch.hann_window(win_length, periodic = false), whose last sample is zero -- the window
+     * torch.stft centres in its n_fft. */
+    const int32_t win = cfg.win_length > 0 ? cfg.win_length : cfg.frame_length;
+    const bool    symmetric = cfg.family == AudioFamily::CohereAsr;
+    hann_.resize((size_t)win);
+    for (int32_t i = 0; i < win; ++i)
         hann_[(size_t)i] = (float)(0.5 - 0.5 * std::cos(2.0 * M_PI * (double)i /
-                                                        (double)cfg.frame_length));
+                                                        (double)(symmetric ? win - 1 : win)));
     /* transformers' mel_filter_bank: triangles between consecutive mel points, in Hz, over the
      * FFT bins' frequencies -- Gemma 4's on the HTK scale with no area normalisation, Qwen3-ASR's
-     * (Whisper's) on the Slaney scale, each triangle scaled to unit area by 2 / (its width in
-     * Hz). */
+     * (Whisper's) and Cohere Transcribe 2's on the Slaney scale, each triangle scaled to unit area
+     * by 2 / (its width in Hz). */
     const int64_t nb = cfg.fft / 2 + 1, nm = cfg.n_mels;
     auto htk2mel = [](double f) { return 2595.0 * std::log10(1.0 + f / 700.0); };
     auto mel2htk = [](double m) { return 700.0 * (std::pow(10.0, m / 2595.0) - 1.0); };
@@ -3441,14 +3766,15 @@ int Processor::init_audio(const AudioConfig& cfg, std::string* why) {
         return m >= 15.0 ? 1000.0 * std::exp((m - 15.0) / slaney_step) : 200.0 * m / 3.0;
     };
     const std::vector<double> fft_f = linspace(0.0, (double)(cfg.rate / 2), nb);
-    std::vector<double> filt = qwen ? linspace(slaney2mel(cfg.min_freq), slaney2mel(cfg.max_freq), nm + 2)
-                                    : linspace(htk2mel(cfg.min_freq), htk2mel(cfg.max_freq), nm + 2);
-    for (double& f : filt) f = qwen ? mel2slaney(f) : mel2htk(f);
+    std::vector<double> filt = slaney
+        ? linspace(slaney2mel(cfg.min_freq), slaney2mel(cfg.max_freq), nm + 2)
+        : linspace(htk2mel(cfg.min_freq), htk2mel(cfg.max_freq), nm + 2);
+    for (double& f : filt) f = slaney ? mel2slaney(f) : mel2htk(f);
     mel_.assign((size_t)(nb * nm), 0.0);
     mel_lo_.assign((size_t)nm, 0);
     mel_hi_.assign((size_t)nm, 0);
     for (int64_t i = 0; i < nm; ++i) {
-        const double enorm = qwen ? 2.0 / (filt[(size_t)i + 2] - filt[(size_t)i]) : 1.0;
+        const double enorm = slaney ? 2.0 / (filt[(size_t)i + 2] - filt[(size_t)i]) : 1.0;
         int32_t lo = -1, hi = 0;
         for (int64_t k = 0; k < nb; ++k) {
             const double down = -(filt[(size_t)i] - fft_f[(size_t)k]) /
@@ -3639,6 +3965,211 @@ int Processor::audio_unified(const std::vector<float>& samples, std::shared_ptr<
     *out = std::move(it);
     return RAD_OK;
 }
+/* torch's MT19937 and the Box-Muller draw ATen's `normal_fill` makes with it, which is what the
+ * extractor's dither is: `torch.randn(n, generator=g)` with `g.manual_seed(n)`. For n >= 16 the
+ * whole buffer is filled with uniforms first and the pairs are then transformed in blocks of 16
+ * (u1 = 1 - data[i], u2 = data[8 + i], radius sqrt(-2 log u1), theta 2 pi u2), the last partial
+ * block re-drawn from 16 fresh uniforms; below 16 it is one Box-Muller pair at a time out of the
+ * generator's 64-bit stream, which a clip of that few samples never reaches. */
+namespace {
+
+struct Mt19937 {
+    uint32_t s[624] = {};
+    int      i = 624;
+    void seed(uint32_t v) {
+        s[0] = v;
+        for (i = 1; i < 624; ++i)
+            s[i] = (1812433253u * (s[i - 1] ^ (s[i - 1] >> 30)) + (uint32_t)i) & 0xFFFFFFFFu;
+        i = 624;
+    }
+    uint32_t next() {
+        if (i >= 624) {
+            for (int k = 0; k < 624; ++k) {
+                const uint32_t y = (s[k] & 0x80000000u) | (s[(k + 1) % 624] & 0x7FFFFFFFu);
+                uint32_t t = y >> 1;
+                if (y & 1u) t ^= 0x9908B0DFu;
+                s[k] = s[(k + 397) % 624] ^ t;
+            }
+            i = 0;
+        }
+        uint32_t y = s[i++];
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9D2C5680u;
+        y ^= (y << 15) & 0xEFC60000u;
+        y ^= y >> 18;
+        return y;
+    }
+    /* uniform_real_distribution<float>: the 32-bit draw over [0, 1). */
+    float uniform() { return (float)next() * (1.0f / 4294967296.0f); }
+};
+
+/* ATen's dither stream: `n` standard normals from a generator seeded by `n`. */
+void torch_randn(int64_t n, float* dst) {
+    Mt19937 g;
+    g.seed((uint32_t)n);
+    if (n < 16) {
+        for (int64_t i = 0; i < n;) {
+            const float u1 = g.uniform(), u2 = g.uniform();
+            const float r = std::sqrt(-2.0f * std::log(1.0f - u2)), th = 2.0f * (float)M_PI * u1;
+            dst[i++] = r * std::cos(th);
+            if (i < n) dst[i++] = r * std::sin(th);
+        }
+        return;
+    }
+    for (int64_t i = 0; i < n; ++i) dst[i] = g.uniform();
+    for (int64_t b = 0; b + 16 <= n; b += 16) {
+        for (int64_t k = b; k < b + 8; ++k) dst[k] = 1.0f - dst[k];
+        for (int64_t k = 0; k < 8; ++k) {
+            const float r = std::sqrt(-2.0f * std::log(dst[b + k]));
+            const float th = 2.0f * (float)M_PI * dst[b + 8 + k];
+            dst[b + k]     = r * std::cos(th);
+            dst[b + 8 + k] = r * std::sin(th);
+        }
+    }
+    if (n % 16 != 0) {   /* the last block is re-drawn from 16 fresh uniforms */
+        float* tail = dst + n - 16;
+        for (int64_t k = 0; k < 16; ++k) tail[k] = g.uniform();
+        for (int64_t k = 0; k < 8; ++k) tail[k] = 1.0f - tail[k];
+        for (int64_t k = 0; k < 8; ++k) {
+            const float r = std::sqrt(-2.0f * std::log(tail[k]));
+            const float th = 2.0f * (float)M_PI * tail[8 + k];
+            tail[k]     = r * std::cos(th);
+            tail[8 + k] = r * std::sin(th);
+        }
+    }
+}
+
+}  /* namespace */
+
+/* Cohere Transcribe 2's clip (AudioFamily::CohereAsr): a centred STFT of the whole clip -- n_fft
+ * 512, a 400-point symmetric Hann window centred in it, hop 160 -- over the dithered and
+ * pre-emphasised waveform, its power spectrum through the Slaney mel bank, log(x + 2^-24), and
+ * then a standardisation of every mel bin over the clip's real frames (an unbiased variance).
+ *
+ * The spectrum is computed in double and two real frames per complex transform, as the other
+ * families do; the reference computes in float32 and the difference is far below the bf16 the
+ * features are staged in. Its own frame count is one more than its mask keeps -- torch.stft's
+ * frames less the last -- and the encoder's three stride-2 convolutions keep ceil(real / merge)
+ * rows of it, so the clip is staged as that many whole rows with zeros past the end: exactly the
+ * padding the encoder's convolutions and the boundary head's masks read. */
+int Processor::audio_cohereasr(const std::vector<float>& samples, std::shared_ptr<Item>* out,
+                               std::string* why) const {
+    const AudioConfig& c = acfg_;
+    if ((int64_t)samples.size() > c.max_samples) {
+        if (why) *why = "the clip is longer than one audio encoder pass holds (" +
+                        std::to_string(c.max_samples / c.rate) + " s)";
+        return RAD_E_INVAL;
+    }
+    const int64_t n = (int64_t)samples.size();
+    const int64_t real = n / c.hop;                  /* the extractor's features_lengths */
+    /* The rows come off the SPECTROGRAM's frame count, `real + 1`, not off `real`: torch.stft with
+     * center padding keeps one frame past the mask, and that is the frame count the subsampler
+     * halves three times. Each stage is floor((x + 1) / 2), whose composition is ceil(x / 8), so
+     * the rows are ceil((real + 1) / merge). Taking ceil(real / merge) instead agrees whenever
+     * `real` is not a multiple of the merge -- a 10.02 s clip has real 1002 and both give 126 --
+     * and is ONE ROW SHORT exactly when it is: a 25.68 s clip has real 2568, the reference's
+     * encoder returns 322 rows and this returned 321, whose transcript came back empty. */
+    const int64_t spec = real + 1;
+    const int64_t rows = (spec + c.merge - 1) / c.merge;
+    const int64_t frames = rows * c.merge;
+    if (frames > c.max_frames) {
+        if (why) *why = "the clip is more frames than one audio encoder pass holds";
+        return RAD_E_INVAL;
+    }
+
+    /* The waveform: dithered, then pre-emphasised, and zero past the clip (the extractor masks
+     * what its padding holds before the pre-emphasis, so torch.stft's own padding sees zeros). */
+    std::vector<float> x((size_t)n), y((size_t)(n + 1), 0.0f);
+    if (c.dither > 0.0 && n > 0) {
+        std::vector<float> noise((size_t)n);
+        torch_randn(n, noise.data());
+        for (int64_t i = 0; i < n; ++i) x[(size_t)i] = samples[(size_t)i] + (float)c.dither * noise[(size_t)i];
+    } else {
+        x.assign(samples.begin(), samples.end());
+    }
+    const float pe = (float)c.preemphasis;
+    y[0] = x.empty() ? 0.0f : x[0];
+    for (int64_t i = 1; i < n; ++i) y[(size_t)i] = x[(size_t)i] - pe * x[(size_t)i - 1];
+
+    /* Frame t of torch.stft(center = true, win_length < n_fft) is the clip padded by n_fft / 2 on
+     * each side, with the window sitting at the middle of that buffer: so the window's first sample
+     * is the clip's t * hop - (n_fft - win) / 2, and the clip's own samples before it are zeros.
+     * Getting this centre wrong shifts every frame by (n_fft - win) / 2 samples, which is well
+     * under a hop here and still moves every value. */
+    const int64_t N = c.fft, win = c.win_length, nb = N / 2 + 1, nm = c.n_mels;
+    const int64_t left = (N - win) / 2;
+    const int64_t centre = N / 2 - left;             /* where the window starts, in the clip */
+    const int64_t count = real + 1;                  /* torch.stft keeps one frame past the mask */
+    std::vector<double> re((size_t)N), im((size_t)N);
+    std::vector<float>  fr((size_t)N);
+    auto sample = [&](int64_t p) -> float {
+        return p >= 0 && p < n ? y[(size_t)p] : 0.0f;
+    };
+    std::vector<double> logmel((size_t)((count + 1) * nm));
+    for (int64_t t = 0; t < count; ++t) {
+        for (int64_t j = 0; j < N; ++j) {
+            const int64_t w = j - left;
+            fr[(size_t)j] = (w >= 0 && w < win) ? sample(t * c.hop - centre + w) * hann_[(size_t)w]
+                                                : 0.0f;
+        }
+        std::fill(re.begin(), re.end(), 0.0);
+        std::fill(im.begin(), im.end(), 0.0);
+        for (int64_t j = 0; j < N; ++j) re[(size_t)j] = (double)fr[(size_t)j];
+        fft_inplace(re, im, tw_re_, tw_im_, brev_);
+        double* dst = logmel.data() + (size_t)t * nm;
+        for (int64_t b = 0; b < nm; ++b) {
+            double s = 0.0;
+            const double* w = mel_.data() + (size_t)b * nb;
+            for (int32_t k = mel_lo_[(size_t)b]; k < mel_hi_[(size_t)b]; ++k) {
+                const double rk = re[(size_t)k], ik = im[(size_t)k];
+                s += (rk * rk + ik * ik) * w[k];     /* the power spectrum, not its root */
+            }
+            dst[b] = std::log(s + c.mel_floor);
+        }
+    }
+
+    /* Every mel bin over the clip's real frames: the mean, then the unbiased variance, and the
+     * frame standardised by (x - mean) / (std + 1e-5). The staged frames past the clip stay zero,
+     * as the reference's mask leaves them. */
+    auto it = std::make_shared<Item>();
+    it->kind = Kind::Audio;
+    it->grid_t = 1;
+    it->grid_h = (int32_t)frames;
+    it->grid_w = 1;
+    it->patch_dim = nm;
+    it->n_patch = frames;
+    it->valid = (int32_t)real;
+    it->rows_h = (int32_t)rows;
+    it->rows_w = 1;
+    it->seg_rows = (int32_t)rows;
+    it->n_seg = rows > 0 ? 1 : 0;
+    it->pixels.assign((size_t)(frames * nm), 0);
+    if (real > 0) {
+        const double denom = real > 1 ? (double)(real - 1) : 1.0;
+        for (int64_t b = 0; b < nm; ++b) {
+            double mean = 0.0;
+            for (int64_t t = 0; t < real; ++t) mean += logmel[(size_t)t * nm + (size_t)b];
+            mean /= (double)real;
+            double var = 0.0;
+            for (int64_t t = 0; t < real; ++t) {
+                const double d = logmel[(size_t)t * nm + (size_t)b] - mean;
+                var += d * d;
+            }
+            var /= denom;
+            const float inv = (float)(1.0 / (std::sqrt(var) + 1e-5));
+            for (int64_t t = 0; t < real; ++t) {
+                const double v = (logmel[(size_t)t * nm + (size_t)b] - mean) * (double)inv;
+                it->pixels[(size_t)(t * nm + b)] = rad_f32_to_bf16((float)v);
+            }
+        }
+    }
+    content_key(*it, &it->key_hi, &it->key_lo);
+    /* No placeholder run: the clip is not in the token stream, its rows reach the decoder through
+     * the cross-attention (RadEncoderDecl::cross). */
+    if (rows == 0) it->encoded = true;
+    *out = std::move(it);
+    return RAD_OK;
+}
 
 int Processor::audio_from(const std::vector<float>& samples, std::shared_ptr<Item>* out,
                           std::string* why) const {
@@ -3646,6 +4177,7 @@ int Processor::audio_from(const std::vector<float>& samples, std::shared_ptr<Ite
     const AudioConfig& c = acfg_;
     if (c.family == AudioFamily::Qwen3ASR) return audio_qwen3asr(samples, out, why);
     if (c.family == AudioFamily::Gemma4Unified) return audio_unified(samples, out, why);
+    if (c.family == AudioFamily::CohereAsr) return audio_cohereasr(samples, out, why);
     const int64_t n = std::min<int64_t>((int64_t)samples.size(), c.max_samples);
     const int64_t real = c.real_frames(n);
     const int64_t rows = (real + c.merge - 1) / c.merge;

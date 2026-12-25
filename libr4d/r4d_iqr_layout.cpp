@@ -14,5 +14,6 @@
 #define RAD_IQR_USE_HSIMD_PAR    1
 #define RAD_IQR_WITH_VOCAB       1
 #define RAD_IQR_HALO_EMBED_CHECK 0
+#define RAD_IQR_CHECK_MOE_PARTS  1
 
 #include "../kernelcommon/rad_iqr_layout.h"

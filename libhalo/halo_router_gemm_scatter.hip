@@ -424,13 +424,15 @@ struct RgCtrBlock {
     unsigned int* base = nullptr;
     uint32_t next = 0;                      /* slots handed out since the block was made */
     uint32_t live = 0;                      /* instances holding one */
+    RgCtrBlock* next_blk = nullptr;
 };
 struct RgInst {
     int dev = 0;
+    RgCtrBlock* blk = nullptr;
     unsigned int* ctr = nullptr;
 };
 std::mutex g_rg_mu;
-std::map<int, RgCtrBlock> g_rg_blocks;
+std::map<int, RgCtrBlock*> g_rg_blocks;
 
 }  /* namespace */
 
@@ -441,8 +443,8 @@ extern "C" int halo_rad_router_gemm_topk_scatter_init(const RadParam*, int, int,
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) return HALO_NO(RAD_E_DEVICE);
     std::lock_guard<std::mutex> lk(g_rg_mu);
-    RgCtrBlock& blk = g_rg_blocks[dev];
-    if (!blk.base) {
+    RgCtrBlock*& head = g_rg_blocks[dev];
+    if (!head || head->next >= kRgCtrSlots) {
         const size_t bytes = (size_t)kRgCtrSlots * kRgCtrStride * sizeof(unsigned int);
         void* p = nullptr;
         if (hipMalloc(&p, bytes) != hipSuccess) return HALO_NO(RAD_E_NOMEM);
@@ -453,17 +455,17 @@ extern "C" int halo_rad_router_gemm_topk_scatter_init(const RadParam*, int, int,
             (void)hipFree(p);
             return HALO_NO(RAD_E_DEVICE);
         }
-        blk.base = (unsigned int*)p;
-        blk.next = 0;
+        RgCtrBlock* nb = new RgCtrBlock;
+        nb->base = (unsigned int*)p;
+        nb->next_blk = head;
+        head = nb;
     }
-    /* A slot is never reused while its block lives: one returned by fini may not be zero if its
-     * last launch did not finish. */
-    if (blk.next >= kRgCtrSlots) return HALO_NO(RAD_E_FULL);
     RgInst* in = new RgInst;
     in->dev = dev;
-    in->ctr = blk.base + (size_t)blk.next * kRgCtrStride;
-    ++blk.next;
-    ++blk.live;
+    in->blk = head;
+    in->ctr = head->base + (size_t)head->next * kRgCtrStride;
+    ++head->next;
+    ++head->live;
     *out = in;
     return RAD_OK;
 }
@@ -472,14 +474,21 @@ extern "C" void halo_rad_router_gemm_topk_scatter_fini(void* inst) {
     RgInst* in = (RgInst*)inst;
     if (!in) return;
     std::lock_guard<std::mutex> lk(g_rg_mu);
-    auto it = g_rg_blocks.find(in->dev);
-    if (it != g_rg_blocks.end() && it->second.live > 0 && --it->second.live == 0) {
+    RgCtrBlock* blk = in->blk;
+    if (blk && blk->live > 0 && --blk->live == 0) {
         int prev = 0;
         const bool moved = hipGetDevice(&prev) == hipSuccess && prev != in->dev &&
                            hipSetDevice(in->dev) == hipSuccess;
-        (void)hipFree(it->second.base);
+        (void)hipFree(blk->base);
         if (moved) (void)hipSetDevice(prev);
-        g_rg_blocks.erase(it);
+        auto it = g_rg_blocks.find(in->dev);
+        if (it != g_rg_blocks.end()) {
+            RgCtrBlock** pp = &it->second;
+            while (*pp && *pp != blk) pp = &(*pp)->next_blk;
+            if (*pp == blk) *pp = blk->next_blk;
+            if (!it->second) g_rg_blocks.erase(it);
+        }
+        delete blk;
     }
     delete in;
 }

@@ -547,18 +547,26 @@ void mxd_launch(long a, long ascale, long wq, long ws, long wref, long c, int M,
   if (as_group != 0 && as_group != 128)
     throw std::runtime_error("r4d gemm_mxfp4a8_decode: the activation scale is per row or per "
                              "128 of K");
-  const MxdPlan pl = mxd_plan(M, K, N, KS, BK, NT);
-  const int ks = pl.ks, bk = pl.bk;
+  MxdPlan pl = mxd_plan(M, K, N, KS, BK, NT);
+  int ks = pl.ks;
+  const int bk = pl.bk;
   if (ks != 1 && ks != 2 && ks != 4 && ks != 8 && ks != 16)
     throw std::runtime_error("r4d gemm_mxfp4a8_decode: KS must be 1, 2, 4, 8 or 16");
   if (bk != 64 && bk != 128)
     throw std::runtime_error("r4d gemm_mxfp4a8_decode: BK must be 64 or 128");
+  unsigned* cnt = nullptr;
+  if (ks > 1) {
+    cnt = mxd_out_ctr((const void*)c);
+    if (!cnt) {
+      /* Split counter allocation failed under VRAM pressure: fall back to the unsplit path. */
+      pl = mxd_plan(M, K, N, 1, BK, NT);
+      ks = pl.ks;
+    }
+  }
   if (scratch_bytes < mxd_partial_bytes(M, N, ks) || (ks > 1 && !scratch))
     throw std::runtime_error("r4d gemm_mxfp4a8_decode: the op's scratch is shorter than the split "
                              "partial; the scratch hook sizes it");
   float* P = (float*)scratch;
-  unsigned* cnt = mxd_out_ctr((const void*)c);
-  if (!cnt) throw std::runtime_error("r4d gemm_mxfp4a8_decode: split counter alloc failed");
   const bool ablk = as_group == 128, nt = pl.nt;
   const int nblk = (N + R4D_MXD_DWN * 16 - 1) / (R4D_MXD_DWN * 16);
   const int tm = (M + R4D_MXD_MTILE - 1) / R4D_MXD_MTILE;

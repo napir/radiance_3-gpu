@@ -16,10 +16,18 @@
 #include "rad_abi.h"
 #include "plugin_loader.h"
 #include "lora_cases.h"
+#include "format/safetensors.h"
+#include "lora/lora.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <map>
 #include <string>
 #include <vector>
+
+using namespace rad;
 
 namespace {
 
@@ -151,6 +159,163 @@ TEST(lora_shrink_r_scale_optional_and_per_rank) {
                     CHECK_NEAR(t6_scaled[idx], expected, 1e-5f);
                 }
             }
+        }
+    }
+}
+
+/* A text model's rotated linear (gemm_nt_q at i8a8h) is fed had_quant_act_i8g's codes of H128(x),
+ * not x; its LoRA site packs A rotated into that basis (lora::pack_modules on an fwht128_input
+ * site) and lora_shrink reads the GEMM's own codes and scales. The pair must give A.x: here
+ * libref's own quantiser writes the codes, at a scale group of 128 and of 256 (two rotations under
+ * one scale, IQ8R's form), libref and libavx shrink them, and both are held to the
+ * double-precision A.x within what the int8 codes cost (a code is off by at most half a step, so
+ * |t - A.x| <= sum over k of |A_rot[k]| * (s_g / 2), plus A's own bf16 rounding). The rows mix two
+ * adapter slots and base rows: each adapter row gets its own slot's A, and a base row of `t` is
+ * left as it was. A packed without the rotation is far off. */
+TEST(lora_shrink_over_rotated_int8_codes_gives_the_plain_product) {
+    Lib ref, avx;
+    ref.open("libref.so");
+    avx.open("libavx.so");
+    REQUIRE(ref.shrink != nullptr);
+    REQUIRE(avx.shrink != nullptr);
+    lora_cases::LaunchFn quant = nullptr;
+    if (const auto* k = ref.plug.find_if([](const RadKernelInfo* r) {
+            return r->op && !std::strcmp(r->op, "had_quant_act_i8g");
+        }))
+        quant = k->launch;
+    REQUIRE(quant != nullptr);
+
+    constexpr int64_t M = 5, K = 512, R = 16, S = 2, rank = 12;
+    const int32_t kSlots[M] = { 0, -1, 1, 0, -1 };   /* -1: a base row */
+    std::vector<float> x((size_t)(M * K));
+    std::vector<std::vector<float>> a(S, std::vector<float>((size_t)(rank * K)));
+    for (size_t i = 0; i < x.size(); ++i)
+        x[i] = std::sin(0.37f * (float)i) * (i % 97 == 5 ? 9.0f : 1.0f);   /* a few outliers */
+    for (int64_t sl = 0; sl < S; ++sl)
+        for (size_t i = 0; i < a[(size_t)sl].size(); ++i)
+            a[(size_t)sl][i] = std::cos(0.051f * (float)(i * 7 + 3) + 1.3f * (float)sl) * 0.2f;
+
+    /* One adapter's A packed as a site over an fwht128 weight packs it (or, for contrast, as a
+     * plain one); the slots' pool is the two packed one after the other. */
+    auto pack = [&](bool fwht, std::vector<float>& av, std::vector<uint16_t>* out) {
+        const std::string mod = "model.layers.0.self_attn.q_proj";
+        lora::Site site;
+        site.pool = 0; site.weight = "blk.0.attn_q.weight"; site.max_rank = (int)R; site.R = R;
+        site.K_r = K; site.K_full = K; site.N_r = 16; site.fwht128_input = fwht;
+        site.parts_resolved = true; site.part_total = { 16 };
+        lora::SiteSource src;
+        src.module = mod; src.slot = 0; src.targeted = true; src.part_lo = 0; src.part_hi = 1;
+        site.sources.push_back(src);
+        lora::SitePart sp;
+        sp.module = mod; sp.src_lo = 0; sp.src_hi = 16;
+        site.parts.push_back(sp);
+        std::vector<float> b((size_t)(16 * rank), 0.5f);
+        StTensor ta, tb;
+        ta.name = mod + ".lora_A.weight"; ta.dtype = RAD_F32; ta.dtype_str = "F32";
+        ta.shape = { rank, K }; ta.bytes = av.size() * 4;
+        ta.data = reinterpret_cast<const uint8_t*>(av.data());
+        tb.name = mod + ".lora_B.weight"; tb.dtype = RAD_F32; tb.dtype_str = "F32";
+        tb.shape = { 16, rank }; tb.bytes = b.size() * 4;
+        tb.data = reinterpret_cast<const uint8_t*>(b.data());
+        std::map<std::string, lora::AdModule> mods;
+        mods[mod] = { mod, &ta, &tb, rank, 16.0, 16.0f / (float)rank };
+        lora::AdapterInfo info;
+        std::vector<lora::PackedSite> packed;
+        std::string err;
+        REQUIRE_EQ(lora::pack_modules({ site }, (int)R, mods, &info, &packed, &err), RAD_OK);
+        REQUIRE_EQ(packed.size(), (size_t)1);
+        out->insert(out->end(), packed[0].a.begin(), packed[0].a.end());
+    };
+    std::vector<uint16_t> a_rot, a_plain;
+    for (int64_t sl = 0; sl < S; ++sl) {
+        pack(true, a[(size_t)sl], &a_rot);
+        pack(false, a[(size_t)sl], &a_plain);
+    }
+    REQUIRE_EQ(a_rot.size(), (size_t)(S * R * K));
+
+    for (const int64_t G : { (int64_t)128, (int64_t)256 }) {
+        /* The GEMM's activation: [M, K] int8 codes of H128(x), one f32 scale a group. */
+        std::vector<int8_t> q((size_t)(M * K));
+        std::vector<float>  s((size_t)(M * (K / G)));
+        {
+            RadParam ps[2] = { RAD_INT("n", K), RAD_INT("group", G) };
+            RadTensor ts[3]{};
+            ts[0].data = x.data(); ts[0].dtype = RAD_F32; ts[0].rank = 2;
+            ts[0].shape[0] = M; ts[0].shape[1] = K; ts[0].stride[0] = K; ts[0].stride[1] = 1;
+            ts[1].data = q.data(); ts[1].dtype = RAD_I8; ts[1].rank = 2;
+            ts[1].shape[0] = M; ts[1].shape[1] = K; ts[1].stride[0] = K; ts[1].stride[1] = 1;
+            ts[2].data = s.data(); ts[2].dtype = RAD_F32; ts[2].rank = 2;
+            ts[2].shape[0] = M; ts[2].shape[1] = K / G; ts[2].stride[0] = K / G;
+            ts[2].stride[1] = 1;
+            RadArgs args{};
+            args.p = ps; args.n_p = 2; args.t = ts; args.n_t = 3;
+            REQUIRE_EQ(quant(&args, nullptr), RAD_OK);
+        }
+
+        auto shrink = [&](lora_cases::LaunchFn fn, std::vector<uint16_t>& la,
+                          std::vector<float>* t) {
+            std::vector<int32_t> slot(kSlots, kSlots + M);
+            t->assign((size_t)(M * R), std::nanf(""));
+            RadParam ps[6] = { RAD_INT("M", M), RAD_INT("K", K), RAD_INT("R", R),
+                               RAD_INT("S", S), RAD_INT("group", G), RAD_STR("dtype", "i8") };
+            RadTensor ts[5]{};
+            ts[0].data = q.data(); ts[0].dtype = RAD_I8; ts[0].rank = 2;
+            ts[0].shape[0] = M; ts[0].shape[1] = K; ts[0].stride[0] = K; ts[0].stride[1] = 1;
+            ts[1].data = s.data(); ts[1].dtype = RAD_F32; ts[1].rank = 2;
+            ts[1].shape[0] = M; ts[1].shape[1] = K / G; ts[1].stride[0] = K / G;
+            ts[1].stride[1] = 1;
+            ts[2].data = slot.data(); ts[2].dtype = RAD_I32; ts[2].rank = 1;
+            ts[2].shape[0] = M; ts[2].stride[0] = 1;
+            ts[3].data = la.data(); ts[3].dtype = RAD_BF16; ts[3].rank = 3;
+            ts[3].shape[0] = S; ts[3].shape[1] = R; ts[3].shape[2] = K;
+            ts[3].stride[0] = R * K; ts[3].stride[1] = K; ts[3].stride[2] = 1;
+            ts[4].data = t->data(); ts[4].dtype = RAD_F32; ts[4].rank = 2;
+            ts[4].shape[0] = M; ts[4].shape[1] = R; ts[4].stride[0] = R; ts[4].stride[1] = 1;
+            RadArgs args{};
+            args.p = ps; args.n_p = 6; args.t = ts; args.n_t = 5;
+            REQUIRE_EQ(fn(&args, nullptr), RAD_OK);
+        };
+
+        for (auto fn : { ref.shrink, avx.shrink }) {
+            std::vector<float> t_rot, t_plain;
+            shrink(fn, a_rot, &t_rot);
+            shrink(fn, a_plain, &t_plain);
+            double worst = 0.0, plain_err = 0.0, norm = 0.0;
+            for (int64_t m = 0; m < M; ++m) {
+                const int32_t sl = kSlots[m];
+                for (int64_t j = 0; j < R; ++j) {
+                    const float got = t_rot[(size_t)(m * R + j)];
+                    if (sl < 0) {   /* a base row: left as it was */
+                        CHECK(std::isnan(got));
+                        continue;
+                    }
+                    const std::vector<float>& av = a[(size_t)sl];
+                    const uint16_t* ar = a_rot.data() + (size_t)sl * R * K;
+                    double want = 0.0, tol = 1e-4;
+                    if (j < rank) {
+                        for (int64_t k = 0; k < K; ++k)
+                            want += (double)av[(size_t)(j * K + k)] *
+                                    (double)x[(size_t)(m * K + k)];
+                        for (int64_t g = 0; g < K / G; ++g) {
+                            const double sg = s[(size_t)(m * (K / G) + g)];
+                            for (int64_t k = g * G; k < (g + 1) * G; ++k) {
+                                const double r = std::fabs(rad_bf16_to_f32(ar[j * K + k]));
+                                const double hx = std::fabs((double)q[(size_t)(m * K + k)] * sg);
+                                tol += r * (0.5 * sg + hx / 256.0);   /* half a code; bf16 A */
+                            }
+                        }
+                    }
+                    worst = std::max(worst, std::fabs(got - want) / tol);
+                    plain_err = std::max(plain_err,
+                                         std::fabs((double)t_plain[(size_t)(m * R + j)] - want));
+                    norm = std::max(norm, std::fabs(want));
+                    CHECK(std::fabs(got - want) <= tol);
+                }
+            }
+            std::fprintf(stderr, "    group %lld: rotated A over rotated codes: worst |err|/tol "
+                         "%.3f; unrotated A: max |err| %.3g against max |A.x| %.3g\n",
+                         (long long)G, worst, plain_err, norm);
+            CHECK(plain_err > 0.1 * norm);   /* the rotation is what makes it right */
         }
     }
 }

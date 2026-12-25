@@ -158,7 +158,7 @@ struct Model {
     int64_t C = 64;            /* latent values a token */
     rad_weight w_xemb = 0, w_final = 0;
     rad_op  op_randn = 0, op_lgather = 0, op_xemb = 0, op_cgather = 0;
-    rad_op  op_g3 = 0, op_fn = 0, op_final = 0, op_euler = 0;
+    rad_op  op_g3 = 0, op_fn = 0, op_final = 0, op_sampler = 0;
     rad_buf b_lat = 0, b_h = 0, b_qkv = 0, b_cq = 0, b_ck = 0, b_cv = 0, b_ao = 0, b_l1 = 0;
     rad_buf b_fz = 0, b_v = 0;
     ActQ  a_hm{}, a_attn{}, a_ffn{}, a_ctx{};
@@ -168,6 +168,9 @@ struct Model {
 
     /* ---- the per-image state and the conditioning store (PERSIST) */
     rad_buf b_state = 0, b_prev = 0, b_store = 0;
+    /* The sampler's history: the last clean estimate and its first derivative, f32, two rows per
+     * state row (er_sde reads them at stages 2 and 3). */
+    rad_buf b_hist = 0;
 
     /* ---- the VAE */
     Vae     dec{};
@@ -625,8 +628,19 @@ static int declare_dit(RadBuilder* b, Model& m) {
         if (!m.w_final) return RAD_E_INVAL;
         m.op_final = gemm_op(b, NI, C, D, m.w_final, m.b_fz, m.b_v);
     }
-    m.op_euler = dit_flow_euler(b, NI, C, (int64_t)kMaxImageTokens, m.b_v, m.b_state, m.b_prev);
-    return m.op_g3 && m.op_fn && m.op_final && m.op_euler ? RAD_OK : RAD_E_INVAL;
+    /* The unified flow sampler: the request's sampler per entry (euler, euler_ancestral, er_sde),
+     * the clean-estimate guidance and the er_sde history of kd_step. Sampler 0 is flow_euler's
+     * arithmetic bit for bit, so the default path is unchanged. It is the only step op this model
+     * declares: flow_euler is resolved by the other flow models, which issue it, and nothing here
+     * would. */
+    m.op_sampler = rw(b, RAD_OP(b, "flow_sampler",
+                                RAD_PARAMS(RAD_RANGE("M", 1, NI), RAD_INT("n", C),
+                                           RAD_INT("stride", (int64_t)kMaxImageTokens),
+                                           RAD_STR("dtype", "bf16")),
+                                RAD_NOWEIGHTS),
+                      { m.b_v, m.b_state, m.b_hist, m.b_prev },
+                      { m.b_state, m.b_hist, m.b_prev });
+    return m.op_g3 && m.op_fn && m.op_final && m.op_sampler ? RAD_OK : RAD_E_INVAL;
 }
 
 /* Wan 2.1's residual block under its own names: residual.0 (norm), .2 (conv), .3 (norm), .6
@@ -792,6 +806,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t lane_rows = (int64_t)kMaxLanes * kMaxImageTokens;
     m.b_state = decl_b(b, nm.f("lat_state"), RAD_BF16, { lane_rows, m.C }, RAD_BUF_PERSIST);
     m.b_prev  = decl_b(b, nm.f("lat_preview"), RAD_BF16, { lane_rows, m.C }, RAD_BUF_PERSIST);
+    /* The sampler's history, two f32 rows per state row: the last clean estimate, and its first
+     * derivative (er_sde reads them at its stages 2 and 3). */
+    m.b_hist = decl_b(b, nm.f("sampler_hist"), RAD_F32, { 2 * lane_rows, m.C }, RAD_BUF_PERSIST);
     m.b_store = decl_b(b, nm.f("cond_store"), RAD_BF16,
                        { 2 * (int64_t)kMaxLanes * kCondRows, m.ga.n_embd }, RAD_BUF_PERSIST);
     m.w_temb_norm = decl_w(b, nm.f("%s", marker), RAD_BF16, { gd.n_embd }, RAD_ACCESS_PER_TOKEN,
@@ -842,6 +859,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.max_seq = 4096;
         d.shift_terminal = 0.0;
         d.sigma_grid = 1000;
+        /* The samplers this model serves, and their defaults. The card's recommendation (er_sde
+         * on a beta schedule) is a user decision, so the default stays the plain-Euler `simple`
+         * path this model has always taken; a request may name `sampler` and `scheduler` instead. */
+        d.samplers = (1u << RAD_GEN_SAMPLER_EULER) | (1u << RAD_GEN_SAMPLER_EULER_ANCESTRAL) |
+                     (1u << RAD_GEN_SAMPLER_ER_SDE);
+        d.default_sampler = RAD_GEN_SAMPLER_EULER;
+        d.default_scheduler = RAD_GEN_SCHED_SIMPLE;
         d.cfg_original = 0;
         d.default_cfg = m.variant == 2 ? 1.0 : 4.0;
         d.default_negative = kNegative;
@@ -858,6 +882,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.aux_tokens = 1;
         d.aux_max_tokens = kCondRows;
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+        /* Turbo at its trained steps without guidance; base and aesthetic around their 30 at 4. */
+        if (m.variant == 2) RAD_ARCH_TRY(rad_gen_recommend(b, 10, 10, 1.0, 1.0));
+        else RAD_ARCH_TRY(rad_gen_recommend(b, 20, 40, 3.0, 5.0));
     }
     rad_note(b, "rank %d/%d: Anima (%s) -- Qwen3-0.6B, the LLM adapter, a 2B DiT of %lld blocks "
                 "(DiT keys under `%s`), %s linears", m.gt.rank, m.gt.world, variant,
@@ -1041,7 +1068,16 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     RAD_ISSUE_N(c, m.op_fn, NI, RAD_NONE, RAD_NONE, brows(m.b_fmod, S), RAD_NONE, icu,
                 brows(m.b_h, NI), brows(m.b_fz, NI));
     RAD_ISSUE_N(c, m.op_final, NI, brows(m.b_fz, NI), RAD_W(m.w_final), brows(m.b_v, NI));
-    dit_issue_flow_euler(c, m.op_euler, NI, S, G, lanes, icu, m.b_v, m.b_state, m.b_prev, LR);
+    /* The sampler step: the request's sampler per entry. er_sde reads sigma_prev and sigma_prev2
+     * (the schedule's entries one and two steps back, 0 before the second step) and its f32
+     * history; the Euler path ignores them. */
+    RAD_ISSUE_N(c, m.op_sampler, NI, brows(m.b_v, NI), praw(G->sigma, RAD_F32, S),
+                praw(G->sigma_next, RAD_F32, S), praw(G->sigma_prev, RAD_F32, S),
+                praw(G->sigma_prev2, RAD_F32, S), praw(G->cfg, RAD_F32, S),
+                praw(G->pair, RAD_I32, S), lanes, praw(G->flags, RAD_I32, S),
+                praw(G->seed, RAD_U32, 2 * S), praw(G->sampler, RAD_I32, S),
+                praw(G->step, RAD_I32, S), icu, brows(m.b_state, LR), brows(m.b_hist, 2 * LR),
+                brows(m.b_prev, LR));
 }
 
 /* One image's latent to RGB: denormalised, unpacked to the VAE's grid, decoded. */

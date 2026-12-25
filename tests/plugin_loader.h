@@ -3,6 +3,7 @@
 #define RAD_TEST_PLUGIN_LOADER_H
 
 #include "rad_abi.h"
+#include "rad_device.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -73,6 +74,49 @@ inline std::map<std::string, const RadOpSchema*> load_raw_schemas(const char* li
         for (int i = 0; i < count(); ++i)
             if (const RadOpSchema* sc = at(i); sc && sc->op) out[sc->op] = sc;
     return out;
+}
+
+/* Whether `arch` (RadDeviceProps::arch) is among `targets`, a plugin's build_target: names separated
+ * by spaces or commas, "host" for CPU kernels that run anywhere. */
+inline bool rad_targets_have(const std::string& targets, const char* arch) {
+    size_t i = 0;
+    while (i < targets.size()) {
+        const size_t j = targets.find_first_of(" ,", i);
+        const std::string t = targets.substr(i, j == std::string::npos ? std::string::npos : j - i);
+        if (t == "host" || (!t.empty() && t == arch)) return true;
+        if (j == std::string::npos) break;
+        i = j + 1;
+    }
+    return false;
+}
+
+/* The build_target of the kernel plugin at `path`, "" when it cannot be read or names none. */
+inline std::string rad_plugin_targets(const char* path) {
+    std::string out;
+    if (!path || !*path) return out;
+    void* h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) return out;
+    auto info = (const RadPluginInfo* (*)())dlsym(h, "rad_plugin_info");
+    const RadPluginInfo* pi = info ? info() : nullptr;
+    if (pi && pi->build_target) out = pi->build_target;
+    dlclose(h);
+    return out;
+}
+
+/* Makes current the first real card that the kernel plugin at `path` has device code for, and
+ * returns its index; -1 when there is none. A host may hold cards of several architectures (an
+ * RX 7600 beside an R9700), and device 0 need not run a plugin's kernels: tests that dispatch a
+ * plugin's device rows pick the card this way rather than assuming device 0. A plugin that names
+ * no target, or whose target cannot be read, takes the first real card. */
+inline int rad_use_card_for(const char* path) {
+    const std::string targets = rad_plugin_targets(path);
+    for (int d = 0, n = rad_dev_count(); d < n; ++d) {
+        RadDeviceProps p{};
+        if (rad_dev_props(d, &p) != RAD_OK || p.is_host_backend) continue;
+        if (!targets.empty() && !rad_targets_have(targets, p.arch)) continue;
+        return rad_dev_set(d) == RAD_OK ? d : -1;
+    }
+    return -1;
 }
 
 /* RAII kernel plugin loader with automatic sibling libgeneric.so fallback for row() lookup. */

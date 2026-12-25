@@ -6,10 +6,11 @@
 #
 # The DiT and the Qwen3.5 trunk ship bf16 and are kept, as is the unused vision tower. The VAE
 # ships f32, which the plugin reads as bf16 (the precision diffusers decodes it at) -- so the cast
-# is done here, once. `vae.*` covers the decoder the plugin runs and the encoder it carries.
+# is done here, once: `vae.*` is the decoder and `venc.*` the encoder.
 #
 # `--arch mossimage` is needed: model_index.json's `_class_name` is MOSSImagePipeline, which is
 # the id, but the pipeline also names a text encoder and a VAE whose folders rad-convert would
 # otherwise read as a known model's.
 
 vae.*                                cast dtype=bf16
+venc.*                               cast dtype=bf16

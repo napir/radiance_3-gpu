@@ -73,6 +73,28 @@ int run_hfget(const std::string& script, const std::string& repo, const std::str
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+/* Nearest existing ancestor is writable and traversable by the effective user. Used to detect
+ * unwritable $HOME values such as HOME=/ in non-root containers before hfget.sh fails with EACCES. */
+bool path_creatable_or_writable(const fs::path& p) {
+    std::error_code ec;
+    fs::path cur = p;
+    while (!cur.empty()) {
+        if (fs::exists(cur, ec))
+            return ::access(cur.c_str(), W_OK | X_OK) == 0;
+        const fs::path parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = parent;
+    }
+    return false;
+}
+
+std::string join_subpath(const char* base, const char* sub) {
+    std::string b(base);
+    while (b.size() > 1 && b.back() == '/') b.pop_back();
+    if (b == "/") return std::string(sub);
+    return b + sub;
+}
+
 }  /* namespace */
 
 bool hf_repo_id(const std::string& s) {
@@ -89,9 +111,16 @@ bool hf_repo_id(const std::string& s) {
 
 std::string hf_default_download_dir() {
     if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x)
-        return std::string(x) + "/radiance/hf";
-    if (const char* h = std::getenv("HOME"); h && *h)
-        return std::string(h) + "/.cache/radiance/hf";
+        return join_subpath(x, "/radiance/hf");
+    if (const char* h = std::getenv("HOME"); h && *h) {
+        const std::string dir = join_subpath(h, "/.cache/radiance/hf");
+        if (path_creatable_or_writable(dir)) return dir;
+        const char* tmp = std::getenv("TMPDIR");
+        const char* base = (tmp && *tmp) ? tmp : "/tmp";
+        const std::string fallback = join_subpath(base, "/radiance/hf");
+        if (path_creatable_or_writable(fallback)) return fallback;
+        return dir;
+    }
     return std::string();
 }
 

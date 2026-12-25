@@ -12,8 +12,22 @@
 #       -o minimax-h3-i8.rad
 #
 # The directory needs the text-to-video-and-audio components only: text_encoder/, transformer/,
-# vae/, audio_vae/, the processor or tokenizer and both scheduler folders (transformer_ref/ and
-# the original-layout FL2VA/ and Ref2VA/ are not read).
+# vae/, audio_vae/, the processor or tokenizer and both scheduler folders (the original-layout
+# FL2VA/ and Ref2VA/ are not read). To convert the Ref2VA denoiser in transformer_ref/ instead of
+# transformer/, pass `--set minimaxh3.transformer=transformer_ref`.
+#
+# ComfyUI single-file denoiser checkpoints (e.g. MiniMax-H3 Singularity V3) are overlaid onto the
+# base pipeline directory with `--add`:
+#
+#   rad-convert <MiniMax-H3 pipeline directory> \
+#       --add Minimax-h3_Singularity_ref2va_v3_bf16.safetensors \
+#       --recipe data/recipes/minimax-h3-i8.recipe -o minimax-h3-singularity-v3-i8.rad
+#
+# ComfyUI int8 ConvRot checkpoints (`comfy_quant` int8_tensorwise with convrot) decode and
+# un-rotate automatically; if their patch, output or timestep projections are stored bf16 instead
+# of f32, add `--quant 'dit.*_in.weight=cast:dtype=f32' --quant 'dit.*_out.weight=cast:dtype=f32'
+# --quant 'tmb.l*.weight=cast:dtype=f32'`. Pruned curve-form checkpoints (`adaln_t_table`) use
+# `data/recipes/minimax-h3-curve-i8.recipe`.
 #
 # FastVideo's FastH3 releases (the denoiser distilled to eight steps with video sparse attention)
 # take the same recipe: their text encoder and decoders are MiniMax-H3's files, so a container of

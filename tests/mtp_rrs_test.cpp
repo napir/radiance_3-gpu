@@ -1348,6 +1348,25 @@ TEST(block_drafter_cut_is_the_stop_rule_and_a_row_with_no_law_verifies_the_lawle
             CHECK_EQ(draft_depth_block_cut(st, 1, mn, mx, stat, stop, 4), draft_depth_of(c, s, 7));
         }
     }
+    /* min >= max: the cut is max for any states (draft_depth_block_cut_fixed lets the engine skip
+     * its wait for them), sampled, lawless or mixed */
+    for (int it = 0; it < 2000; ++it) {
+        double s[7];
+        for (int i = 0; i < 7; ++i) {
+            h = H(h + (uint64_t)i);
+            s[i] = (h & 7u) == 0 ? -1.0 : (double)(float)((double)(h >> 40) / (double)(1ull << 24));
+        }
+        mk(st, s, 7);
+        const int mx = 1 + it % 7, mn = mx + (it / 7) % 3;
+        const double stop = 0.1 * (double)(it % 11);
+        for (int stat = 0; stat < 2; ++stat)
+            CHECK_EQ(draft_depth_block_cut(st, 1, mn, mx, stat, stop, 1 + (it / 21) % 7),
+                     draft_depth_block_cut_fixed(mn, mx));
+    }
+    CHECK_EQ(draft_depth_block_cut_fixed(3, 3), 3);
+    CHECK_EQ(draft_depth_block_cut_fixed(5, 3), 3);
+    CHECK_EQ(draft_depth_block_cut_fixed(1, 3), 0);
+    CHECK_EQ(draft_depth_block_cut_fixed(1, 0), 0);
     /* a greedy row (no law at any round): the lawless count, bounded by max, at least min */
     const double g[7] = { -1, -1, -1, -1, -1, -1, -1 };
     mk(st, g, 7);

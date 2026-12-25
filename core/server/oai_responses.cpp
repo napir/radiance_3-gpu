@@ -221,6 +221,16 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
                     return RAD_E_INVAL;
                 /* A namespaced call, under the name its tool was flattened to below. */
                 if (!space.empty()) name = space + "__" + name;
+                /* Historical function_call items may carry malformed/truncated JSON from an
+                 * earlier model turn that the client already rejected. Wrap syntactically invalid
+                 * strings (never over-budget/over-deep payloads) as a JSON object preserving the
+                 * raw text so Jinja templates calling `fromjson` do not permanently block replay. */
+                if (!args.empty()) {
+                    bool over = false, deep = false;
+                    const json probe = parse_json_bounded(args, lim.max_ctx, &over, &deep);
+                    if (probe.is_discarded() && !over && !deep)
+                        args = json{ { "_raw", args } }.dump();
+                }
                 json call = { { "id", id }, { "type", "function" },
                               { "function", { { "name", name }, { "arguments", args } } } };
                 json* prev = last_assistant();

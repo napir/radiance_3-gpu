@@ -8,9 +8,12 @@
  *      corpus file), so no Python is needed here.
  *   3. Time both encoders (MB/s), and re-tokenising a growing conversation with and without the
  *      segment cache, as when an agent re-sends its whole history every turn.
+ *   4. With --roundtrip, decode the ids (special tokens rendered) and compare with the text, for a
+ *      tokenizer with no normaliser, such as a byte-level BPE (tools/tekken_to_hf.py output).
  *
  * Exits non-zero on any difference, so it can gate a change.
  */
+#include "text/gguf.h"
 #include "text/tokenizer.h"
 #include "tokref.h"
 #include "iface.h"
@@ -31,12 +34,15 @@ void usage() {
     std::printf(
         "rad-tokcheck -- compare the tokeniser against its reference encoder and HuggingFace\n"
         "\n"
-        "usage: rad-tokcheck [options] <tokenizer.json> <corpus-file>...\n"
+        "usage: rad-tokcheck [options] <tokenizer.json | model.gguf> <corpus-file>...\n"
+        "\n"
+        "  A .gguf is read for its vocab alone (tokenizer.ggml.*), as rad-convert reads it.\n"
         "\n"
         "  --hf-dir DIR    compare against HuggingFace ids in DIR/<corpus basename>.ids\n"
         "                  (little-endian int32, encode(text, add_special_tokens=False))\n"
         "  --no-ref        skip the reference encoder, which is slow\n"
         "  --user          encode with parse_special off: a control token's spelling is text\n"
+        "  --roundtrip     check decode(encode(text)) == text (no normaliser in the vocab)\n"
         "  --turns N       turns in the multi-turn measurement (default 40, 0 skips it)\n"
         "  --repeat N      timing repeats, best taken (default 3)\n"
         "  --context N     ids shown either side of a difference (default 6)\n"
@@ -122,7 +128,7 @@ std::vector<std::string> conversation(const Vocab& v, const std::string& text, i
 
 int main(int argc, char** argv) {
     std::string hf_dir;
-    bool ref = true, parse_special = true;
+    bool ref = true, parse_special = true, roundtrip = false;
     int turns = 40, repeat = 3, ctx = 6;
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) {
@@ -138,6 +144,7 @@ int main(int argc, char** argv) {
         else if (a == "--hf-dir")  hf_dir = next();
         else if (a == "--no-ref")  ref = false;
         else if (a == "--user")    parse_special = false;
+        else if (a == "--roundtrip") roundtrip = true;
         else if (a == "--turns")
             turns = (int)rad_flag_int("rad-tokcheck", "--turns", next(), 0, INT32_MAX);
         else if (a == "--repeat")
@@ -154,7 +161,13 @@ int main(int argc, char** argv) {
 
     log_set_level(Log::Warn);
     VocabBuild vb;
-    if (parse_tokenizer_json(args[0].c_str(), vb) < 0) return 1;
+    const bool gguf = args[0].size() > 5 && args[0].compare(args[0].size() - 5, 5, ".gguf") == 0;
+    if (gguf) {
+        GgufFile g;
+        if (g.open(args[0].c_str()) < 0 || vocab_from_gguf(g, vb) < 0) return 1;
+    } else if (parse_tokenizer_json(args[0].c_str(), vb) < 0) {
+        return 1;
+    }
     auto vocab = std::make_shared<Vocab>();
     const auto l0 = Clock::now();
     if (vocab->load(std::move(vb)) < 0) return 1;
@@ -201,6 +214,19 @@ int main(int argc, char** argv) {
         total_bytes += text.size();
         total_new += best;
         total_ids += ids.size();
+
+        if (roundtrip) {
+            const std::string back = tok.decode(ids, /*render_special=*/true);
+            if (back == text) {
+                std::printf("    round trip identical\n");
+            } else {
+                size_t i = 0;
+                while (i < back.size() && i < text.size() && back[i] == text[i]) ++i;
+                std::printf("    round trip DIFFERENT at byte %zu (decoded %zu bytes, text %zu)\n",
+                            i, back.size(), text.size());
+                ++bad;
+            }
+        }
 
         if (ref) {
             std::vector<int32_t> rids;

@@ -404,6 +404,13 @@ const RadChatFormat* rad_tools_chat_format(const LoadedPlugins& lp, const RadMod
     return ap->arch_chat_format(&meta);
 }
 
+int rad_tools_align_words(const LoadedPlugins& lp, const std::string& lang,
+                          const std::string& text) {
+    const Plugin* ap = rad_tools_registry().plugin(lp.arch_plugin);
+    if (!ap || !ap->arch_align_words) return RAD_ALIGN_WORDS_SPACE;
+    return ap->arch_align_words(lang.c_str(), text.c_str());
+}
+
 int rad_tools_text_prepare(const LoadedPlugins& lp, int field, const std::string& in,
                            std::string* out) {
     const Plugin* ap = rad_tools_registry().plugin(lp.arch_plugin);
@@ -465,6 +472,11 @@ WeightSourceFn rad_container_sources(const RadFile& f) {
         const RadFileEntry* e = f.find(name);
         if (!e) return RAD_E_NOTFOUND;
         out->enc = f.encoding(*e);
+        if (out->enc.n_planes == 1) {
+            const auto& plane = f.plane(*e, 0);
+            out->data = f.data(plane);
+            out->bytes = plane.bytes;
+        }
         out->rank = e->rank;
         for (int i = 0; i < RAD_MAX_RANK; ++i) out->shape[i] = e->shape[i];
         return RAD_OK;

@@ -1564,4 +1564,247 @@ TEST(video_ticket_atomic_geometry_is_race_free_under_concurrent_readers) {
     CHECK(t.width.load() > 0 && t.height.load() > 0 && t.frames.load() > 0);
 }
 
+/* Rolling-window long video: partitions chunks > max_chunks into overlapping windows, runs a
+ * full VCOND once and tables-only VCOND on continuation windows, carries clean tail latents into
+ * step 0 and blends them on the final step, advances seeds deterministically, preserves the VAE
+ * stitch boundary across windows, crossfades PCM audio over the overlap midpoint, and emits exact
+ * total frame and audio sample counts. */
+TEST(rolling_windows_chain_latents_crossfade_audio_and_keep_exact_duration) {
+    VideoFixture f;
+    f.build();
+    f.prog.ctx.max_tok = 512;
+    f.prog.video_long.max_long_chunks = 8;
+    f.prog.video_long.long_overlap_chunks = 1;
+    CHECK_OK(f.start_refs());
+
+    /* Above max_long_chunks is refused. */
+    f.submit_refused(f.req(9), "chunks");
+
+    std::string why;
+    auto r = f.req(6, 3);  /* 6 chunks -> 13 frames, 2 steps per window; max_chunks=3, ov=1 -> 3 windows */
+    auto t = r->ticket;
+    CHECK_OK(f.drv.submit(std::move(r), &why));
+    CHECK_EQ(t->frames.load(), 13);
+
+    int n_cond_full = 0, n_cond_tables = 0;
+    int n_copy_passes = 0, n_blend_passes = 0;
+    int n_chunk_first = 0, n_chunk_last = 0;
+    int n_windows = 0;
+    std::vector<uint32_t> step_seeds;
+    int32_t prev_step = -1;
+    f.run_passes(80, [&](int, const RadBatch* b) {
+        const RadVideoGenBatch* V = b->vgen_b;
+        REQUIRE(V != nullptr);
+        const RadVideoGenCont* W = &rad::VideoGenPass::of(V)->cont;
+        if (b->gen == RAD_GEN_PASS_VCOND) {
+            if (W->cond_tables_only) ++n_cond_tables;
+            else ++n_cond_full;
+            ++n_windows;
+        } else if (b->gen == RAD_GEN_PASS_VSTEP) {
+            const int win = n_windows - 1;
+            if (V->step == 0) step_seeds.push_back(V->seed[0]);
+            if (win == 0) {
+                CHECK_EQ(W->cont_has_cond, 0);
+                CHECK_EQ(W->cont_copy_v, 0);
+                CHECK_EQ(W->cont_blend_v, 0);
+            } else {
+                CHECK_EQ(W->cont_has_cond, 1);
+                CHECK_EQ(V->ref_tab[1], 1);
+                CHECK_EQ(V->ref_tab[2], 0);      /* frame 0 continuation keyframe */
+                CHECK(V->ref_tab[3] > 0);        /* ov_lat video latents */
+                CHECK(V->ref_tab[4] > 0);        /* ov_aud audio latents */
+                if (V->step == 0) {
+                    ++n_copy_passes;
+                    CHECK(W->cont_copy_v > 0);
+                    CHECK(W->cont_copy_a > 0);
+                    CHECK_EQ(W->cont_blend_v, 0);
+                } else {
+                    ++n_blend_passes;
+                    CHECK_EQ(W->cont_copy_v, 0);
+                    CHECK(W->cont_blend_v > 0);
+                    CHECK(W->cont_blend_a > 0);
+                    REQUIRE(W->cont_weights != nullptr);
+                    CHECK(W->cont_weights[0] < W->cont_weights[W->cont_blend_v - 1]);
+                }
+            }
+            prev_step = V->step;
+        } else if (b->gen == RAD_GEN_PASS_VDECODE) {
+            if (V->geom_d[RAD_VGEOM_CHUNK_FIRST]) ++n_chunk_first;
+            if (V->geom_d[RAD_VGEOM_CHUNK_LAST]) ++n_chunk_last;
+        }
+    }, 100);
+    (void)prev_step;
+    CHECK(n_windows >= 2);
+    CHECK_EQ(n_cond_full, 1);
+    CHECK_EQ(n_cond_tables, n_windows - 1);
+    CHECK_EQ(n_copy_passes, n_windows - 1);
+    CHECK_EQ(n_blend_passes, n_windows - 1);
+    CHECK_EQ(n_chunk_first, 1);
+    CHECK_EQ(n_chunk_last, 1);
+    CHECK_EQ(t->steps.load(), n_windows * 2);
+    REQUIRE_EQ(step_seeds.size(), (size_t)n_windows);
+    for (int w = 0; w < n_windows; ++w) CHECK_EQ(step_seeds[(size_t)w], (uint32_t)(7 + w));
+
+    gen::VideoEvent e;
+    bool to = false;
+    int32_t next_frame = 0;
+    int32_t last_step = 0;
+    size_t total_audio = 0;
+    while (t->next(&e, 0, &to)) {
+        if (e.kind == gen::VideoEvent::STEP) {
+            CHECK(e.steps_done == last_step + 1);
+            last_step = e.steps_done;
+        } else if (e.kind == gen::VideoEvent::AUDIO) {
+            total_audio += e.samples.size();
+        } else if (e.kind == gen::VideoEvent::FRAMES) {
+            CHECK_EQ(e.first, next_frame);
+            next_frame += e.n;
+        }
+    }
+    CHECK_EQ(last_step, n_windows * 2);
+    CHECK_EQ(next_frame, 13);
+    /* 13 frames at 4 fps, 800 Hz stereo = 13 * 200 * 2 = 5200 interleaved floats. */
+    CHECK_EQ(total_audio, (size_t)(13 * 200 * 2));
+    CHECK_EQ(t->status(), (int)RAD_OK);
+}
+
+/* Rolling windows carry reference media across every window (encoded once), pin first_frame on
+ * window 0 only, pin last_frame on the final window only, and slice guide_audio per window. */
+TEST(rolling_windows_keep_refs_pin_endpoints_and_slice_guide_audio) {
+    VideoFixture f;
+    f.build();
+    f.prog.ctx.max_tok = 512;
+    f.prog.video_long.max_long_chunks = 6;
+    f.prog.video_long.long_overlap_chunks = 1;
+    f.prog.video_long.keyframes_with_refs = 1;
+    with_tower(f, 16);
+    CHECK_OK(f.start_refs());
+
+    std::string why;
+    auto r = f.req(5, 2);   /* 5 chunks -> 11 frames -> 2 windows: [0..3) and [2..5) */
+    r->tokens = { 1, 700, 701, 2, 3 };
+    r->refs.push_back(picture(gen::VideoRefMedia::IMAGE, "ref_image_1", 1));
+    r->refs.push_back(picture(gen::VideoRefMedia::FIRST_FRAME, "first_frame", 2, 64, 32));
+    r->refs.push_back(picture(gen::VideoRefMedia::LAST_FRAME, "last_frame", 3, 64, 32));
+    gen::VideoRefMedia song = sound(gen::VideoRefMedia::GUIDE_AUDIO, "guide_audio", 1, 2400);
+    song.frame = 1;   /* starts at frame 1, spans well into window 1 (starts at frame 4) */
+    r->refs.push_back(song);
+    r->media = picture_media(6, 1);
+    auto t = r->ticket;
+    CHECK_OK(f.drv.submit(std::move(r), &why));
+
+    int ref_img_enc = 0, kf_enc = 0, guide_enc = 0;
+    int win = -1;
+    std::vector<std::vector<int32_t>> win_tabs;
+    f.run_passes(60, [&](int, const RadBatch* b) {
+        const RadVideoGenBatch* V = b->vgen_b;
+        if (b->gen == RAD_GEN_PASS_VENCODE) {
+            if (V->enc_kind == RAD_ENC_IMAGE) ++ref_img_enc;
+            if (V->enc_kind == RAD_ENC_KEYFRAME) ++kf_enc;
+        } else if (b->gen == RAD_GEN_PASS_AENCODE && V->enc_kind == RAD_ENC_GUIDE) {
+            ++guide_enc;
+        } else if (b->gen == RAD_GEN_PASS_VCOND) {
+            ++win;
+        } else if (b->gen == RAD_GEN_PASS_VSTEP && V->step == 0) {
+            const int32_t nr = V->ref_tab[0], nk = V->ref_tab[1];
+            const size_t n = (size_t)(2 + 6 * nr + 3 * nk);
+            win_tabs.emplace_back(V->ref_tab, V->ref_tab + n);
+        }
+    }, 10);
+
+    CHECK_EQ(ref_img_enc, 1);   /* reference image encoded once on window 0 */
+    CHECK_EQ(kf_enc, 2);        /* first_frame on window 0, last_frame on final window */
+    CHECK_EQ(guide_enc, 2);     /* guide_audio encoded for window 0 and sliced for window 1 */
+    REQUIRE_EQ(win_tabs.size(), (size_t)2);
+    /* Window 0: 1 ref_image + 2 keyframes (first_frame at 0, guide_audio at 1); NO last_frame. */
+    CHECK_EQ(win_tabs[0][0], 1);
+    CHECK_EQ(win_tabs[0][1], 2);
+    CHECK_EQ(win_tabs[0][2 + 6 + 0], 0);   /* first_frame at frame 0 */
+    CHECK_EQ(win_tabs[0][2 + 6 + 1], 1);   /* video_t = 1 */
+    CHECK_EQ(win_tabs[0][2 + 6 + 3], 1);   /* guide_audio at frame 1 */
+    /* Window 1: 1 ref_image + 3 keyframes (continuation at 0, last_frame at 6, guide_audio at 0). */
+    CHECK_EQ(win_tabs[1][0], 1);
+    CHECK_EQ(win_tabs[1][1], 3);
+    CHECK_EQ(win_tabs[1][2 + 6 + 0], 0);   /* continuation at frame 0 */
+    CHECK(win_tabs[1][2 + 6 + 1] > 1);     /* multi-frame video continuation */
+    CHECK_EQ(win_tabs[1][2 + 6 + 2], 0);   /* guide_audio covers frame 0 -> cont audio dropped */
+    CHECK_EQ(win_tabs[1][2 + 6 + 3], 6);   /* last_frame pinned at window 1's last frame (3 chunks -> 7 frames) */
+    CHECK_EQ(win_tabs[1][2 + 6 + 4], 1);
+    CHECK_EQ(win_tabs[1][2 + 6 + 6], 0);   /* sliced guide_audio starts at window 1's frame 0 */
+    CHECK(win_tabs[1][2 + 6 + 8] > 0);
+    CHECK_EQ(t->status(), (int)RAD_OK);
+}
+
+/* Rolling windows with latent upscale upscale window 0 only: a continuation window runs at the full
+ * size throughout, conditioned on the previous window's final latents. */
+TEST(rolling_windows_upscale_only_the_first_window) {
+    VideoFixture f;
+    f.build_upscale();
+    f.prog.ctx.max_tok = 512;
+    f.prog.video_long.max_long_chunks = 6;
+    f.prog.video_long.long_overlap_chunks = 1;
+    CHECK_OK(f.start_refs());
+
+    std::string why;
+    auto r = f.req_up(5, 4, 2.0, 64);  /* 4 sigma points -> 3 steps: 2 small + 1 refine on window 0 */
+    auto t = r->ticket;
+    CHECK_OK(f.drv.submit(std::move(r), &why));
+
+    int win = -1, upscales = 0, full_steps = 0, copies = 0;
+    int32_t full_h = 0;
+    f.run_passes(60, [&](int, const RadBatch* b) {
+        const RadVideoGenCont* W = &rad::VideoGenPass::of(b->vgen_b)->cont;
+        if (b->gen == RAD_GEN_PASS_VCOND) {
+            ++win;
+        } else if (b->gen == RAD_GEN_PASS_VUPSCALE) {
+            CHECK_EQ(win, 0);
+            full_h = b->vgen_b->geom.lat_h;
+            ++upscales;
+        } else if (b->gen == RAD_GEN_PASS_VSTEP && win > 0) {
+            CHECK_EQ(b->vgen_b->geom.lat_h, full_h);
+            ++full_steps;
+            if (W->cont_copy_v > 0) ++copies;
+        }
+    }, 10);
+    CHECK_EQ(win, 1);
+    CHECK_EQ(upscales, 1);
+    CHECK_EQ(full_steps, 3);   /* all 3 steps of window 1 at the full size */
+    CHECK_EQ(copies, 1);
+    CHECK_EQ(t->steps.load(), 6);
+    CHECK_EQ(t->status(), (int)RAD_OK);
+}
+
+/* Cancelling a multi-window job mid-flight stops cleanly and releases the lane. */
+TEST(rolling_windows_stop_cleanly_when_cancelled_between_windows) {
+    VideoFixture f;
+    f.build();
+    f.prog.ctx.max_tok = 512;
+    f.prog.video_long.max_long_chunks = 6;
+    f.prog.video_long.long_overlap_chunks = 1;
+    CHECK_OK(f.start_refs());
+
+    std::string why;
+    auto r = f.req(5, 2);
+    auto t = r->ticket;
+    CHECK_OK(f.drv.submit(std::move(r), &why));
+    int passes = 0;
+    for (int i = 0; i < 30; ++i) {
+        const RadBatch* b = f.drv.next(i);
+        if (!b) break;
+        ++passes;
+        f.answer(0);
+        if (b->gen == RAD_GEN_PASS_VDECODE) t->cancel.store(true);
+        CHECK_OK(f.drv.done());
+    }
+    CHECK(passes > 0 && passes < 10);
+    CHECK_EQ(t->status(), (int)RAD_E_CANCELLED);
+    CHECK(f.drv.next(100) == nullptr);
+    /* Lane and encode lock are free for a subsequent job. */
+    auto r2 = f.req(2, 2);
+    auto t2 = r2->ticket;
+    CHECK_OK(f.drv.submit(std::move(r2), &why));
+    f.run_passes(20, [&](int, const RadBatch*) {}, 1);
+    CHECK_EQ(t2->status(), (int)RAD_OK);
+}
+
 RAD_TEST_MAIN()

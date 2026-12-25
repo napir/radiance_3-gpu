@@ -11,6 +11,7 @@
 #include "rad_row_macros.h"
 
 #include <dirent.h>
+#include <unistd.h>
 
 #include <cstdio>
 #include <cstring>
@@ -89,6 +90,83 @@ static const RadConstraint cMoeGemmBf16[] = {
     C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
     C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
 };
+
+/* moe_gemm_q at dtype i8a8h / i8a8: the routed experts at int8 codes both sides, one f32
+ * activation scale a (row, `a_group` of K) and one bf16 weight scale a (row, 128 of K) per expert --
+ * IQ8R's expert form, and the retrieval FFNs' one level. `group` is the fold: a 128-wide sub-sum of
+ * int8 products is an exact integer, so libref's group sum is the VALU's and the row is bit-exact.
+ * A finer activation group than the weight's is not a form the tree stores, so `a_group` is 128 or
+ * 256 and the kernel reads the group's index of the activation's own grid.
+ *
+ * Nothing else about the geometry is claimed by a number: the classes may differ in N and K
+ * (`N_odd`/`K_odd`), `parts` stacks a fused projection in the weight rows and the output columns, a
+ * narrower class writes zeros after its own columns of each part, and N, K and the row counts need
+ * divide nothing beyond the schema's own rule (N_q by `parts`). */
+static const RadConstraint cMoeGemmQ8[] = {
+    C_IN("dtype", "i8a8h i8a8"),
+    C_EQ("group", 128),
+    C_IN("a_group", "128 256"),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+};
+
+/* moe_gemm_q at an IQR computed trellis, the MoeQ block's `codes=u4 tcq=16 tcq_code=mad
+ * tcq_rows=128 block=1x* scale=f32` gate_up. Its dtype word is `i8a8h`, the SAME string as the row
+ * above, because that is what the block writes for both -- so this array does NOT separate them.
+ * r2d_iqr_layout.cpp's hook does, through weight_refusal: a trellis expert selects five planes
+ * (codes, trellis, trellis.mad, scale, scale.col) and `classify` answers RAD_E_DTYPE for the int8
+ * row's two, while r2d_moe_gemm_q_i8 has no hook at all and is refused by the `!ki->layout` branch
+ * of weight_refusal for those same five. Exactly one of the two survives every weight, so their
+ * equal priority never decides anything.
+ *
+ * What the arrays can state is the entry point's geometric band: whole 128-K units, whole 16-row
+ * tiles (the finest a trellis run can be), whole parts, at most 512 experts (the upper-bound launch
+ * grid is a block an expert), `a_group` 128 or 256. `N % run` -- the run is the weight's, 16 to
+ * 32768 rows by the layout's own form list, and 128 in every container in service -- cannot be
+ * expressed as a constraint on N; r2d_rad_moe_gemm_iqr refuses it by RAD_E_SHAPE, at launch. */
+static const RadConstraint cMoeGemmQ8Iqr[] = {
+    C_IN("dtype", "i8a8h"),
+    C_EQ("group", 128),
+    C_IN("a_group", "128 256"),
+    C_DIV("K", 128),
+    C_DIV("N", 16),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1),
+};
+
+/* moe_gemm_q at the w4nl codebook -- the MoeQ block's `table=w4nl group=64 scale=fp8_e4m3
+ * scale2=f32` down projection, dtype `w4nl64a8i8h`. A word no int8 or trellis row claims, so this
+ * array alone routes it. The codebook's group is 64 and is pinned by rad_moe_cb_check against the
+ * encoding's own block rather than read from a knob; the op's `group` is the int8 forms' and states
+ * 128, so the entry point accepts either spelling and the device re-checks the joined scale's block.
+ * `a_group` may be 64 as well: the block states the down's input group as `w.eff.group` (the
+ * codebook's 64) when a codebook at E4M3 scales is the projection -- fmt 7/12 -- and as
+ * RAD_SCALE_GROUP otherwise, so both reach this row. */
+static const RadConstraint cMoeGemmQW4Nl[] = {
+    C_IN("dtype", "w4nl64a8i8h"),
+    C_IN("a_group", "64 128 256"),
+    C_DIV("K", 64),
+    C_DIV("N", 16),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+};
+
+#if defined(R2D_HAVE_GGML)
+static const RadConstraint cMoeGemmGgml256[] = {
+    C_IN("dtype", "bf16"),
+    C_IN("type", "q5_K q6_K iq2_xxs iq1_s iq3_xxs"),
+    C_IN("a_order", "token sorted"),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+};
+static const RadConstraint cMoeGemmGgml32[] = {
+    C_IN("dtype", "bf16"),
+    C_IN("type", "q8_0 iq4_nl"),
+    C_IN("a_order", "token sorted"),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+};
+#endif
 
 /* Paged attention over a bf16 cache, one row a head width: the lanes split the head into
  * head_dim / 32 elements each, so 64, 128 and 256 are the three the kernel is instantiated for and
@@ -198,15 +276,15 @@ static const RadConstraint cLogitsBf16[] = { C_IN("dtype", "bf16"), C_LE("n_embd
                                              C_GE("n_vocab", 1) };
 /* The same op over the int8 head an IQ8R container stores for `output.weight`: int8 codes with a
  * bf16 scale per (row, 128 of K), read in the row-tail arrangement r2d_layout_i8.cpp asks for
- * rather than widened to bf16. `n_embd` starts where the row above ends, so a geometry selects
- * exactly one of the two: the bf16 row keeps every shape it serves today, and a wider head -- the
- * 1024.6 MB one a 4096-wide container holds, which the row above cannot stage and nothing on
- * RDNA2 served -- comes here instead of to libgeneric. The 128 is the scale block a stored int8
- * head is quantised at, so a width that is not whole blocks has no stored form here. What the
- * constraint pair cannot say -- that the head is int8 and not bf16 -- the layout hook answers at
- * selection: a bf16 head in this band is refused, and falls to libgeneric as it did before. */
-static const RadConstraint cLogitsI8[] = { C_IN("dtype", "bf16"), C_GE("n_embd", 2049),
-                                           C_DIV("n_embd", 128), C_GE("n_vocab", 1) };
+ * rather than widened to bf16. The 128 is the scale block a stored int8 head is quantised at, and
+ * 16384 is the activation stage ceiling (kMaxK in r2d_logits_i8.hip). What the constraint pair
+ * cannot say -- that the head is int8 and not bf16 -- the layout hook answers at selection: a bf16
+ * head is refused with RAD_E_DTYPE (so n_embd <= 2048 keeps r2d_logits_gemm_bf16 and wider bf16
+ * heads fall to libgeneric), while an int8 head at any multiple of 128 (including 2048-wide models
+ * like Qwen4-35B-A3B) is served here. */
+static const RadConstraint cLogitsI8[] = { C_IN("dtype", "bf16"), C_GE("n_embd", 128),
+                                           C_LE("n_embd", 16384), C_DIV("n_embd", 128),
+                                           C_GE("n_vocab", 1) };
 static const RadConstraint cGdnRecurrent[] = { C_EQ("head_k", 128), C_EQ("head_v", 128),
                                                C_IN("state_form", "per_candidate") };
 /* The same step under `anchor`. No `q_len` here: a head's factor block holds sixteen records, so
@@ -249,6 +327,14 @@ static const RadConstraint cHadQuantActI8g128[] = {
  * form's product and the gate form's are also not interchangeable: see r2d_quant_had.hip. */
 static const RadConstraint cGatedHadQuantI8g[] = {
     C_EQ("group", 256), C_DIV("n", 256), C_IN("dtype", "bf16"), C_IN("act", "silu sigmoid"),
+};
+
+/* The same two gated quantisers where a scale covers a SINGLE 128-wide rotation, which is the band a
+ * model whose trunk is int8 at RAD_SCALE_GROUP declares -- Qwen4-35B's 512-wide experts and 256-wide
+ * attention gates. One arm of the same kernel (`SUB` 1 instead of 2), so the rotation and the
+ * quantiser cannot drift between the two bands. */
+static const RadConstraint cGatedHadQuantI8g128[] = {
+    C_EQ("group", 128), C_DIV("n", 128), C_IN("dtype", "bf16"), C_IN("act", "silu sigmoid"),
 };
 
 /* The fused decode step -- the convolution, the recurrence and (for the `_had` op) the rotated
@@ -368,6 +454,90 @@ static const RadKernelInfo kKernels[] = {
                    "expert_offset -> bf16 y",
                    R2D_PRIO, cMoeGemmBf16,
                    r2d_rad_moe_gemm_bf16),
+
+    ROW_DEV_NOTUNE("r2d_moe_gemm_q_i8", "moe_gemm_q", "moe",
+                   "RDNA2 wave32 grouped int8 GEMM over an expert-sorted order: one segment of "
+                   "one expert's run a block against 32 output columns, a lane group a column with "
+                   "eight lanes splitting a group's 128 codes, the group's exact int32 sub-sum "
+                   "folded once with the activation's f32 scale and the weight's bf16 one",
+                   "dtype=i8a8h or i8a8, group=128, a_group 128 or 256, any M, N, K, n_expert, "
+                   "top_k and parts, a_order token or sorted",
+                   "i8 a codes with an f32 scale per (row, a_group of K), two parity tables of i8 "
+                   "expert planes with a bf16 scale per (row, 128 of K), i32 sorted_tok and "
+                   "expert_offset -> bf16 y; libref's bytes at every geometry",
+                   R2D_PRIO, cMoeGemmQ8,
+                   r2d_rad_moe_gemm_q_i8, nullptr, nullptr, nullptr, r2d_shape_moe_gemm_q_i8),
+
+    /* The trellis. Same op and same dtype word as the row above, a different weight: `layout` is
+     * what tells them apart (cMoeGemmQ8Iqr). `opd_shape` is null -- this form ships no shape hook,
+     * and the ABI reads null as "a tool that needs a buffer for this operand skips it by name",
+     * which is what rad-kbench does. Writing one is the first follow-up, not a condition of the row
+     * running: the engine builds its operands from the declaration, not from a shape hook. */
+    ROW_DEV_NOTUNE("r2d_moe_gemm_q_iqr", "moe_gemm_q", "moe",
+                   "RDNA2 wave32 grouped int8 GEMM over an IQR computed-trellis weight: one "
+                   "segment of one expert's run a block against 32 output columns, a lane group a "
+                   "column with eight lanes splitting a group's 128 codes, each lane extracting "
+                   "its own row's sixteen states from four 64B lane segments of a 16-row x 128-K "
+                   "unit (the trellis is tail-biting over the weight's run), the group's exact "
+                   "int32 sub-sum folded once with the block's f32 factor times the activation's "
+                   "scale and the row's own f32 one at the store",
+                   "dtype=i8a8h, group=128, a_group 128 or 256, K a multiple of 128, N a multiple "
+                   "of 16 and of the weight's trellis run (128 in every container in service), "
+                   "N_q a multiple of 16 and of parts, n_expert <= 512, a_order token or sorted",
+                   "i8 a codes with an f32 scale per (row, a_group of K), two parity tables of IQR "
+                   "trellis units (codes, trellis, trellis.mad) with one f32 scale a row times one "
+                   "f32 a 128-K block, i32 sorted_tok and expert_offset -> bf16 y",
+                   R2D_PRIO, cMoeGemmQ8Iqr,
+                   r2d_rad_moe_gemm_iqr, nullptr,
+                   r2d_rad_layout_moe_iqr, r2d_rad_relayout_moe_iqr,
+                   nullptr, r2d_rad_unrelayout_moe_iqr),
+
+    /* The codebook. Its own dtype string, so no hook is needed to route it; the hook is still what
+     * checks the container's table at load and what sizes the joined blob. */
+    ROW_DEV_NOTUNE("r2d_moe_gemm_q_w4nl", "moe_gemm_q", "moe",
+                   "RDNA2 wave32 grouped GEMM over the w4nl codebook read as the nearest of one "
+                   "int8 level set (6 17 29 42 58 74 95 116 x 0.18965), four codes a "
+                   "v_dot4_i32_i8 against the rotated int8 activation, each 64-code group closed "
+                   "with its own E4M3 scale times the weight's second-level f32 applied exactly "
+                   "once",
+                   "dtype=w4nl64a8i8h, K a multiple of 64, N a multiple of 16, N_q a multiple of "
+                   "16 and of parts, a_group 64, 128 or 256, a_order token or sorted",
+                   "i8 a codes with an f32 scale per (row, a_group of K), two parity tables of the "
+                   "joined planes (u4 codes + a 16-entry f32 table; an E4M3 scale per (row, 64) + "
+                   "the f32 scale.1) -> bf16 y; the level set is not bit-exact against the "
+                   "container's own table (rel L2 2.6e-3 measured on gfx1031), every index is",
+                   R2D_PRIO, cMoeGemmQW4Nl,
+                   r2d_rad_moe_gemm_w4nl64i8, nullptr,
+                   r2d_rad_layout_moe_w4nl, r2d_rad_relayout_moe_w4nl,
+                   nullptr, r2d_rad_unrelayout_moe_w4nl),
+
+#if defined(R2D_HAVE_GGML)
+    ROW_DEV_NOTUNE("r2d_moe_gemm_ggml_qk256", "moe_gemm_ggml", "moe",
+                   "RDNA2 wave32 grouped expert GEMM over llama.cpp 256-value GGUF super-blocks "
+                   "(iq1_s, iq2_xxs, iq3_xxs, q5_K, q6_K) and the f32 logical form: one segment "
+                   "of an expert's run a block against 32 output columns, 8 lanes per column "
+                   "decoding the 8 units of each super-block against LDS-staged bf16 activations",
+                   "dtype=bf16, type in q5_K/q6_K/iq2_xxs/iq1_s/iq3_xxs, K a multiple of 256, "
+                   "any M, N, n_expert <= 65536, top_k, a_order token or sorted",
+                   "bf16 a, native GGUF-block (or f32 logical) expert table w, i32 sorted_tok and "
+                   "expert_offset -> bf16 y; dequantised to f32 per llama.cpp, f32 accumulate",
+                   R2D_PRIO, cMoeGemmGgml256,
+                   r2d_rad_moe_gemm_ggml, nullptr,
+                   r2d_rad_layout_ggml, r2d_rad_relayout_ggml,
+                   r2d_shape_moe_gemm_ggml, r2d_rad_unrelayout_ggml),
+
+    ROW_DEV_NOTUNE("r2d_moe_gemm_ggml_qk32", "moe_gemm_ggml", "moe",
+                   "RDNA2 wave32 grouped expert GEMM over llama.cpp 32-value GGUF blocks "
+                   "(q8_0, iq4_nl) and the f32 logical form",
+                   "dtype=bf16, type in q8_0/iq4_nl, K a multiple of 32, any M, N, "
+                   "n_expert <= 65536, top_k, a_order token or sorted",
+                   "bf16 a, native GGUF-block (or f32 logical) expert table w, i32 sorted_tok and "
+                   "expert_offset -> bf16 y; dequantised to f32 per llama.cpp, f32 accumulate",
+                   R2D_PRIO, cMoeGemmGgml32,
+                   r2d_rad_moe_gemm_ggml, nullptr,
+                   r2d_rad_layout_ggml, r2d_rad_relayout_ggml,
+                   r2d_shape_moe_gemm_ggml, r2d_rad_unrelayout_ggml),
+#endif
 
     ROW_DEV_NOTUNE("r2d_attn_paged_h64", "attn_paged", "attn",
                    "RDNA2 wave32 paged attention, head 64: one wave a (row, head), online softmax, "
@@ -678,6 +848,20 @@ static const RadKernelInfo kKernels[] = {
                    r2d_rad_gated_had_quant_i8g, nullptr, nullptr, nullptr,
                    r2d_shape_gated_had_quant_i8g),
 
+    /* The same two passes at the 128-wide scale a quarter of these models declare (see the
+     * constraints above): one rotation per scale, so the group IS the rotation. */
+    ROW_DEV_NOTUNE("r2d_gated_had_quant_i8g_g128", "gated_had_quant_i8g", "quant",
+                   "RDNA2 wave32 silu- or sigmoid-gated product over a packed [M, 2n] plane, the "
+                   "width-128 Hadamard and the per-128 int8 quantiser in one pass: one scale a "
+                   "rotation",
+                   "group=128, n a multiple of 128, dtype=bf16, act silu or sigmoid, an optional "
+                   "bf16 product",
+                   "bf16 gate_up [M, 2n] -> int8 codes [M, n] with an f32 scale per (row, 128 "
+                   "columns), an optional bf16 unrotated product",
+                   R2D_PRIO, cGatedHadQuantI8g128,
+                   r2d_rad_gated_had_quant_i8g, nullptr, nullptr, nullptr,
+                   r2d_shape_gated_had_quant_i8g),
+
     /* A row here is a (token, head) pair: the gate is a column view of the [q|gate] projection at
      * twice the head's pitch and the attention output is the other operand, so the kernel reads two
      * pitches and writes one scale plane a head. */
@@ -693,11 +877,24 @@ static const RadKernelInfo kKernels[] = {
                    R2D_PRIO, cGatedHadQuantI8g,
                    r2d_rad_gate_had_quant_i8g, nullptr, nullptr, nullptr,
                    r2d_shape_gate_had_quant_i8g),
+
+    ROW_DEV_NOTUNE("r2d_gate_had_quant_i8g_g128", "gate_had_quant_i8g", "quant",
+                   "RDNA2 wave32 sigmoid(gate)*x with the gate on its own stride (a gated "
+                   "attention's [q|gate] column view), the width-128 Hadamard and the per-128 int8 "
+                   "quantiser in one pass: one scale a rotation",
+                   "group=128, n a multiple of 128, dtype=bf16, act silu or sigmoid, any pitch on "
+                   "either operand",
+                   "bf16 gate and bf16 x -> int8 codes [M, n] with an f32 scale per (row, 128 "
+                   "columns), an optional bf16 product",
+                   R2D_PRIO, cGatedHadQuantI8g128,
+                   r2d_rad_gate_had_quant_i8g, nullptr, nullptr, nullptr,
+                   r2d_shape_gate_had_quant_i8g),
+
     ROW_DEV_NOTUNE("r2d_logits_gemm_i8", "logits_gemm", "head",
                    "RDNA2 wave32 lm head over an int8 head: one wave a vocabulary row streaming "
                    "its codes sixteen at a time, a bf16 scale per 128 columns applied to that "
                    "group's sum, the activation rows staged once a block in LDS, f32 logits",
-                   "dtype=bf16, n_embd a multiple of 128 and above 2048, any M and n_vocab; the "
+                   "dtype=bf16, n_embd a multiple of 128 (128..16384), any M and n_vocab; the "
                    "head stored as i8 codes with a bf16 scale per (row, 128 of K) in each row's "
                    "tail",
                    "bf16 hout, i8 lm_head (r4d.i8lm.r128) -> f32 logits",
@@ -743,6 +940,7 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
  * other machine declines, which is how one installation carries a library per family: the loader
  * unloads this one and carries on with the rest. */
 extern "C" int rad_plugin_open(void) {
+    if (::access("/dev/kfd", R_OK | W_OK) != 0) return RAD_E_UNSUPPORTED;
     DIR* d = opendir("/sys/class/kfd/kfd/topology/nodes");
     if (!d) return RAD_E_UNSUPPORTED;
     bool found = false;

@@ -55,6 +55,7 @@ struct Model {
     Geom    g{};
     bool    iqr = false;
     rad_kvgroup kv = 0;
+    rad_kvgroup kv_win = 0;    /* the 36 sliding layers: paged, bounded by sliding_window */
     rad_buf x = 0, h = 0, hq8 = 0, hs8 = 0, hout = 0, logits = 0;
     rad_weight tok = 0, norm = 0, head = 0;
     rad_op  embed = 0, embed_ar = 0, final_norm = 0, gather = 0, logits_op = 0;
@@ -149,16 +150,18 @@ static int yarn_nested(Geom& g, const RadModelMeta* meta, const std::string& hom
 static int check_meta(const RadModelMeta* m, const Geom& g,
                       const std::vector<int64_t>& heads, const std::vector<std::string>& types,
                       bool* iqr) {
-    if (m->n_expert != 256 || m->n_expert_used != 10 || m->n_expert_shared != 1 ||
-        g.head_dim != 128 || g.n_layer != 48 || g.n_head_kv_all != 8 ||
+    /* XS 2.1 uses 40 layers with top-8 routing alongside S 2.1 (48 layers, top-10); everything else is read from the checkpoint meta. */
+    const bool s21 = g.n_layer == 48 && m->n_expert_used == 10, xs21 = g.n_layer == 40 && m->n_expert_used == 8;
+    if (m->n_expert != 256 || !(s21 || xs21) || m->n_expert_shared != 1 ||
+        g.head_dim != 128 || g.n_head_kv_all != 8 ||
         std::strcmp(rad_meta_gets(m, "gating", "per-head"), "per-head") ||
         std::strcmp(rad_meta_gets(m, "hidden_act", "silu"), "silu") ||
         rad_meta_geti(m, "tie_word_embeddings", 0) ||
         rad_meta_geti(m, "attention_bias", 0) ||
         rad_meta_geti(m, "decoder_sparse_step", 1) != 1 ||
         !(rad_meta_getf(m, "sliding_window", 0) > 0)) {
-        std::fprintf(stderr, "radiance: laguna: expected Laguna S 2.1's geometry: 48 layers, "
-                             "256 experts top-10 plus one shared, head_dim 128, 8 KV heads, "
+        std::fprintf(stderr, "radiance: laguna: expected Laguna S 2.1 (48 layers, top-10) or XS 2.1 (40 layers, top-8) geometry: "
+                             "256 experts plus one shared, head_dim 128, 8 KV heads, "
                              "per-head softplus gates, SiLU, untied, bias-free\n");
         return RAD_E_UNSUPPORTED;
     }
@@ -203,6 +206,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * BF16; only the routed experts are int8/IQR, and MoeQ is the block that takes those codes. */
     g.w_bf16 = !iqr;
 
+    /* Routed and shared expert widths come from the checkpoint (XS 2.1: 512 / 512; S 2.1: 1024 / 1024). */
+    const int64_t moe_ff_all = rad_meta_geti(meta, "moe_intermediate_size", 1024);
+    const int64_t shared_ff_all = rad_meta_geti(meta, "shared_expert_intermediate_size", moe_ff_all);
+    if (moe_ff_all <= 0 || shared_ff_all <= 0) {
+        std::fprintf(stderr, "radiance: laguna: expert widths %lld / %lld are not usable\n",
+                     (long long)moe_ff_all, (long long)shared_ff_all);
+        return RAD_E_FORMAT;
+    }
+
     const int world = g.world > 0 ? g.world : 1;
     if (world > 8 || (world & (world - 1))) {
         std::fprintf(stderr, "radiance: laguna: TP %d is not served; use 1, 2, 4 or 8 ranks\n", world);
@@ -210,7 +222,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     for (int64_t h : heads)
         if (h % world || h < world || g.n_head_kv_all % world || g.n_ff_all % world ||
-            meta->n_expert % world || 1024 % world) {
+            meta->n_expert % world || moe_ff_all % world || shared_ff_all % world ||
+            (iqr && (moe_ff_all % RAD_SCALE_GROUP || (shared_ff_all / world) % RAD_SCALE_GROUP))) {
             std::fprintf(stderr, "radiance: laguna: heads/FFN/experts do not divide over TP %d\n", world);
             return RAD_E_UNSUPPORTED;
         }
@@ -229,6 +242,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     kd.head_dim = g.head_dim;
     m.kv = rad_decl_kv_group(b, m.nm.f("kv_attn"), &kd);
     if (!m.kv) return RAD_E_INVAL;
+    /* Sliding layers keep only the last sliding_window positions, so they get their own
+     * RAD_KV_WINDOW group (as gptoss does) instead of full-length pages in kv_attn: the
+     * worst-case KV reservation drops from 48 full layers to 12 (~4x). */
+    RadKVGroupDecl kw = kd;
+    kw.kind = RAD_KV_WINDOW;
+    kw.window = rad_meta_geti(meta, "sliding_window", 512);
+    m.kv_win = rad_decl_kv_group(b, m.nm.f("kv_win"), &kw);
+    if (!m.kv_win) return RAD_E_INVAL;
     g.kv_dtype = rad_dtype_name(kd.dtype);
 
     const int64_t T = g.max_tok, E = g.n_embd;
@@ -298,7 +319,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* MoeQ's wire is shared by every routed layer; all of it is per-token or per-slot, never
      * dependent on a layer's query-head count. */
     const int64_t k = meta->n_expert_used, ne_rank = meta->n_expert / world;
-    const int64_t ns_rank = 1024 / world;
+    const int64_t ns_rank = shared_ff_all / world;
     m.mw.x = m.x;
     m.mw.h.x = m.h;
     if (iqr) {
@@ -315,11 +336,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.mw.sorted = decl_b(b, m.nm.f("moe_sorted"), RAD_I32, {T * k});
     m.mw.eoff = decl_b(b, m.nm.f("moe_eoff"), RAD_I32, {ne_rank + 1});
     m.mw.ecnt = decl_b(b, m.nm.f("moe_ecnt"), RAD_I32, {ne_rank});
-    m.mw.egu = decl_b(b, m.nm.f("moe_egu"), RAD_BF16, {T * k, 2 * 1024});
-    m.mw.eff.x = decl_b(b, m.nm.f("moe_eff"), RAD_BF16, {T * k, 1024});
+    m.mw.egu = decl_b(b, m.nm.f("moe_egu"), RAD_BF16, {T * k, 2 * moe_ff_all});
+    m.mw.eff.x = decl_b(b, m.nm.f("moe_eff"), RAD_BF16, {T * k, moe_ff_all});
     if (iqr) {
-        m.mw.eff.q8 = decl_b(b, m.nm.f("moe_eff.q8"), RAD_I8, {T * k, 1024});
-        m.mw.eff.s8 = decl_b(b, m.nm.f("moe_eff.s8"), RAD_F32, {T * k, 1024 / RAD_SCALE_GROUP});
+        m.mw.eff.q8 = decl_b(b, m.nm.f("moe_eff.q8"), RAD_I8, {T * k, moe_ff_all});
+        m.mw.eff.s8 = decl_b(b, m.nm.f("moe_eff.s8"), RAD_F32, {T * k, moe_ff_all / RAD_SCALE_GROUP});
         m.mw.eff.q8_fed = true;
         m.mw.eff.q8_rot = true;
         m.mw.eff.group = RAD_SCALE_GROUP;
@@ -350,7 +371,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mc.n_expert_all = meta->n_expert;
     mc.expert_base = g.rank * ne_rank;
     mc.top_k = k;
-    mc.n_ff_exp = 1024;
+    mc.n_ff_exp = moe_ff_all;
     mc.n_ff_shared = ns_rank;
     if (world > 1) {
         mc.shared_lo = g.rank * ns_rank;
@@ -375,7 +396,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ps.experts = m.nm.ckpt("model.layers.1.mlp.experts");
         ps.shared = m.nm.ckpt("model.layers.1.mlp.shared_expert");
         RAD_ARCH_TRY(MoeQ::probe(b, m.nm, 1, ps, &mc));
-        if (!mc.expert_iqr) {
+        /* The w8a8_fwht128 container serves both rotated computed trellis (expert_iqr, format 11)
+         * and rotated plain int8 codes (expert_i8, format 10, IQ8R) against rotated int8 activations. */
+        if (!mc.expert_iqr && !mc.expert_i8) {
             std::fprintf(stderr, "radiance: laguna: this is an IQR-expert container, but the "
                                  "recipe left the routed experts at %s\n",
                          mc.expert_bf16 ? "bf16" : "another format");
@@ -452,7 +475,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         a.gatebuf = decl_b(b, m.nm.f("blk.%lld.attn_gate", (long long)l), RAD_BF16, {T, a.heads});
         if (!a.qb || !a.kb || !a.vb || !a.attn || !a.gatebuf) return RAD_E_INVAL;
 
-        a.kv = m.kv;
+        a.kv = a.local ? m.kv_win : m.kv;
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, a.kv));
         a.anorm = norm(a.an, m.x, m.h, E, T);
         a.qp = gemm(a.qdim, E, a.q, m.h, a.qb);

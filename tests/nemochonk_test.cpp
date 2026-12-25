@@ -283,7 +283,7 @@ TEST(nemochonk_declare_nano_and_flash_world1_and_world4) {
                     ++n_router;
                     int64_t bs = -1;
                     for (const auto& p : op.p)
-                        if (p.key == "bias_space") bs = p.ival;
+                        if (p.key == "logit_bias") bs = p.ival;
                     CHECK_EQ(bs, flash ? 1 : 0);
                 } else if (op.op == "moe_gemm_q") {
                     ++n_mxfp4_moe;
@@ -1007,7 +1007,7 @@ TEST(nemochonk_ref_router_sigmoid_bias_space_score_vs_logit) {
                        make_t(w_score.data(), RAD_F32, { 1, 1 }) },
                      { RAD_INT("M", 1), RAD_INT("n_expert", 4), RAD_INT("top_k", 1),
                        RAD_INT("norm", 1), RAD_F64("route_scale", 3.16),
-                       RAD_STR("dtype", "f32"), RAD_INT("bias_space", 0) }),
+                       RAD_STR("dtype", "f32"), RAD_INT("logit_bias", 0) }),
              RAD_OK);
 
     CHECK_EQ(call_op("router_sigmoid_topk",
@@ -1017,7 +1017,7 @@ TEST(nemochonk_ref_router_sigmoid_bias_space_score_vs_logit) {
                        make_t(w_logit.data(), RAD_F32, { 1, 1 }) },
                      { RAD_INT("M", 1), RAD_INT("n_expert", 4), RAD_INT("top_k", 1),
                        RAD_INT("norm", 1), RAD_F64("route_scale", 3.16),
-                       RAD_STR("dtype", "f32"), RAD_INT("bias_space", 1) }),
+                       RAD_STR("dtype", "f32"), RAD_INT("logit_bias", 1) }),
              RAD_OK);
 
     CHECK_EQ(ids_score[0], 0);
@@ -1404,14 +1404,15 @@ TEST(nemochonk_quant_fp8_pow2_nan_and_inf_parity) {
     }
 }
 
-TEST(nemochonk_router_bias_space_invalid_rejected_across_backends) {
+TEST(nemochonk_router_logit_bias_boolean_across_backends) {
+    /* Upstream v2.13.0 standardized router_sigmoid_topk on boolean `logit_bias` (!= 0). */
     std::vector<float> logits = { 0.0f, 1.0f, 2.0f, 3.0f };
     std::vector<float> bias   = { 0.0f, 0.0f, 0.0f, 0.0f };
     std::vector<int32_t> ids(1, -1);
     std::vector<float> w(1, 0.0f);
     for (KernelLib* lib : { &g_ref, &g_avx }) {
         if (!lib->load()) continue;
-        for (int64_t bad : { (int64_t)-1, (int64_t)2, (int64_t)99 }) {
+        for (int64_t val : { (int64_t)0, (int64_t)1, (int64_t)2 }) {
             CHECK_EQ(call_op_lib(*lib, "router_sigmoid_topk",
                                  { make_t(logits.data(), RAD_F32, { 1, 4 }),
                                    make_t(bias.data(), RAD_F32, { 4 }),
@@ -1419,8 +1420,8 @@ TEST(nemochonk_router_bias_space_invalid_rejected_across_backends) {
                                    make_t(w.data(), RAD_F32, { 1, 1 }) },
                                  { RAD_INT("M", 1), RAD_INT("n_expert", 4), RAD_INT("top_k", 1),
                                    RAD_INT("norm", 1), RAD_F64("route_scale", 3.16),
-                                   RAD_STR("dtype", "f32"), RAD_INT("bias_space", bad) }),
-                     RAD_E_SHAPE);
+                                   RAD_STR("dtype", "f32"), RAD_INT("logit_bias", val) }),
+                     RAD_OK);
         }
     }
 }

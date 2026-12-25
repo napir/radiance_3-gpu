@@ -45,7 +45,7 @@ int weight_share(const WeightInfo& w, const RadEncoding& enc, uint32_t rank, con
          * row-wise scales) use enc_plane_rect below on every plane. */
         const bool vec = rank == 1;
         const int64_t n = vec ? VC : VR;
-        if ((vec && !single) || (int64_t)w.row_order.size() != n || (vec && VR != 1))
+        if ((vec && !single) || (int64_t)w.row_order.size() > n || (vec && VR != 1))
             return refuse(fmt("a row order of %zu rows over an entry of %lld rows%s",
                               w.row_order.size(), (long long)n,
                               (vec && !single) ? " on a multi-plane vector" : ""));

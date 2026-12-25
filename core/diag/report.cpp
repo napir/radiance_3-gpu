@@ -240,6 +240,8 @@ std::string to_json(const std::vector<ConfigRow>& config, const std::vector<Deci
     host["boot_parameters"]  = h.cmdline;
     host["ttm_pages_limit"]  = h.ttm_pages_limit;
     host["page_size"]        = h.page_size;
+    host["numa_nodes"]       = h.numa_nodes;
+    host["zone_reclaim_mode"] = h.zone_reclaim_mode;
     host["cwsr_enable"]      = h.cwsr_enable;
     host["io_uring"]         = h.io_uring;
     host["cpu_governor"]     = h.cpu_governor;
@@ -292,6 +294,11 @@ std::string to_json(const std::vector<ConfigRow>& config, const std::vector<Deci
     run["p2p_blocked"] = r.p2p_blocked;
     run["ignored_devices"] = r.ignored;
     run["pinned_bytes"] = r.pinned_bytes;
+    run["pinned_numa_target"] = r.pinned_numa_target;
+    run["pinned_numa_spilled_node"] = r.pinned_numa_spilled_node;
+    run["pinned_numa_spilled_bytes"] = r.pinned_numa_spilled_bytes;
+    run["pinned_mbind_errno"] = r.pinned_mbind_errno;
+    run["pinned_numa_bind"] = r.pinned_numa_bind;
     run["host_weight_bytes"] = r.host_weight_bytes;
     run["file_weight_bytes"] = r.file_weight_bytes;
     o["hardware"] = { { "host", std::move(host) }, { "cards", std::move(cards) }, { "run", std::move(run) } };

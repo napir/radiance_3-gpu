@@ -155,6 +155,13 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
     g.span = (g.checkpoint_interval > 0 && !g.window_ckpt && cfg.prefill_span > 1)
            ? cfg.prefill_span : 1;
     g.shared_tok = prefill_shared_tok(cfg);
+    if (cfg.prefill_span > 1 && g.shared_tok < g.quantum) {
+        RAD_ERR("--prefill-span %lld leaves a shared budget of %lld tokens, below the model's "
+                "%lld-token chunk quantum; a mixed step could never advance. Raise "
+                "--max-num-batched-tokens or lower --prefill-span (or --checkpoint-interval)",
+                (long long)cfg.prefill_span, (long long)g.shared_tok, (long long)g.quantum);
+        return RAD_E_INVAL;
+    }
 
     /* One full quantum must fit in one step; otherwise no chunk ends on a boundary and
      * checkpoints land wherever a step ends (§7.3). */
@@ -194,7 +201,7 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
             const int64_t h = g.span > 1 ? std::max<int64_t>(1, std::min(g.span, cfg.max_tok / I))
                                          : 1;
             g.grid = h * I;
-            g.grid_origin = h > 1 ? I : 0;
+            g.grid_origin = (h > 1 && !cfg.prefill_span_first) ? I : 0;
         } else {
             g.grid = budget_chunk;
             g.grid_origin = 0;

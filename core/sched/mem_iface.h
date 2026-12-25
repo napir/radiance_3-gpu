@@ -49,6 +49,10 @@ struct IKVManager {
         *waiting_for_fleet = false;
         return ensure_from(seq, n, keep_from);
     }
+    virtual int prereclaim(uint64_t seq, int64_t n_tokens) {
+        (void)seq; (void)n_tokens;
+        return RAD_OK;
+    }
     /* After a committed step, a window group frees what no later query can read
      * (KVManager::trim_window). */
     virtual void trim_window(uint64_t seq, int64_t keep_from) { (void)seq; (void)keep_from; }
@@ -228,12 +232,17 @@ struct IPrefixCache {
      * null, ends the hit early (HitCap, core/mem/prefix.h). */
     virtual CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* blocks_out,
                             const HitCap* cap) const = 0;
-    /* For ordering the waiting queue (--sched-policy throughput): the hit a lookup would find now,
+    /* For ordering the waiting queue (throughput admission): the hit a lookup would find now,
      * and in *off_device how many tokens past it the idle tiers would bring back. Takes nothing
      * over and asks for no blocks; an estimate, so it ignores the caps admission applies. */
     virtual CacheHit probe(const Request& r, int64_t* off_device) const {
         *off_device = 0;
         return lookup(r, nullptr, nullptr);
+    }
+    /* Read-only, and unlike probe() it also sees entries whose VRAM copy has been given up to the
+     * host tier. Used before encoding to decide whether media rows are already covered. */
+    virtual CacheHit probe_cached(const Request& r, const HitCap* cap) const {
+        return lookup(r, nullptr, cap);
     }
     virtual const std::vector<int32_t>& cached_groups() const = 0;
     /* The drafter's refill window (Scheduler::init): retention keeps a snapshot that deep below a
@@ -474,6 +483,7 @@ struct KVBinding final : IKVManager {
     int ensure_admission(uint64_t s, int64_t n, int64_t k, bool* waiting) override {
         return m->ensure(s, n, k, waiting);
     }
+    int prereclaim(uint64_t s, int64_t n) override { return m->prereclaim(s, n); }
     void trim_window(uint64_t s, int64_t k) override { m->trim_window(s, k); }
     int64_t runtime_window_tokens(int32_t g) const override { return m->runtime_window_tokens(g); }
     int  set_window(uint64_t s, int64_t lo, int64_t w) override { return m->set_window(s, lo, w); }
@@ -622,6 +632,12 @@ struct PCBinding final : IPrefixCache {
         *off_device = restore_fn
             ? (int64_t)m->restorable_from(r.prompt, mm_).size() * m->block_size() : 0;
         return h;
+    }
+    CacheHit probe_cached(const Request& r, const HitCap* cap) const override {
+        media_keys(r, &mm_, salt_id);
+        /* Read-only, including host-only entries: restore() would bring them back before the
+         * admission's lookup(), so media coverage may count them. */
+        return m->probe_hit(r.prompt, mm_, cap, /*include_host=*/true);
     }
 
     /* Installed by the engine when the idle tiers are on; empty otherwise. */

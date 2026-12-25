@@ -1,0 +1,24 @@
+server:
+  host: 127.0.0.1
+  kernels: libr4d,libavx,libgeneric,spechub
+cards: all
+memory:
+  gpu-headroom-mib: 512
+models:
+  qwen4-35b-a3b-iq4r:
+    # Built via `rad-convert --replace-draft` (or use `qwen4-35b-a3b-iq4r-v4-df2.rad`).
+    model: /path/to/qwen4-35b-a3b-iq4r-v4-incoai-df2.rad
+    tp: 2
+    max-model-len: 73728          # 32768..131072+ fits easily on 2x 32 GiB with i8 KV
+    max-num-seqs: 8               # 1 for dedicated solo stream; 8 for concurrent serving
+    mm-max-patches: 0
+    embedding-placement: vram
+    ngram-placement: ram
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 2048
+    prefill-span: 4
+    prefill-tail-snapshot: off
+    kv-cache-dtype: i8
+    weight-prefetch: off
+    draft-depth: adaptive
+    draft-depth-stop: 0.55

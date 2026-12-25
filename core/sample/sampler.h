@@ -139,6 +139,23 @@ struct SamplerConfig {
 
 class Sampler {
 public:
+    // One root row per sequence and one bound state per proposed token.
+    // A mixed step containing any unbound request keeps the full width.
+    static constexpr int64_t compact_width = 32, compact_rows = 24;
+    static bool compact_traversal(const DeviceSampleParams* params, int64_t rows,
+                                  int64_t bound, size_t sequences) {
+        if (!params || !sequences || sequences > 8 || rows < 2 || rows > compact_rows ||
+            rows < 2 * (int64_t)sequences || bound != rows - (int64_t)sequences)
+            return false;
+        for (int64_t i = 0; i < rows; ++i) {
+            const auto& p = params[i];
+            if (p.top_k < 2 || p.top_k > compact_width || !(p.temp > 0.f)) return false;
+        }
+        return true;
+    }
+    bool has_compact_traversal() const { return short_.ids != RAD_NULL_HANDLE; }
+    void disable_compact_traversal() { short_ = {}; }
+
     Sampler() = default;
     ~Sampler();
 
@@ -240,7 +257,10 @@ public:
      * verify op at all. Cleared by build_greedy: a gate for run(), not for evidence. */
     bool staged_any_couple() const { return any_couple_; }
     /* The verify op the last build resolved, for naming its kernel in a log line. */
-    rad_op staged_couple_op() const { return trav_ ? op_trav_ : op_couple_; }
+    rad_op staged_couple_op() const {
+        if (short_.issued) return short_.verify;
+        return trav_ ? op_trav_ : op_couple_;
+    }
 
     /* What build_step staged for the coupled verify. build_greedy, which runs between that build
      * and the step's wait, clears any_couple_ but leaves this snapshot. */
@@ -297,6 +317,16 @@ private:
     bool             declared_ = false;
 
     /* Declared op handles; RAD_NULL_HANDLE means unresolved, which admission refuses by name. */
+    // A narrow alternative for a short, coupled traversal. The normal
+    // candidate width still governs request admission and logprobs.
+    struct ShortCandidates {
+        rad_buf ids = RAD_NULL_HANDLE, vals = RAD_NULL_HANDLE;
+        rad_buf pairs = RAD_NULL_HANDLE, gathered = RAD_NULL_HANDLE;
+        rad_op gather = RAD_NULL_HANDLE, merge = RAD_NULL_HANDLE;
+        rad_op topp = RAD_NULL_HANDLE, pick = RAD_NULL_HANDLE, verify = RAD_NULL_HANDLE;
+        bool issued = false;
+    } short_{};
+
     rad_op op_penalties_ = RAD_NULL_HANDLE;
     rad_op op_dry_       = RAD_NULL_HANDLE;
     /* The windowed no-repeat-ngram ban (`sample_ngram_ban`), the stage Unlimited-OCR's

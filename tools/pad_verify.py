@@ -22,6 +22,9 @@ def load(d):
     ip = os.path.join(d, "model.safetensors.index.json")
     wm = json.load(open(ip))["weight_map"] if os.path.exists(ip) else None
     files = sorted(set(wm.values())) if wm else ["model.safetensors"]
+    for fn in files:
+        if not isinstance(fn, str) or not fn or fn != os.path.basename(fn) or fn in (".", "..") or "/" in fn or "\\" in fn:
+            sys.exit(f"{ip}: shard name {fn!r} is not a bare file name in the checkpoint directory")
     hdrs = {}
     for fn in files:
         h, data = padtp.st_read(os.path.join(d, fn)); h.pop("__metadata__", None)

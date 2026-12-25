@@ -1,6 +1,7 @@
 /* lora.cpp -- see lora.h. Pure host code: nothing here reaches a device. */
 #include "lora.h"
 #include "lora_internal.h"
+#include "scaling.h"
 
 #include "../format/safetensors.h"
 #include "../format/share.h"
@@ -18,7 +19,6 @@
 #include <cstring>
 #include <fstream>
 #include <map>
-#include <regex>
 #include <sstream>
 #include <string_view>
 #include <thread>
@@ -296,9 +296,15 @@ constexpr int64_t kLoraTransformWidth = 128;
 
 /* These paths read row-major, unnormalised H128(x) codes plus their scales. The INT8 scale
  * group may cover two transforms. Both INT8 (`RAD_I8`) and narrower IQR (`trellis`/`affine`)
- * `i8a8h` weights—as well as asymmetric U4—share the same `H128(x)` activation input basis. */
-bool accepts_fwht128_input(const Program& prog, const OpInfo& op, const WeightInfo& w) {
-    if (!gen_scope(prog) || op.op != "gemm_nt_q" || !w.enc_known ||
+ * `i8a8h` weights—as well as asymmetric U4—share the same `H128(x)` activation input basis.
+ *
+ * The test is the op's and the weight's, not the model's: a text model's rotated linear is fed
+ * the same had_quant_act_i8g codes (or a fused `_had_quant_i8g` producer's) as a generator's, so
+ * both take A rotated into that basis at pack time (pack_fwht128_row) and need no rotation at run
+ * time. What a site needs of those codes beyond this -- a full row each, one f32 scale a code
+ * group -- lora_declare checks against the GEMM's read set, and refuses the site otherwise. */
+bool accepts_fwht128_input(const OpInfo& op, const WeightInfo& w) {
+    if (op.op != "gemm_nt_q" || !w.enc_known ||
         w.enc.n_planes == 0 ||
         std::strncmp(w.enc.transform, "fwht128", RAD_ENC_STR) != 0)
         return false;
@@ -353,7 +359,7 @@ int make_site(const Program& prog, const MapIndex& mi, const TargetSet& targets,
     s.weight = W.name;
     s.shard = W.decl.shard;
     s.max_rank = max_rank;
-    s.fwht128_input = accepts_fwht128_input(prog, op, W);
+    s.fwht128_input = accepts_fwht128_input(op, W);
 
     if (W.decl.rank != 2)
         return fail(err, RAD_E_SHAPE, fmt("weight '%s' is rank %u; a LoRA site needs a matrix",
@@ -636,7 +642,7 @@ bool op_is_site(const Program& prog, const OpInfo& op, rad_weight* b_out, std::s
      * kernel with no such hook is refused at declare by its own layout, RAD_E_DTYPE). A resolved
      * plain GEMM over a transformed encoding is therefore basis-safe for the adapter epilogue. */
     if ((gq || gqb) && w.enc_known && w.enc.transform[0] &&
-        !accepts_fwht128_input(prog, op, w))
+        !accepts_fwht128_input(op, w))
         return no(fmt("weight '%s' is stored in the '%.*s' transform basis, so its GEMM is fed a "
                       "transformed activation", w.name.c_str(), (int)RAD_ENC_STR, w.enc.transform));
     return true;
@@ -890,14 +896,15 @@ int load_adapter(const std::string& dir, const std::vector<Site>& sites, int max
         return fail(err, RAD_E_UNSUPPORTED, cfg_path + ": alora_invocation_tokens -- an activated "
                                                        "LoRA, which applies only after its "
                                                        "invocation, is not served");
-    if (!cfg.contains("r") || !cfg["r"].is_number_integer() || cfg["r"].get<int64_t>() <= 0)
-        return fail(err, RAD_E_FORMAT, cfg_path + ": no positive integer `r`");
-    if (!cfg.contains("lora_alpha") || !cfg["lora_alpha"].is_number())
-        return fail(err, RAD_E_FORMAT, cfg_path + ": no numeric `lora_alpha`");
-    info->r = cfg["r"].get<int64_t>();
-    info->alpha = cfg["lora_alpha"].get<double>();
-    info->rslora = cfg.contains("use_rslora") && cfg["use_rslora"].is_boolean() &&
-                   cfg["use_rslora"].get<bool>();
+    AdapterScaling sc;
+    if (const int rc = read_adapter_scaling(cfg, cfg_path, &sc, err); rc < 0) return rc;
+    info->r = sc.r;
+    info->alpha = sc.alpha;
+    info->rslora = sc.rslora;
+    for (const AdapterScaling::Pattern& p : sc.rank_pattern)
+        info->rank_pattern.push_back({ p.key, (int64_t)p.v });
+    for (const AdapterScaling::Pattern& p : sc.alpha_pattern)
+        info->alpha_pattern.push_back({ p.key, p.v });
     if (cfg.contains("base_model_name_or_path") && cfg["base_model_name_or_path"].is_string())
         info->base_model = cfg["base_model_name_or_path"].get<std::string>();
     if (cfg.contains("target_modules")) {
@@ -906,80 +913,6 @@ int load_adapter(const std::string& dir, const std::vector<Site>& sites, int max
         else if (t.is_array())
             for (const ojson& x : t) if (x.is_string()) info->target_modules.push_back(x.get<std::string>());
     }
-    /* PEFT's get_pattern_key: a key matches a module whose name ends in it on a dot boundary,
-     * `(.*\.)?(key)$` from the start of the name, and the first matching key in the file's order
-     * wins. */
-    struct Pat { std::string key; std::regex re; double v; };
-    std::vector<Pat> rpat, apat;
-    for (const char* which : { "rank_pattern", "alpha_pattern" }) {
-        if (!cfg.contains(which) || cfg[which].is_null()) continue;
-        if (!cfg[which].is_object())
-            return fail(err, RAD_E_FORMAT, cfg_path + ": " + which + " is not an object");
-        if (cfg[which].size() > 1024)
-            return fail(err, RAD_E_FORMAT, cfg_path + ": " + which + " has more than 1024 entries");
-        for (auto it = cfg[which].begin(); it != cfg[which].end(); ++it) {
-            if (!it.value().is_number())
-                return fail(err, RAD_E_FORMAT, cfg_path + ": " + which + "[" + it.key() +
-                                                   "] is not a number");
-            Pat p;
-            p.key = it.key();
-            if (p.key.size() > 256)
-                return fail(err, RAD_E_FORMAT, cfg_path + ": " + which + " key exceeds 256 bytes");
-            /* Reject catastrophic backtracking constructs (backreferences or nested quantifiers)
-             * before handing untrusted adapter_config.json patterns to std::regex. */
-            bool unsafe_re = false;
-            int paren_quant = 0;
-            std::vector<bool> grp_has_quant;
-            for (size_t k = 0; k < p.key.size() && !unsafe_re; ++k) {
-                const char ch = p.key[k];
-                if (ch == '\\') {
-                    if (k + 1 < p.key.size() && p.key[k + 1] >= '1' && p.key[k + 1] <= '9')
-                        unsafe_re = true;
-                    ++k;
-                    continue;
-                }
-                if (ch == '(') {
-                    grp_has_quant.push_back(false);
-                    if (grp_has_quant.size() > 16) unsafe_re = true;
-                } else if (ch == ')') {
-                    const bool had = !grp_has_quant.empty() && grp_has_quant.back();
-                    if (!grp_has_quant.empty()) grp_has_quant.pop_back();
-                    if (had && k + 1 < p.key.size() &&
-                        (p.key[k + 1] == '*' || p.key[k + 1] == '+' || p.key[k + 1] == '{'))
-                        unsafe_re = true;
-                    if (had && !grp_has_quant.empty()) grp_has_quant.back() = true;
-                } else if (ch == '*' || ch == '+' || ch == '{') {
-                    ++paren_quant;
-                    if (paren_quant > 16) unsafe_re = true;
-                    if (!grp_has_quant.empty()) grp_has_quant.back() = true;
-                }
-            }
-            if (unsafe_re)
-                return fail(err, RAD_E_FORMAT, cfg_path + ": " + which + " key '" + p.key +
-                                                   "' contains nested quantifiers or backreferences");
-            try {
-                p.re = std::regex("(.*\\.)?(" + p.key + ")$", std::regex::ECMAScript);
-            } catch (const std::regex_error& e) {
-                return fail(err, RAD_E_FORMAT, cfg_path + ": " + which + " key '" + p.key +
-                                                   "' is not a regex this engine reads (" + e.what() + ")");
-            }
-            p.v = it.value().get<double>();
-            if (!std::isfinite(p.v))
-                return fail(err, RAD_E_FORMAT, cfg_path + ": " + which + "[" + p.key +
-                                                   "] is not a finite number");
-            if (!std::strcmp(which, "rank_pattern")) {
-                if (!it.value().is_number_integer() || p.v <= 0 || p.v > (double)INT32_MAX)
-                    return fail(err, RAD_E_FORMAT, cfg_path + ": rank_pattern[" + p.key +
-                                                       "] is not a positive integer");
-                info->rank_pattern.push_back({ p.key, (int64_t)p.v });
-                rpat.push_back(std::move(p));
-            } else {
-                info->alpha_pattern.push_back({ p.key, p.v });
-                apat.push_back(std::move(p));
-            }
-        }
-    }
-
     /* ---- the tensors */
     const std::string st_path = dir + "/adapter_model.safetensors";
     SafeTensorsFile st;
@@ -1046,10 +979,8 @@ int load_adapter(const std::string& dir, const std::vector<Site>& sites, int max
                                                   am.name.c_str(), t->name.c_str(),
                                                   shape_str(t->shape).c_str()));
         }
-        int64_t rr = info->r;
-        double  aa = info->alpha;
-        for (const Pat& p : rpat) if (std::regex_match(am.name, p.re)) { rr = (int64_t)p.v; break; }
-        for (const Pat& p : apat) if (std::regex_match(am.name, p.re)) { aa = p.v; break; }
+        const int64_t rr = sc.rank_of(am.name);
+        const double  aa = sc.alpha_of(am.name);
         if (am.A->shape[0] != rr || am.B->shape[1] != rr)
             return fail(err, RAD_E_SHAPE,
                         fmt("module %s: expected rank %lld (r / rank_pattern), found lora_A %s and "
@@ -1060,7 +991,7 @@ int load_adapter(const std::string& dir, const std::vector<Site>& sites, int max
                                              am.name.c_str(), (long long)rr, max_rank));
         am.rank = rr;
         am.alpha = aa;
-        am.scale = (float)(info->rslora ? aa / std::sqrt((double)rr) : aa / (double)rr);
+        am.scale = (float)sc.scale(aa, rr);
         if (!std::isfinite(am.scale))
             return fail(err, RAD_E_FORMAT, fmt("module %s: alpha %g over rank %lld is no finite "
                                                "f32 scale", am.name.c_str(), aa, (long long)rr));

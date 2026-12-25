@@ -27,7 +27,9 @@ struct PickArgs {
     float*       val;   long long v_rs;      /* optional */
     long long    rows;
     int          n;
+    int          pad_ = 0;
 };
+static_assert(sizeof(PickArgs) == 3 * 8 + 4 * 8 + 2 * 4, "PickArgs carries no padding");
 
 __device__ __forceinline__ int pk_lane() { return (int)(threadIdx.x & 31u); }
 __device__ __forceinline__ int pk_xor_i(int v, int m) {

@@ -105,6 +105,8 @@ struct HostFacts {
     std::string cmdline;             /* the boot parameters that bear on a card, space separated */
     int64_t     ttm_pages_limit = -1;    /* pages; TTM's limit on the system memory it allocates */
     int64_t     page_size = 4096;
+    int         numa_nodes = -1;         /* node* dirs under /sys/devices/system/node */
+    int         zone_reclaim_mode = -1;  /* /proc/sys/vm/zone_reclaim_mode */
     int         cwsr_enable = -1;
     std::string io_uring;            /* available | refused (why) | unknown */
     std::string cpu_governor, cpu_epp, cpu_driver;
@@ -170,6 +172,11 @@ struct RunFacts {
     std::string prefix_cache_off_why;
     int64_t     host_pool_mib = 0;       /* a rank, as configured */
     int64_t     pinned_bytes = -1;       /* every pinned host allocation the process made */
+    int         pinned_numa_target = -1; /* node pinned ranges targeted (-1 unknown) */
+    int         pinned_numa_spilled_node = -1;   /* remote node holding the most spilled bytes */
+    int64_t     pinned_numa_spilled_bytes = 0;   /* sampled pinned bytes off target node */
+    int         pinned_mbind_errno = 0;  /* errno of a refused mbind call, 0 if none */
+    bool        pinned_numa_bind = false;        /* memory.pinned-numa-policy: bind */
     int64_t     host_weight_bytes = 0;   /* weights a rank reads from the pinned host pool */
     int64_t     file_weight_bytes = 0;   /* and from the container on disk */
     int64_t     locked_bytes = 0;        /* memory locked for a host gather (an n-gram copy) */

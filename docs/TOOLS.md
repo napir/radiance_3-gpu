@@ -30,6 +30,7 @@ rad-info --meta model.rad             # metadata table
 rad-info --recipe model.rad           # embedded conversion recipe
 rad-info --plugins                    # list all plugins found in $RADIANCE_HOME, with their options
 rad-info --unreferenced model.rad     # byte ranges reclaimable after --in-place --replace
+rad-info --weights-dump w.bin model.rad   # every weight's identity and plane bytes, to compare files
 ```
 
 ---
@@ -41,6 +42,10 @@ Packs a `.gguf`, `.safetensors`, `index.json`, or Hugging Face checkpoint direct
 ```sh
 rad-convert <input> -o <model.rad> [options]
 ```
+
+A GGUF split (`<name>-00001-of-0000N.gguf` .. `<name>-0000N-of-0000N.gguf`, as `gguf-split` writes it) is given by its first part: the other parts are read from beside it and the split converts as one checkpoint. A missing part, a part whose `split.*` keys disagree with the first's, a tensor in two parts, or naming a part other than the first stops the conversion.
+
+The checkpoint's own sampling travels with it: a Hugging Face directory's `generation_config.json`, or a GGUF's `general.sampling.*` (temp, top_k, top_p and min_p; any other key is named as not applied), becomes the container's `generation.*` metadata, the default for a request that sends no sampler fields. The server's `--generation-config`, a `<model>.generation.json` beside the container, and `--temp` / `--top-k` / `--top-p` / `--min-p` override it.
 
 **Common flags:**
 - `--recipe FILE` — Quantisation recipe file (see syntax below).
@@ -130,6 +135,16 @@ rad-schemas build/radiance_home/kernels/libref.so build/radiance_home/kernels/li
 # Verify tokenizer against reference & HF IDs
 rad-tokcheck tokenizer.json corpus.txt --hf-dir hf_ids/
 
+# A Mistral Tekken release (tekken.json only): convert, then check ids and decode round trip
+# against the independent tiktoken-style reference (tools/tekken_ref.py)
+python3 tools/tekken_to_hf.py tekken.json tok/
+python3 tools/tekken_ref.py tekken.json --selftest --corpus corpus/
+rad-tokcheck tok/tokenizer.json corpus/*.txt --hf-dir corpus/special --roundtrip --no-ref
+rad-tokcheck tok/tokenizer.json corpus/*.txt --hf-dir corpus/user --user --roundtrip --no-ref
+
+# The same for a GGUF's vocab, as rad-convert reads it (ids from llama.cpp's llama-tokenize, no BOS)
+rad-tokcheck --no-ref model.gguf corpus.txt --hf-dir llama_ids/
+
 # Migrate legacy CLI flags to YAML
 rad-yaml --model model.rad --tp 2 --kv-cache-dtype i8 > radiance.yaml
 
@@ -145,4 +160,39 @@ Configured under a model entry in `radiance.yaml`:
 - **`diagnose: DIR`** — Runs the built-in latency, throughput, concurrency and parity measurement suite ([`docs/DIAGNOSE.md`](DIAGNOSE.md)).
 - **`autodiagnose: true`** — Runs automated correctness checks (greedy determinism, op-repeat, op-oracle vs `libref`, prefix cache) and exits ([`docs/DIAGNOSE.md`](DIAGNOSE.md)).
 - **`calib-corpus` / `calib-dir`** — Records activation Hessians/Grams for GPTQ/IQR calibration.
-- **`kld-record` / `kld-ref`** — Measures KL divergence between a reference container and a quantised container.
+- **`kld-record` / `kld-ref`** — Measures KL divergence between a reference container and a quantised container (below).
+
+### Measuring a conversion with `kld-record` / `kld-ref`
+
+A recipe, a GGUF import or a new encoding changes the weights, and a few prompts that still read well do not say by how much. `--kld-record` and `--kld-ref` give a number: the KL divergence, over every position of a fixed corpus, between the reference model's next-token distribution and the converted model's. Each run is one prefill of the corpus and serves nothing; both run through the same engine, so the difference comes from the weights and the kernels their encoding selects.
+
+```sh
+# 1. The reference: the most faithful container you can make of the same weights, e.g. the
+#    a bf16 checkpoint converted with no recipe (unmatched weights keep their encoding), or
+#    for example a bf16 GGUF with a `* cast dtype=bf16` recipe. It is recorded once.
+radiance --model ref-bf16.rad --kld-corpus corpus.jsonl --kld-record refdir/
+
+# 2. Each candidate conversion is scored against it, with its own recipe's container.
+radiance --model cand-i4.rad --kld-ref refdir/ --kld-out cand-i4.json
+```
+
+`corpus.jsonl` holds one JSON object a line: `{"prompt": "...", "score_from": 0, "source": "code"}`. Only `prompt` is required. The prompt is tokenised as the server tokenises a rendered template (control tokens parsed, nothing prepended). Positions before `score_from` are fed but not scored, for a prompt whose first part is a fixed template. `source` names the group a document belongs to in the report.
+
+`refdir/` holds `kld.json` (written last, so an interrupted recording leaves a directory `--kld-ref` will not read), the corpus tokens, and the reference's log-probabilities at every scored position. The candidate scores the reference's tokens, not a re-tokenisation of the corpus, so the numbers measure the weights; check the tokenizer separately (for example `rad-tokcheck` against the model's Hugging Face `tokenizer.json`, above). `--kld-record` refuses a directory that already holds a recording.
+
+The reference stores the whole vocabulary at f16, `n_vocab` x 2 bytes a position, so size the corpus to the disk (100 000 positions of a 248 320-token vocabulary are about 50 GB). `--kld-top N` records the sparse form instead: the N most likely tokens exactly and the mass of the rest. A candidate is then scored on the distributions coarsened to those N tokens and one tail bucket, which is a lower bound of the full KL and loses only what the reference spreads over its tail.
+
+The report, on the log and as JSON in `--kld-out` (every position's numbers in `FILE.rows`):
+
+```
+kld: cand-i4.rad against ref-bf16.rad, 120000 positions over 240 documents
+kld: KLD mean 0.012000  median 0.003000  p99 0.0900  p99.9 0.5000  p99.99 2.0000  max 6.0000
+kld: top-1 agreement 94.000%   PPL 5.1000 vs reference 5.0000 (x1.0200)
+kld:   code                      60000 pos  mean 0.01100  median 0.002500  p99 0.0800  p99.9 0.4000  top-1 95.00%
+```
+
+(The numbers above only show the layout.) Read the tail as well as the mean: a small mean can hide confidently wrong positions, which is why p99.9, p99.99 and the maximum are printed. Give different kinds of text different `source` values and compare the lines; a conversion that damages code or non-English text shows there first. `--kld-lora NAME` scores a runtime adapter named by `--lora` through the same steps.
+
+`--kld-record` and `--kld-ref` exclude each other; `--kld-corpus` belongs to `--kld-record` alone. With `--calib-dir`, a `--kld-record` run also records the calibration statistics over the same corpus (see [`docs/IQR.md`](IQR.md)).
+
+`--kld-progress FILE` (a `--kld-ref` run) starts `FILE` anew and writes one JSON line to it as each document's last position is scored (`doc`, `source`, `row0`, `rows`, `kl_sum`, `top1`, `kl_off`, `t`) and the document's per-position KL (f32) to `FILE.kl`, in the order documents finish, so a watcher can stop a run early. The report and `FILE.rows` are unchanged.

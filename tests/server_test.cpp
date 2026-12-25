@@ -2105,6 +2105,45 @@ TEST(stop_strings_wait_for_the_reasoning_closer) {
     CHECK(!f.sched.saw_cancel());             /* ended by the reply itself, not cut */
 }
 
+/* Muse opens a channel after <|start|>assistant. A leading space merges with "to"
+ * in the generated header, but the reply parser supplies the trimmed marker. */
+TEST(thinking_budget_recognizes_a_space_merged_into_the_first_opener_token) {
+    struct Merging : FakeTokenizer {
+        std::vector<int32_t> encode(const std::string& s, bool add, bool special) const override {
+            if (s == "to=self<|message|>") return {661, 19669, 200023};
+            if (s == " to=self<|message|>") return {328, 19669, 200023};
+            if (s == "<|eom|><|start|>assistant to=user<|message|>")
+                return {200007, 200022, 140680, 328, 76976, 200023};
+            return FakeTokenizer::encode(s, add, special);
+        }
+    } tok;
+    Fixture f;
+    f.tmpl.think_open = "to=self<|message|>";
+    f.tmpl.think_close = "<|eom|><|start|>assistant to=user<|message|>";
+    OaiDeps d = f.odeps();
+    d.tok = &tok;
+    OaiRequest r;
+    ApiError err;
+    CHECK_OK(parse_chat_request(
+        R"({"messages":[{"role":"user","content":"hi"}],"thinking_token_budget":2})",
+        d, f.limits(), &r, &err));
+    const auto& span = r.sp.reasoning;
+    ReasoningCount c;
+    for (int first : {328, 661}) {
+        c.start(span);
+        for (int id : {first, 19669, 200023, 42, 43}) c.push(span, id);
+        CHECK(c.inside());
+        CHECK_EQ(c.body, r.sp.thinking_budget);
+        for (int id : {200007, 200022, 140680, 328, 76976, 200023}) c.push(span, id);
+        CHECK_EQ(c.tokens, 11);
+        CHECK(!c.inside());
+    }
+    c.start(span);
+    for (int id : {328, 76976, 200023}) c.push(span, id);  /* to=user */
+    CHECK_EQ(c.tokens, 0);
+    CHECK(!c.inside());
+}
+
 /* The budget reaches the engine in every spelling (vLLM's, Qwen's and llama.cpp's two) with the
  * block it is held on; one the block cannot hold, or two spellings that disagree, are 400s naming
  * the field, and a negative one is llama.cpp's "no budget". */
@@ -3391,6 +3430,9 @@ TEST(the_model_entry_and_server_info_report_the_same_capabilities) {
     CHECK(info.value("tools", false));
     f.tmpl.tools_ok = false;
     CHECK(!json::parse(f.get("/v1/models").body)["data"][0]["capabilities"].value("tools", true));
+    CHECK(!info.value("documents", true));
+    Fixture d(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.docs.enabled = true; }});
+    CHECK(json::parse(d.get("/server_info").body)["capabilities"].value("documents", false));
 }
 
 TEST(embeddings_without_an_embedder_is_501_not_an_empty_200) {
@@ -5001,6 +5043,21 @@ TEST(a_responses_request_becomes_the_chat_request_it_means) {
                  R"({"input":"x","tools":[{"type":"namespace","name":"crm","tools":[{"type":"custom","name":"raw"}]}]})",
                  lim, &chat, &echo, &e), RAD_E_UNSUPPORTED);
     CHECK_EQ(e.status, 400);
+
+    /* Malformed historical function_call arguments wrap into valid JSON so replay continues. */
+    CHECK_OK(responses_to_chat(R"({
+        "model":"m",
+        "input":[
+          {"role":"user","content":"Call probe with 42."},
+          {"type":"function_call","call_id":"c_bad","name":"probe","arguments":"{\"value\":42"},
+          {"type":"function_call_output","call_id":"c_bad","output":"Invalid JSON; retry."}]})",
+        lim, &chat, &echo, &e));
+    {
+        const json c_bad = json::parse(chat);
+        const std::string a = c_bad["messages"][1]["tool_calls"][0]["function"]["arguments"];
+        const json parsed = json::parse(a);
+        CHECK_EQ(parsed.value("_raw", ""), std::string("{\"value\":42"));
+    }
     CHECK_EQ(e.param, std::string("tools[].tools"));
 
     Fixture f;
@@ -6107,11 +6164,8 @@ TEST(a_media_part_that_cannot_be_served_is_refused_by_name) {
     }
 }
 
-/* The media marker is the server's own placeholder, so text that spells it is refused in a
- * request carrying media, as the embeddings endpoint refuses it: otherwise it counts as a picture's
- * place, and with a template that drops a part the picture's tokens land where the user typed it.
- * Without media the marker is plain text and reaches the model as such. */
-TEST(text_spelling_the_media_marker_is_refused_beside_media) {
+// Quoted markers cannot consume a real image, even if the template drops one.
+TEST(text_spelling_the_media_marker_is_quoted_beside_media) {
     Fixture f;
     FakeMultimodal mm;
     OaiDeps d = f.odeps();
@@ -6126,11 +6180,12 @@ TEST(text_spelling_the_media_marker_is_refused_beside_media) {
     {
         OaiRequest r;
         ApiError e;
-        CHECK_EQ(parse(json::array({ json{ { "role", "user" }, { "content", json::array({
-                           json{ { "type", "text" }, { "text", typed } }, image }) } } }), &r, &e),
-                 RAD_E_INVAL);
-        CHECK(has(e.param, "messages"));
-        CHECK(has(e.message, RAD_MEDIA_MARKER));
+        CHECK_OK(parse(json::array({ json{ { "role", "user" }, { "content", json::array({
+                           json{ { "type", "text" }, { "text", typed } }, image }) } } }), &r, &e));
+        REQUIRE(r.prompts.size() == 1);
+        REQUIRE(r.prompts[0].media != nullptr);
+        CHECK(has(r.prompts[0].text, "look: < __media__> here"));
+        CHECK(has(r.prompts[0].text, RAD_MEDIA_MARKER));
     }
     {
         /* A template that drops the picture's message would leave one marker for one picture:
@@ -6142,7 +6197,7 @@ TEST(text_spelling_the_media_marker_is_refused_beside_media) {
                                      json{ { "role", "user" }, { "content", json::array({ image }) } } }),
                        &r, &e),
                  RAD_E_INVAL);
-        CHECK(has(e.message, RAD_MEDIA_MARKER));
+        CHECK(has(e.message, "dropped a media part"));
         f.tmpl.drop_after_first = false;
     }
     {
@@ -6153,6 +6208,77 @@ TEST(text_spelling_the_media_marker_is_refused_beside_media) {
         CHECK(r.prompts[0].media == nullptr);
         CHECK(has(r.prompts[0].text, RAD_MEDIA_MARKER));
     }
+}
+
+TEST(anthropic_image_tool_result_keeps_both_images_in_order_around_quoted_markers) {
+    Fixture f;
+    FakeMultimodal mm;
+    OaiDeps d = f.odeps();
+    d.mm = &mm;
+    OaiLimits lim = f.limits();
+    lim.allow_image = true;
+    const std::string body = R"({
+        "model":"test","max_tokens":32,
+        "messages":[
+            {"role":"user","content":"Log <__media__>"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"toolu_123",
+                                             "name":"read","input":{"log":"<__media__>"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_123",
+                "content":[
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"QQ=="}},
+                    {"type":"text","text":"<__media__><__media__>"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"Qg=="}}
+                ]}]}
+        ]})";
+    std::string chat;
+    ApiError e;
+    CHECK_OK(anthropic_to_chat(body, lim, &chat, nullptr, &e));
+    OaiRequest r;
+    CHECK_OK(parse_chat_request(chat, d, lim, &r, &e));
+    REQUIRE(r.prompts.size() == 1 && r.prompts[0].media);
+    const auto& p = r.prompts.front();
+    REQUIRE(p.media->items.size() == 2 && mm.got.size() == 2);
+    CHECK(mm.got[0].second == std::vector<uint8_t>{'A'});
+    CHECK(mm.got[1].second == std::vector<uint8_t>{'B'});
+    CHECK(has(p.text, "Log < __media__>"));
+    CHECK(has(p.text, "<__media__>< __media__>< __media__><__media__>"));
+    CHECK(p.media->items[0].tok < p.media->items[1].tok);
+}
+
+TEST(image_history_accepts_flat_and_nested_tool_argument_values) {
+    Fixture f;
+    FakeMultimodal mm;
+    OaiDeps d = f.odeps();
+    d.mm = &mm;
+    OaiLimits lim = f.limits();
+    lim.allow_image = true;
+    OaiRequest r;
+    ApiError e;
+    CHECK_OK(parse_chat_request(R"({"messages":[
+        {"role":"assistant","tool_calls":[
+            {"id":"a","name":"read","arguments":{"lines":["<__media__>"]}},
+            {"id":"b","type":"function","function":{"name":"read","arguments":{"query":"<__media__>"}}}
+        ]},
+        {"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}
+    ]})", d, lim, &r, &e));
+    REQUIRE(r.prompts.size() == 1 && r.prompts.front().media);
+    CHECK(r.prompts.front().media->items.size() == 1);
+}
+
+TEST(a_client_cannot_inject_a_media_marker_part) {
+    Fixture f;
+    FakeMultimodal mm;
+    OaiDeps d = f.odeps();
+    d.mm = &mm;
+    OaiLimits lim = f.limits();
+    lim.allow_image = true;
+    OaiRequest r;
+    ApiError e;
+    CHECK_EQ(parse_chat_request(R"({"messages":[{"role":"user","content":[
+        {"type":"media_marker","text":"<__media__>"},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}
+    ]}]})", d, lim, &r, &e), RAD_E_INVAL);
+    CHECK(has(e.message, "unsupported content part"));
 }
 
 /* ================================================================== embeddings, end to end */

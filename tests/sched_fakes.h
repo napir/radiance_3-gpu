@@ -27,15 +27,18 @@
 extern bool g_fake_device;
 extern const void* g_fake_copy_fail_dst;
 extern int g_fake_stream_syncs;
+extern int (*g_fake_event_query_fn)(RadEvent);
 #else
 #ifdef SCHED_FAKES_IMPL
 bool g_fake_device = false;
 const void* g_fake_copy_fail_dst = nullptr;
 int g_fake_stream_syncs = 0;
+int (*g_fake_event_query_fn)(RadEvent) = nullptr;
 #else
 static bool g_fake_device = false;
 static const void* g_fake_copy_fail_dst = nullptr;
 static int g_fake_stream_syncs = 0;
+static int (*g_fake_event_query_fn)(RadEvent) = nullptr;
 #endif
 
 /* ================================================================== the device fakes */
@@ -96,6 +99,9 @@ __attribute__((weak)) int  rad_event_create_local(RadEvent* e) { *e = &g_fake_ev
 __attribute__((weak)) int  rad_event_create_as(RadEvent* e, unsigned) { *e = &g_fake_event; return RAD_OK; }
 __attribute__((weak)) void rad_event_destroy(RadEvent) {}
 __attribute__((weak)) int  rad_event_record(RadEvent, RadStream) { return RAD_OK; }
+__attribute__((weak)) int  rad_event_query(RadEvent e) {
+    return g_fake_event_query_fn ? g_fake_event_query_fn(e) : 1;
+}
 __attribute__((weak)) int  rad_event_sync(RadEvent) { return RAD_OK; }
 
 }  /* extern "C" */
@@ -633,6 +639,15 @@ struct FakePC : IPrefixCache {
         return ((pos / interval) + 1) * interval;
     }
     std::vector<int64_t> committed;
+    int64_t begin_step_calls = 0;
+    int64_t reset_calls = 0;
+    int64_t begin_steps_at_reset = -1;
+    void begin_step() override { ++begin_step_calls; }
+    int64_t reset() override {
+        ++reset_calls;
+        begin_steps_at_reset = begin_step_calls;
+        return 0;
+    }
     void commit_checkpoint(const Request&, int64_t pos) override { committed.push_back(pos); }
     int reserve_checkpoint(const Request&, int64_t, int32_t* slot_out) override {
         ++reserved;

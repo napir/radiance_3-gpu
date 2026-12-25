@@ -93,6 +93,9 @@ struct WeightSource {
     RadEncoding enc{};
     uint32_t    rank = 0;
     int64_t     shape[RAD_MAX_RANK] = {0};
+    /* Optional immutable single plane, valid for the duration of declare. */
+    const uint8_t* data = nullptr;
+    uint64_t       bytes = 0;
 };
 using WeightSourceFn = std::function<int(const std::string& name, const Program& prog,
                                          WeightSource* out)>;
@@ -111,6 +114,7 @@ public:
     rad_weight  decl_weight  (const char* name, const RadWeightDecl* d);
     rad_weight  weight_alias (rad_weight base, const char* name, const RadWeightDecl* d,
                               int64_t row_off);
+    bool        same_bf16_matrix(const char* a, const char* b, int64_t rows, int64_t cols);
     int         weight_encoding(const char* source, RadEncoding* out, int64_t* shape,
                                 uint32_t* rank);
     rad_buf     decl_buffer  (const char* name, const RadBufDecl* d);
@@ -141,7 +145,12 @@ public:
     int         declare_generator(const RadGeneratorDecl* d);
     int         declare_restoration(const RadRestorationDecl* d);
     int         declare_audio_generator(const RadAudioGenDecl* d);
+    int         audio_kind(int32_t kind);
+    int         audio_voices(const char* const* voices, int32_t n_voices, int32_t voice_free);
     int         declare_video_generator(const RadVideoGenDecl* d);
+    int         video_long(int64_t max_long_chunks, int32_t long_overlap_chunks,
+                           int32_t keyframes_with_refs);
+    int         gen_recommend(int64_t min_steps, int64_t max_steps, double min_cfg, double max_cfg);
     int         declare_shape_generator(const RadShapeGenDecl* d);
     int         declare_image_filter(const RadImageFilterDecl* d);
     void        note_v       (const char* f, va_list ap);
@@ -185,6 +194,9 @@ public:
      * (a ring, a peer's buffers), and libavx's n-gram gather refuses a process that cannot create
      * an io_uring ring, which must not stop a sandboxed conversion. */
     void set_instances(bool on) { instances_ = on; }
+    /* Synthetic declare tests that supply encodings from recipes without a checkpoint file set
+     * rank == 0 on WeightSource so decl_weight() takes the declared logical shape. Off in serving. */
+    void set_allow_unsized_sources(bool on) { allow_unsized_sources_ = on; }
 
     /* Runtime LoRA (core/lora/): the HF module leaves an adapter may target. Set before the plugin
      * declares, so a fused GEMM over a targeted weight (the gated gate_up fold), which leaves no
@@ -232,6 +244,7 @@ private:
     Program prog_;
     const Program* ref_ = nullptr;
     bool instances_ = true;
+    bool allow_unsized_sources_ = false;
 
     std::vector<std::string> errors_;
     int  status_ = RAD_OK;
@@ -290,5 +303,10 @@ std::string dump_graph_str(const Program& p, const std::vector<std::string>* err
 /* `reg` is the registry the program was selected through (an engine's share), null for the process
  * registry; the dump replays selections against its device facts. */
 std::string dump_graph_json(const Program& p, Registry* reg = nullptr);
+
+/* While `into` is set, every free-form metadata key a rad_meta_get* lookup finds is added to it:
+ * rad-convert names the GGUF keys neither the reader nor the plugin read. One caller at a time;
+ * null stops. */
+void meta_record_reads(std::set<std::string>* into);
 
 }  /* namespace rad */

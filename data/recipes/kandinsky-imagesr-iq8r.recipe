@@ -1,16 +1,17 @@
-# kandinsky-imagesr-iq8r.recipe -- Kandinsky ImageSR 2.0 with its block linears in rotated int8
-# (IQ8R: a 128-wide Hadamard rotation, int8 codes, a u8 scale per 256 of K under a bf16 row scale),
-# about half the transformer's bytes, using int8 matrix-core GEMMs.
+# kandinsky-imagesr-iq8r.recipe -- Kandinsky ImageSR 2.0 and 2.0 Flash with their block linears in
+# rotated int8 (IQ8R: a 128-wide Hadamard rotation, int8 codes, a u8 scale per 256 of K under a
+# bf16 row scale), about half the transformer's bytes, using int8 matrix-core GEMMs.
 #
 #   rad-convert ~/models/hf/kandinsky-imagesr-2.0 --recipe data/recipes/kandinsky-imagesr-iq8r.recipe \
 #       -o kandinsky-imagesr-2.0-iq8r.rad
 #
-# in_layer, the output layer, the tables and the VAE stay bf16, as in the bf16 recipe.
+# in_layer, the Flash bridge, the output layer, the tables and the VAE stay bf16, as in the bf16 recipe.
 ksr.blk.*.attn_qkv.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
 ksr.blk.*.attn_out.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
 ksr.blk.*.ffn_in.weight              rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
 ksr.blk.*.ffn_out.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
 ksr.rope_pos                         cast dtype=f32
+ksr.bridge.bias                      cast dtype=f32
 ksr.blk.*.xbias                      cast dtype=f32
 ksr.blk.*.q_norm                     cast dtype=f32
 ksr.blk.*.k_norm                     cast dtype=f32

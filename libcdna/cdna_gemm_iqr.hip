@@ -398,6 +398,26 @@ __device__ __forceinline__ void load_unit(const uint8_t* __restrict__ W, int64_t
     for (int e = 0; e < 4; ++e) p[e] = sa[(e * 16 * B) >> 5];
 }
 
+/* load_unit through a global-address-space pointer: the moe kernels' expert buffers come out of a
+ * pointer table, so without the cast their loads are flat, and a flat load holds up every
+ * s_waitcnt lgkmcnt of the loop (the scalar scale loads) until it lands. */
+#define CDNA_GLB __attribute__((address_space(1)))
+typedef const CDNA_GLB uint8_t gu8;
+template <int B>
+__device__ __forceinline__ void load_unit_g(gu8* __restrict__ W, int64_t u, int64_t ua,
+                                            int l, uint32_t (&d)[2 * B], uint32_t (&p)[4]) {
+    const CDNA_GLB uint64_t* s = (const CDNA_GLB uint64_t*)(W + u * (256 * B) + l * (8 * B));
+#pragma unroll
+    for (int i = 0; i < B; ++i) {
+        const uint64_t v = s[i];
+        d[2 * i] = (uint32_t)v;
+        d[2 * i + 1] = (uint32_t)(v >> 32);
+    }
+    const CDNA_GLB uint32_t* sa = (const CDNA_GLB uint32_t*)(W + ua * (256 * B) + l * (8 * B));
+#pragma unroll
+    for (int e = 0; e < 4; ++e) p[e] = sa[(e * 16 * B) >> 5];
+}
+
 /* The continuation of column e, shifted to its first bit. */
 template <int B>
 __device__ __forceinline__ uint32_t cont_of(const uint32_t (&p)[4], int e) {
@@ -432,6 +452,14 @@ __device__ __forceinline__ void store_out(const KArgs& x, int m, int64_t n, floa
 
 /* ===================================================================== gemv: M <= 4 */
 
+/* v_dot4_i32_i8 in its untied VOP3 form: the compiler picks the tied v_dot4c and a v_mov to copy
+ * the start value into each accumulator, a sixth of the gemv's loop. */
+__device__ __forceinline__ int sdot4_untied(uint32_t a, uint32_t b, int c) {
+    int r;
+    asm("v_dot4_i32_i8 %0, %1, %2, %3" : "=v"(r) : "v"(a), "v"(b), "v"(c));
+    return r;
+}
+
 /* The 16 rows' integer dots of a lane's four columns with MT tokens' activation dwords. */
 template <int B, int L, int MT>
 __device__ __forceinline__ void lane_dots(const uint32_t (&d)[2 * B], const uint32_t (&p)[4],
@@ -449,17 +477,14 @@ __device__ __forceinline__ void lane_dots(const uint32_t (&d)[2 * B], const uint
             c0[m] = -126 * sdot4_i8(av[m], 0x01010101u, 0);
         }
 #pragma unroll
-        for (int q = 0; q < 16; ++q)
-#pragma unroll
-            for (int m = 0; m < MT; ++m) s[q][m] = c0[m];
-#pragma unroll
         for (int e = 0; e < 4; ++e) {
             const uint32_t ce = cont_of<B>(p, e);
 #pragma unroll
             for (int q = 0; q < 16; ++q) {
                 const uint32_t h = mad_hash(cbits<B>(d, ce, e, (15 - q) * B, L), a24, bc);
 #pragma unroll
-                for (int m = 0; m < MT; ++m) s[q][m] = sdot4_i8(h, rep[m][e], s[q][m]);
+                for (int m = 0; m < MT; ++m)
+                    s[q][m] = e == 0 ? sdot4_untied(h, rep[m][e], c0[m]) : sdot4_i8(h, rep[m][e], s[q][m]);
             }
         }
     } else {
@@ -1503,12 +1528,16 @@ moe_iqr_gemv_kernel(MoeIqrArgs x)
         /* one row a run: the block's row is blockIdx.y, its expert the last whose offset is at or
          * below it (a search of off), and a row past off[n_expert] a dropped slot: zeros */
         rs = (int)blockIdx.y;
-        int lo = 0, hi = x.ne;   /* the first k in [0, ne] with off[k] > rs */
-        while (lo < hi) {
-            const int mid = (lo + hi) >> 1;
-            if (x.off[mid] > rs) hi = mid; else lo = mid + 1;
+        /* the first k in [0, ne] with off[k] > rs: off is nondecreasing, so it is the count of
+         * offsets at or below rs, each wave counting all of them by ballots (independent loads,
+         * one round trip, where a binary search is a chain of them) */
+        const int wl = tid & 63;
+        int lo = 0;
+        for (int k0 = 0; k0 <= x.ne; k0 += 64) {
+            const int k = k0 + wl;
+            lo += __popcll(__ballot(k <= x.ne && x.off[k] <= rs));
         }
-        if (lo == 0 || x.off[lo] <= rs) {
+        if (lo == 0 || lo > x.ne) {
             if (tid < TPB * 16) x.Y[(long long)rs * x.ldy + (int64_t)blockIdx.x * TPB * 16 + tid] = 0;
             return;
         }
@@ -1521,15 +1550,17 @@ moe_iqr_gemv_kernel(MoeIqrArgs x)
         rs = (int)x.map[2 + 2 * run];
         nrows = min(min(x.off[e + 1], x.T), rs + MT) - rs;
     }
-    const uint8_t* W;
-    const uint8_t* S;
-    moe_expert(x, e, &W, &S);
+    const uint8_t* Wf;
+    const uint8_t* Sf;
+    moe_expert(x, e, &Wf, &Sf);
+    gu8* W = (gu8*)Wf;
+    gu8* S = (gu8*)Sf;
     const int nkb = x.K / 128;
     const int64_t ua_t = unit_above(rt, x.run_tiles);
-    const uint32_t* ab = (const uint32_t*)(W + aux_off(B, x.N, x.K));
+    const CDNA_GLB uint32_t* ab = (const CDNA_GLB uint32_t*)(W + aux_off(B, x.N, x.K));
     const uint32_t a24 = ab[0] & 0xFFFFFFu, bc = ab[1];
-    const float* rsc = (const float*)S;
-    const float* cf = (const float*)(S + cf_off(x.N));
+    const CDNA_GLB float* rsc = (const CDNA_GLB float*)S;
+    const CDNA_GLB float* cf = (const CDNA_GLB float*)(S + cf_off(x.N));
 
     const int8_t* arow[MT];
     const float* srow[MT];
@@ -1553,7 +1584,7 @@ moe_iqr_gemv_kernel(MoeIqrArgs x)
     uint32_t dn[2 * B], pn[4], avn[MT];
     float fsn[MT];
     auto fetch = [&](int kb) {
-        load_unit<B>(W, rt * nkb + kb, ua_t * nkb + kb, l, dn, pn);
+        load_unit_g<B>(W, rt * nkb + kb, ua_t * nkb + kb, l, dn, pn);
         const float cfk = cf[kb];
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
@@ -1562,6 +1593,7 @@ moe_iqr_gemv_kernel(MoeIqrArgs x)
         }
     };
     if (kph < nkb) fetch(kph);
+#pragma unroll 2
     for (int kb = kph; kb < nkb; kb += KS) {
         uint32_t d[2 * B], p[4], av[MT];
         float fs[MT];
@@ -1577,7 +1609,7 @@ moe_iqr_gemv_kernel(MoeIqrArgs x)
 #pragma unroll
         for (int q = 0; q < 16; ++q)
 #pragma unroll
-            for (int m = 0; m < MT; ++m) acc[q][m] += (float)sd[q][m] * fs[m];
+            for (int m = 0; m < MT; ++m) acc[q][m] = __builtin_fmaf((float)sd[q][m], fs[m], acc[q][m]);
     }
 #pragma unroll
     for (int q = 0; q < 16; ++q)
@@ -1622,9 +1654,11 @@ moe_iqr_mfma_kernel(MoeIqrArgs x)
     const int e = (int)x.map[1 + 2 * run], rs = (int)x.map[2 + 2 * run];
     const int re = min(min(x.off[e + 1], x.T), rs + BM);
     const int nrows = re - rs;
-    const uint8_t* W;
-    const uint8_t* S;
-    moe_expert(x, e, &W, &S);
+    const uint8_t* Wf;
+    const uint8_t* Sf;
+    moe_expert(x, e, &Wf, &Sf);
+    gu8* W = (gu8*)Wf;
+    gu8* S = (gu8*)Sf;
 
     const int tid = (int)threadIdx.x;
     const int lane = tid & 63, wid = tid >> 6;
@@ -1634,10 +1668,10 @@ moe_iqr_mfma_kernel(MoeIqrArgs x)
     const int u = tid >> 5, l = tid & 31;
     const int64_t rt = bn0 / 16 + u;
     const int64_t ua_t = unit_above(rt, x.run_tiles);
-    const uint32_t* ab = (const uint32_t*)(W + aux_off(B, x.N, x.K));
+    const CDNA_GLB uint32_t* ab = (const CDNA_GLB uint32_t*)(W + aux_off(B, x.N, x.K));
     const uint32_t a24 = ab[0] & 0xFFFFFFu, bc = ab[1];
-    const float* rsc = (const float*)S;
-    const float* cf = (const float*)(S + cf_off(x.N));
+    const CDNA_GLB float* rsc = (const CDNA_GLB float*)S;
+    const CDNA_GLB float* cf = (const CDNA_GLB float*)(S + cf_off(x.N));
 
     /* this thread's activation chunks' rows, and (tid < BM) its scale row */
     const int8_t* arow[NA];
@@ -1659,7 +1693,7 @@ moe_iqr_mfma_kernel(MoeIqrArgs x)
     uint4 ra[NA];
     float spa = 0.0f, spb = 0.0f;
     auto gload = [&](int kb) {
-        load_unit<B>(W, rt * nkb + kb, ua_t * nkb + kb, l, d, p);
+        load_unit_g<B>(W, rt * nkb + kb, ua_t * nkb + kb, l, d, p);
 #pragma unroll
         for (int i = 0; i < NA; ++i) {
             const int c = (i * kNT + tid) & 7;
@@ -1759,9 +1793,14 @@ template <int B, int L>
 int moe_launch_form(const MoeIqrArgs& x, hipStream_t s, long long cap, int bm)
 {
     if (bm <= 0) {
-        /* -bm: the rows a run (1, 2 or 4); KS half-waves a tile's K, at most its units */
+        /* -bm: the rows a run (1, 2 or 4); KS half-waves a tile's K, at most its units. The
+         * fewest that still give the card two blocks a CU: a split's partial sums cost a reduction
+         * and shorten each half-wave's stream, but too few blocks leave CUs idle (MI100, Inkling's
+         * 2304-row experts at eight rows: KS 8 -> 1 took the pair from 674 to 404 us) */
         const int mt = -bm, nkb = x.K / 128;
-        const int ks = nkb >= 8 ? 8 : nkb >= 4 ? 4 : nkb >= 2 ? 2 : 1;
+        const int ksmax = nkb >= 8 ? 8 : nkb >= 4 ? 4 : nkb >= 2 ? 2 : 1;
+        int ks = 1;
+        while (ks < ksmax && ((long long)(x.N / 16) * cap * ks / 8 < 256 || x.N % (16 * (8 / ks)))) ks *= 2;
         if (x.N % (16 * (8 / ks))) return CDNA_NO(RAD_E_SHAPE);
         const dim3 grid((unsigned)(x.N / (16 * (8 / ks))), (unsigned)cap);
 #define MOE_GV(MTV, KSV) CDNA_KLAUNCH(CDNA_KNAME((moe_iqr_gemv_kernel<B, L, MTV, KSV>)), grid, dim3(kNT), s, x)

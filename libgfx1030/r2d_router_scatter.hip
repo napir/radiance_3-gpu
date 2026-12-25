@@ -79,7 +79,7 @@ __global__ __launch_bounds__(NW * kWave) void
                                   int32_t* sorted, int32_t* off, int32_t* cnt, uint16_t* gate,
                                   int32_t* inv, long lp, long bp, long ip, long wp, long gp,
                                   int m, int ne, int n_local, int k, int norm, float factor,
-                                  int base, Protect prot) {
+                                  int base, Protect prot, int logit_bias) {
     __shared__ ScatterLds<NW> sl;
     const uint32_t lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     for (int e = (int)threadIdx.x; e < n_local; e += (int)(NW * kWave)) sl.cnt[e] = 0;
@@ -88,7 +88,7 @@ __global__ __launch_bounds__(NW * kWave) void
     for (int r = (int)wave; r < m; r += (int)NW) {
         const int e = r2d_routersigmoid::router_sigmoid_row<OWN>(
                           logits, bias, ids, weights, lp, bp, ip, wp, r, ne, k, norm, factor,
-                          (int)lane) - base;
+                          (int)lane, logit_bias) - base;
         if (lane < (uint32_t)k)
             sl.e[r * k + (int)lane] =
                 e >= 0 && e < n_local ? sort_place(e, (uint32_t)n_local, prot) : -1;
@@ -209,6 +209,7 @@ extern "C" int r2d_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s
     const int prc = protect_of(a, nl, &prot);
     if (prc != RAD_OK) return prc;
     const int norm = (int)(r2d_geti_or(a, "norm", 0) != 0);
+    const int logit_bias = (int)(r2d_geti_or(a, "logit_bias", 0) != 0);
 
     const int nw = r2d_routersigmoid::sigmoid_waves((int)m);
 #define R2D_RSS_I(OWN, NW, INV)                                                                  \
@@ -220,7 +221,7 @@ extern "C" int r2d_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s
                        gate ? (uint16_t*)gate->data : (uint16_t*)nullptr,                          \
                        inv ? (int32_t*)inv->data : (int32_t*)nullptr, lg.stride[0],                \
                        bias.stride[0], ids.stride[0], w.stride[0], (long)gp, (int)m, (int)ne,      \
-                       (int)nl, (int)k, norm, factor, (int)base, prot);                            \
+                       (int)nl, (int)k, norm, factor, (int)base, prot, logit_bias);                \
         if (rc != RAD_OK) return rc;                                                              \
     } while (0)
 #define R2D_RSS(OWN, NW)                                                                         \

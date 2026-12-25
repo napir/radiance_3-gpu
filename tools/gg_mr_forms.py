@@ -39,6 +39,10 @@ def form_of(nm, N):
     return (int(p.group(1)), int(p.group(2)), int(p.group(3) or 0), int(p.group(4) or 0))
 
 
+def safe_comment(s):
+    return str(s).replace("*/", "* /").replace("\r", " ").replace("\n", " ")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("files", nargs="+")
@@ -127,13 +131,13 @@ def main():
               " *\n"
               " * Sources:\n" % a.min_gain)
     for s in srcs:
-        out.write(" *   %s\n" % s)
+        out.write(" *   %s\n" % safe_comment(s))
     out.write(" * %d entr%s. */\n" % (len(rows), "y" if len(rows) == 1 else "ies"))
     out.write("#define R4D_GG_MR_FORMS_N %d\n" % len(rows))
     out.write("static const MrTab kMrForms[] = {\n")
     out.write("    /* type   f32      N       K  M lo  M hi  H  R  MT cap WN */\n")
     for r in rows:
-        out.write("    { %-8s %d, %6d, %6d, %3d, %3d, %d, %d, %3d, %d },   /* %s */\n" % ((r[0] + ",",) + r[1:10] + (r[10],)))
+        out.write("    { %-8s %d, %6d, %6d, %3d, %3d, %d, %d, %3d, %d },   /* %s */\n" % ((r[0] + ",",) + r[1:10] + (safe_comment(r[10]),)))
     if not rows:
         out.write("    { -1, 0, 0, 0, 0, 0, 0, 0, 0, 0 },   /* none: the stock kernel throughout */\n")
     out.write("};\n")

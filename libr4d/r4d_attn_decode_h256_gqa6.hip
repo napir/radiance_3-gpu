@@ -1397,7 +1397,17 @@ static inline int r4d_decode_splits(const R4DArgs* a, int tile) {
     const int units = std::max(1, a->kv_heads * a->num_seqs);
     const int gqa = a->kv_heads > 0 ? std::max(1, a->q_heads / a->kv_heads) : 1;
     int s = 256 / units;
-    if (a->q_len * gqa > 32) {
+    if (a->q_len * gqa > 128) {
+        // Sixteen-wave workgroups (e.g. 16-row DFlash2 verify at gqa 16) fill a 32-WGP card at
+        // 64 workgroups (two per WGP). Target 128 workgroups (256 past kVerifyDeepFrom), capped at
+        // max(kVerifySplitsMin, 128 / units) so it stays monotone in depth for declare-time scratch
+        // sizing, matches 128 / units on single-head verify, and stays on the vectorised merge
+        // (<= 64 splits) whenever units >= 2.
+        const int depth = r4d_decode_depth(a);
+        const int hi = std::max(kVerifySplitsMin, 128 / units);
+        s = (depth > kVerifyDeepFrom ? 256 : 128) / units;
+        if (s > hi) s = hi;
+    } else if (a->q_len * gqa > 32) {
         const int depth = r4d_decode_depth(a);
         s = (depth > kVerifyDeepFrom ? 512 : 128) / units;
         if (s > kVerifyDeepMax) s = kVerifyDeepMax;

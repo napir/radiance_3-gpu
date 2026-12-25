@@ -121,6 +121,9 @@ struct ChatFormat {
      * reasoning_anywhere set, since that close is the one the answer is scanned for. Empty: the
      * answer has no close of its own, and a reasoning close in it leaves the format. */
     std::string content_close;
+    /* A call's own message header around the tool's name (RadChatFormat::call_channel_open). */
+    std::string call_channel_open;
+    std::string call_channel_close;
     /* A header every message of the reply starts with. Before reasoning_open or content_open it
      * is punctuation and dropped; anywhere else it is read as written, and with tool calls it is
      * the call's name_prefix. Empty: none. */

@@ -153,6 +153,12 @@ diag::RunFacts Engine::run_facts(bool failed) const {
         rad_dev_alloc_totals(RAD_MEM_HOST_PINNED, &pinned, &n);
         rad_dev_alloc_totals(RAD_MEM_HOST_MAPPED, &mapped, &n);
         r.pinned_bytes = pinned + mapped;
+        const PinnedNumaStats ns = dev_pinned_numa_stats();
+        r.pinned_numa_target        = ns.target_node;
+        r.pinned_numa_spilled_node  = ns.spilled_node;
+        r.pinned_numa_spilled_bytes = ns.spilled_bytes;
+        r.pinned_mbind_errno        = ns.mbind_errno;
+        r.pinned_numa_bind          = dev_pinned_numa_bind.load(std::memory_order_relaxed);
     }
     /* The most any rank streams from the host, since each step waits for the slowest rank.
      * Excludes host-placed tables (the embedding, read a few rows per step; the towers, once per

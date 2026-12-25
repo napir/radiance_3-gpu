@@ -1039,11 +1039,10 @@ inline float rb_round(float v, float rt, bool fused) {
  * q = st >> k, Q = 2^(L-k). A state's value is s * lut[st], or with `rt` >= 0 (tcq_rb)
  * s * rint(lut[st] * rt). The AVX-512 form computes the same operations in the same order, so
  * the two give the same codes. */
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
-__attribute__((target_clones("avx2", "default")))
-#endif
-void tcq_step_generic(const float* cost, float* next, float* best, uint8_t* from, const float* lut,
-                      int64_t Q, int B, float x, float s, float rt, bool fused) {
+inline __attribute__((always_inline)) void tcq_step_body(const float* cost, float* next, float* best,
+                                                         uint8_t* from, const float* lut, int64_t Q,
+                                                         int B, float x, float s, float rt,
+                                                         bool fused) {
     for (int64_t q = 0; q < Q; ++q) { best[q] = cost[q]; from[q] = 0; }
     for (int t = 1; t < B; ++t) {
         const float* c = cost + (int64_t)t * Q;
@@ -1051,10 +1050,27 @@ void tcq_step_generic(const float* cost, float* next, float* best, uint8_t* from
             if (c[q] < best[q]) { best[q] = c[q]; from[q] = (uint8_t)t; }
     }
     const int64_t S = Q * B;
+    const int kb = __builtin_ctz((unsigned)B);   /* B = 2^k: the predecessor of st is st >> k */
     for (int64_t st = 0; st < S; ++st) {
         const float d = x - s * (rt >= 0.0f ? rb_round(lut[st], rt, fused) : lut[st]);
-        next[st] = d * d + best[st / B];
+        next[st] = d * d + best[st >> kb];
     }
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target_clones("avx2", "default")))
+#endif
+void tcq_step_generic(const float* cost, float* next, float* best, uint8_t* from, const float* lut,
+                      int64_t Q, int B, float x, float s, float rt, bool fused) {
+    tcq_step_body(cost, next, best, from, lut, Q, B, x, s, rt, fused);
+}
+
+/* The reference: the same body built for the baseline instruction set only
+ * (RADIANCE_LQ_TCQ_ISA=scalar). */
+__attribute__((noinline)) void tcq_step_ref(const float* cost, float* next, float* best, uint8_t* from,
+                                            const float* lut, int64_t Q, int B, float x, float s,
+                                            float rt, bool fused) {
+    tcq_step_body(cost, next, best, from, lut, Q, B, x, s, rt, fused);
 }
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
@@ -1098,15 +1114,110 @@ void tcq_step_avx512(const float* cost, float* next, float* best, uint8_t* from,
 }
 #endif
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma"), always_inline)) inline void
+tcq_cost_avx2(float* next, const float* lut, int64_t st, __m256 bq, __m256 xv, __m256 sv, __m256 rv,
+              __m256 mg, float rt, bool fused) {
+    __m256 v = _mm256_loadu_ps(lut + st);
+    if (rt >= 0.0f && fused) {
+        v = _mm256_sub_ps(_mm256_fmadd_ps(v, rv, mg), mg);
+    } else if (rt >= 0.0f) {
+        v = _mm256_round_ps(_mm256_mul_ps(v, rv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    }
+    const __m256 d = _mm256_sub_ps(xv, _mm256_mul_ps(sv, v));
+    _mm256_storeu_ps(next + st, _mm256_add_ps(_mm256_mul_ps(d, d), bq));
+}
+
+/* The AVX2 form: the same operations in the same order as tcq_step_generic, 8 states a vector. The
+ * compare, the min/index select, the (fused) round, the subtract and the multiplies are single
+ * IEEE operations per lane, and the fused round is one vfmadd (a correctly rounded fma, as
+ * std::fma is), so the codes and costs equal the generic form's bit for bit. Needs Q % 8 == 0. */
+__attribute__((target("avx2,fma")))
+void tcq_step_avx2(const float* cost, float* next, float* best, uint8_t* from, const float* lut,
+                   int64_t Q, int B, float x, float s, float rt, bool fused) {
+    for (int64_t q = 0; q < Q; q += 8) {
+        __m256 m = _mm256_loadu_ps(cost + q);
+        __m256i a = _mm256_setzero_si256();
+        for (int t = 1; t < B; ++t) {
+            const __m256 c = _mm256_loadu_ps(cost + (int64_t)t * Q + q);
+            const __m256 lt = _mm256_cmp_ps(c, m, _CMP_LT_OQ);
+            m = _mm256_blendv_ps(m, c, lt);
+            a = _mm256_blendv_epi8(a, _mm256_set1_epi32(t), _mm256_castps_si256(lt));
+        }
+        _mm256_storeu_ps(best + q, m);
+        /* eight 32-bit indices (0..B-1, B <= 128) to eight bytes */
+        const __m128i lo = _mm256_castsi256_si128(a), hi = _mm256_extracti128_si256(a, 1);
+        const __m128i w16 = _mm_packs_epi32(lo, hi);
+        _mm_storel_epi64((__m128i*)(from + q), _mm_packus_epi16(w16, w16));
+    }
+    const int64_t S = Q * B;
+    const __m256 xv = _mm256_set1_ps(x), sv = _mm256_set1_ps(s), rv = _mm256_set1_ps(rt);
+    const __m256 mg = _mm256_set1_ps(12582912.0f);
+    /* Lane j of an 8-state run takes best[(st + j) / B]: a permute for B < 8, else one value. */
+    const int per = B < 8 ? 8 / B : 1;
+    const int kb = __builtin_ctz((unsigned)B);
+    alignas(32) int32_t lane[8];
+    for (int j = 0; j < 8; ++j) lane[j] = B < 8 ? j / B : 0;
+    const __m256i idx = _mm256_load_si256((const __m256i*)lane);
+    if (B >= 8) {
+        /* A predecessor's B successors are consecutive states: one broadcast serves B / 8 vectors. */
+        for (int64_t q = 0; q < Q; ++q) {
+            const __m256 bq = _mm256_set1_ps(best[q]);
+            for (int j = 0; j < B; j += 8) tcq_cost_avx2(next, lut, q * B + j, bq, xv, sv, rv, mg, rt, fused);
+        }
+    } else {
+        for (int64_t st = 0; st < S; st += 8) {
+            alignas(32) float tmp[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            const int64_t q0 = st >> kb;
+            for (int j = 0; j < per; ++j) tmp[j] = best[q0 + j];
+            tcq_cost_avx2(next, lut, st, _mm256_permutevar8x32_ps(_mm256_load_ps(tmp), idx), xv, sv, rv, mg, rt, fused);
+        }
+    }
+}
+#endif
+
+/* RADIANCE_LQ_TCQ_ISA = auto (default) | avx512 | avx2 | scalar: the highest level the host has that
+ * does not exceed it. Read at each run, so a test can switch it; anything else is logged and means
+ * auto. */
+int tcq_isa_cap() {
+    const char* e = std::getenv("RADIANCE_LQ_TCQ_ISA");
+    if (!e || !*e || !std::strcmp(e, "auto")) return 3;
+    if (!std::strcmp(e, "avx512")) return 2;
+    if (!std::strcmp(e, "avx2")) return 1;
+    if (!std::strcmp(e, "scalar")) return 0;
+    static bool warned = false;
+    if (!warned) {
+        warned = true;
+        std::fprintf(stderr, "W libquant: RADIANCE_LQ_TCQ_ISA=%s is not auto, avx512, avx2 or scalar; "
+                             "using auto\n", e);
+    }
+    return 3;
+}
+
+/* level: 0 baseline reference, 1 generic clones, 2 AVX2, 3 AVX-512 (tcq_level gives the host's) */
 void tcq_step(const float* cost, float* next, float* best, uint8_t* from, const float* lut,
-              int64_t Q, int B, float x, float s, float rt, bool fused) {
+              int64_t Q, int B, float x, float s, float rt, bool fused, int level) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    if (level >= 3 && Q % 16 == 0) return tcq_step_avx512(cost, next, best, from, lut, Q, B, x, s, rt, fused);
+    if (level >= 2 && Q % 8 == 0) return tcq_step_avx2(cost, next, best, from, lut, Q, B, x, s, rt, fused);
+#endif
+    if (level == 0) return tcq_step_ref(cost, next, best, from, lut, Q, B, x, s, rt, fused);
+    tcq_step_generic(cost, next, best, from, lut, Q, B, x, s, rt, fused);
+}
+
+int tcq_level() {
+    int lv = 1;
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
     static const bool avx512 = __builtin_cpu_supports("avx512f") &&
                                __builtin_cpu_supports("avx512bw") &&
                                __builtin_cpu_supports("avx512vl");
-    if (avx512 && Q % 16 == 0) return tcq_step_avx512(cost, next, best, from, lut, Q, B, x, s, rt, fused);
+    static const bool avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    if (avx512) lv = 3; else if (avx2) lv = 2;
 #endif
-    tcq_step_generic(cost, next, best, from, lut, Q, B, x, s, rt, fused);
+    const int cap = tcq_isa_cap();
+    if (cap == 0) return 0;
+    if (cap == 1 && lv > 2) lv = 2;
+    return lv;
 }
 }  /* namespace */
 
@@ -1114,7 +1225,7 @@ namespace {
 /* Viterbi over n rows: from predecessor state `start`, or from any state when start < 0; the path
  * of least cost ending in state `end`, or in the cheapest when end < 0. Its states into `path`. */
 void tcq_viterbi(const Grid& g, const float* x, const float* s, const float* rt, int64_t n,
-                 int64_t start, int64_t end, int64_t* path, TcqWork& w) {
+                 int64_t start, int64_t end, int64_t* path, TcqWork& w, int level) {
     const int L = g.tcq_L, k = g.tcq_k, B = 1 << k;
     const int64_t S = (int64_t)1 << L, Q = S >> k, mask = S - 1;
     const float* lut = g.tcq_lut.data();
@@ -1125,7 +1236,7 @@ void tcq_viterbi(const Grid& g, const float* x, const float* s, const float* rt,
     }
     for (int64_t r = 1; r < n; ++r) {
         tcq_step(w.cost.data(), w.next.data(), w.best.data(), w.back.data() + r * Q, lut, Q, B,
-                 x[r], s[r], rt ? rt[r] : -1.0f, g.tcq_mad);
+                 x[r], s[r], rt ? rt[r] : -1.0f, g.tcq_mad, level);
         w.cost.swap(w.next);
     }
     int64_t st = end;
@@ -1147,6 +1258,7 @@ void tcq_viterbi(const Grid& g, const float* x, const float* s, const float* rt,
 void grid_tcq_run(const Grid& g, const float* x, const float* s, int64_t n, int32_t* codes,
                   float* dq, TcqWork& w, const float* ratio) {
     const int k = g.tcq_k;
+    const int level = tcq_level();
     const int64_t S = (int64_t)1 << g.tcq_L;
     w.cost.resize((size_t)S);
     w.next.resize((size_t)S);
@@ -1170,9 +1282,9 @@ void grid_tcq_run(const Grid& g, const float* x, const float* s, int64_t n, int3
         if (ratio) w.rr[(size_t)i] = ratio[r];
     }
     tcq_viterbi(g, w.rx.data(), w.rs.data(), ratio ? w.rr.data() : nullptr, 2 * h, -1, -1,
-                w.path.data(), w);
+                w.path.data(), w, level);
     const int64_t seam = w.path[(size_t)(h - 1)];
-    tcq_viterbi(g, x, s, ratio, n, seam, seam, w.path.data(), w);
+    tcq_viterbi(g, x, s, ratio, n, seam, seam, w.path.data(), w, level);
     const float* lut = g.tcq_lut.data();
     for (int64_t r = 0; r < n; ++r) {
         const int64_t st = w.path[(size_t)r];

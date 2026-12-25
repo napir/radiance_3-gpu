@@ -525,6 +525,9 @@ public:
     int     set_loan(int64_t tokens);
     int64_t loan_tokens() const { return loan_; }
 
+    /* Recall the loan once for the blocks `seq` will need up to `n_tokens` (without reserving
+     * them), so a multi-chunk prefill does not drain the pipeline repeatedly on later chunks. */
+    int     prereclaim(uint64_t seq, int64_t n_tokens);
     /* Recall hook. A request needing more blocks than the cache has in hand calls it with the
      * loan it can still afford, and the slab owner drains to that before returning, so admission
      * is decided against the whole carve. Without a hook, lent blocks are not recalled and the

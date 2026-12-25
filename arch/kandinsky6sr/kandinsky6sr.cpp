@@ -430,7 +430,8 @@ static Vol window(int64_t frames, int64_t h, int64_t w) {
 
 static int clip_pass(RadCtx* c, Model& m, const RadBatch* batch) {
     const RadVideoGenBatch* v = batch->vgen_b;
-    if (!v || v->lane || v->n_chunks != 1 || v->chunk) return rad_step_fail(c, "kandinsky6sr: one window a pass");
+    /* chunk and n_chunks number a longer clip's windows; each window runs on its own. */
+    if (!v || v->lane) return rad_step_fail(c, "kandinsky6sr: one window a pass");
     switch (batch->gen) {
     case RAD_GEN_PASS_VENCODE: {
         if (!v->enc_pixels) return rad_step_fail(c, "kandinsky6sr: an encode pass without frames");

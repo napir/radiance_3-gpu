@@ -303,15 +303,18 @@ void Recipe::set_ranks(const std::vector<int32_t>& rank_of) {
 
 int64_t Recipe::set_ranks_from_traffic(const std::vector<RadFileProfile>& traffic,
                                        int32_t n_trunk, size_t n_expert, int32_t* best) {
+    constexpr int32_t kMaxTrafficExpert = 1 << 16;
     size_t wide = n_expert;
     for (const RadFileProfile& p : traffic) {
-        if (p.expert < 0 || (n_trunk > 0 && p.layer >= n_trunk)) continue;
+        if (p.expert < 0 || p.expert >= kMaxTrafficExpert || (n_trunk > 0 && p.layer >= n_trunk))
+            continue;
         wide = std::max(wide, (size_t)p.expert + 1);
     }
     std::vector<double> heat(wide, 0.0);
     bool any = false;
     for (const RadFileProfile& p : traffic) {
-        if (p.expert < 0 || (n_trunk > 0 && p.layer >= n_trunk)) continue;
+        if (p.expert < 0 || (size_t)p.expert >= wide || (n_trunk > 0 && p.layer >= n_trunk))
+            continue;
         heat[(size_t)p.expert] += p.share;
         if (p.share > 0.0f) any = true;
     }

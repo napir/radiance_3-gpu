@@ -403,7 +403,7 @@ __global__ __launch_bounds__(256) void hcf_down_dec_kernel(
     const uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain, float wadd,
     const float* __restrict__ sc, const uint8_t* __restrict__ down, long dld,
     const uint16_t* __restrict__ injw, float* __restrict__ P, long pslice, int pw,
-    int rows, int n, int hc, int HN, int lr) {
+    int rows, int n, int hc, int HN, int lr, int det) {
     constexpr int NP = kHcfSub + 8, NB = RT * 16 * NP;
     constexpr int LB = (2 * NB * 2 > 8 * RT * 8 * 32 * 4) ? 2 * NB * 2 : 8 * RT * 8 * 32 * 4;
     __shared__ __attribute__((aligned(16))) unsigned char lds[LB];
@@ -1272,18 +1272,21 @@ void hcf_down_dec1_kernel(
  * norm scales in as well (each wave first reducing eight of the block's rows, in
  * hcf_stats_kernel's order) measured slower: nothing else runs while those DRAM reads land. A
  * wave-a-row form of hcf_stats_kernel itself measured no faster (both run near DRAM speed). */
-template <int LR, bool BF = false>
+template <int LR, bool BF = false, int PARTS = 1>
 __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
     const uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain, float wadd,
     const float* __restrict__ sc, const uint8_t* __restrict__ down, long dld,
     const uint16_t* __restrict__ injw, float* __restrict__ P, long pslice, int pw,
-    int rows, int n, int hc, int HN, int lr) {
+    int rows, int n, int hc, int HN, int lr, int det) {
     constexpr int KT = 64, AP = KT + 8, BP = KT + 8;       /* k tile; LDS pitches (halves) */
-    constexpr int TPW = LR / 64;                           /* column tiles a wave */
-    constexpr int NBC = (LR * (KT / 16) + 255) / 256;      /* code chunks a thread stages */
+    constexpr int cols = LR / PARTS;
+    static_assert(LR % (64 * PARTS) == 0);
+    constexpr int TPW = cols / 64;
+    constexpr int NBC = (cols * (KT / 16) + 255) / 256;
     __shared__ __attribute__((aligned(16))) uint16_t sA[64 * AP];
-    __shared__ __attribute__((aligned(16))) uint16_t sB[LR * BP];
+    __shared__ __attribute__((aligned(16))) uint16_t sB[cols * BP];
     const int c = blockIdx.y, m0 = blockIdx.x * 64;
+    const int first_col = PARTS == 1 ? 0 : (int)blockIdx.z * cols;
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15;
     const int sw = __builtin_amdgcn_readfirstlane(wave);
     const int rp = sw & 1, cb = sw >> 1;                   /* row tiles 2rp, 2rp+1; col tiles cb*TPW.. */
@@ -1295,14 +1298,14 @@ __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
     const bool arow = am < rows;
     const uint16_t* ahp = h + (long)(arow ? am : 0) * hrow + kc + ak;
     const float* agp = gain + kc + ak;
-    const int last = LR * (KT / 16) - 1;
+    const int last = cols * (KT / 16) - 1;
 
     /* krot: the block's first k tile. Blocks a row tile apart start nk / 16 tiles apart and wrap,
      * so the blocks in flight read different spans of rows a power of two apart (h's rows, and
      * bf16 W_down's, are 16 KiB at Qwen4-35B-A3B) rather than one span all on the same memory
      * channels. A block's sum runs in its own fixed order. */
     const int nk = n / KT;
-    const int krot = (int)((blockIdx.x * (unsigned)max(nk / 16, 1)) % (unsigned)nk);
+    const int krot = det ? 0 : (int)((blockIdx.x * (unsigned)max(nk / 16, 1)) % (unsigned)nk);
     r3dh_u32x4 rh0, rh1, rb[NBC], rb2[BF ? NBC : 1];
     float rbs[NBC];
     /* A chunk is sixteen codes and their group's scale, or sixteen bf16 weights. */
@@ -1313,7 +1316,7 @@ __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
         rh1 = arow ? *(const r3dh_u32x4*)(ahp + k0 + 8) : (r3dh_u32x4)0u;                          \
         for (int i = 0; i < NBC; ++i) {                                                            \
             const int qd = min(tid + 256 * i, last);                                               \
-            const uint8_t* rowp = down + (long)(qd >> 2) * dld;                                    \
+            const uint8_t* rowp = down + (long)(first_col + (qd >> 2)) * dld;                      \
             if constexpr (BF) {                                                                    \
                 const r3dh_u32x4* wp = (const r3dh_u32x4*)(rowp + (kc + k0 + (qd & 3) * 16) * 2);  \
                 rb[i] = wp[0];                                                                     \
@@ -1353,7 +1356,7 @@ __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
             }
             *(r3dh_u32x4*)(sA + ar * AP + ak) = (r3dh_u32x4){ ad[0], ad[1], ad[2], ad[3] };
             *(r3dh_u32x4*)(sA + ar * AP + ak + 8) = (r3dh_u32x4){ ad[4], ad[5], ad[6], ad[7] };
-            if (injw)
+            if (injw && first_col == 0)
 #pragma unroll
                 for (int cc = 0; cc < kHcfMaxHc; ++cc)
                     if (cc < hc) {
@@ -1423,12 +1426,12 @@ __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int m = m0 + (2 * rp + r2) * 16 + accRow(lane, e);
-                if (m < rows) Ps[(long)m * pw + ct * 16 + col] = acc[r2][i][e];
+                if (m < rows) Ps[(long)m * pw + first_col + ct * 16 + col] = acc[r2][i][e];
             }
         }
     /* A row's inject terms are spread over the four waves of its k quarters: close them in LDS
      * in quarter order. */
-    if (injw) {
+    if (injw && first_col == 0) {
         __syncthreads();
         float* ired = (float*)sB;                  /* [4 quarters][64 rows][hc] */
         for (int cc = 0; cc < hc; ++cc) ired[((sw & 3) * 64 + ar) * kHcfMaxHc + cc] = ip[cc];
@@ -1980,6 +1983,7 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
     const uint8_t* upp = (const uint8_t*)r3dh_p(up);
     const uint16_t* ip = injw ? (const uint16_t*)r3dh_p(injw) : nullptr;
     const bool dec = rows <= kHcfDecRows;
+    const int det = (int)(r3dh_geti_or(a, "det", 0) != 0);
     const long pslice = (long)(dec ? std::min(band, (long long)kHcfDecRows) : band) * pw;
     /* The prefill form's f16 planes sit after D (hcf_bytes). */
     uint16_t* Wup = (uint16_t*)((unsigned char*)a->scratch + hcf_plane_off(band, hc, lr));
@@ -2036,9 +2040,15 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
             const int sr = (int)std::min(kHcfSlice, rows - r0);
             const uint16_t* hs = hp + r0 * hrow;
             hcf_stats_kernel<<<dim3((unsigned)sr, (unsigned)hc), 256, 0, st>>>(hs, hrow, scs, (int)n, eps);
-            hcf_down_pf_kernel<LR, BF><<<dim3((unsigned)((sr + 63) / 64), (unsigned)hc), 256, 0, st>>>(
-                hs, hrow, wp, wadd, scs, dp, dld, ip, P, pslice, pw, sr, (int)n, (int)hc, (int)HN,
-                (int)lr);
+            if constexpr (BF && LR == 256) {
+                if (sr == 512 && n == 2048 && hc == 4) {
+                    hcf_down_pf_kernel<LR,BF,4><<<dim3(8,4,4),256,0,st>>>(hs,hrow,wp,wadd,scs,dp,dld,ip,P,pslice,pw,sr,(int)n,(int)hc,(int)HN,(int)lr,det);
+                } else {
+                    hcf_down_pf_kernel<LR,BF><<<dim3((unsigned)((sr+63)/64),(unsigned)hc),256,0,st>>>(hs,hrow,wp,wadd,scs,dp,dld,ip,P,pslice,pw,sr,(int)n,(int)hc,(int)HN,(int)lr,det);
+                }
+            } else {
+                hcf_down_pf_kernel<LR,BF><<<dim3((unsigned)((sr+63)/64),(unsigned)hc),256,0,st>>>(hs,hrow,wp,wadd,scs,dp,dld,ip,P,pslice,pw,sr,(int)n,(int)hc,(int)HN,(int)lr,det);
+            }
             const long nout = (long)sr * (lr + (injp ? hc : 0));
             hcf_dsum_kernel<BF><<<dim3((unsigned)((nout + 255) / 256)), 256, 0, st>>>(
                 P, pslice, pw, (int)hc, Dd, injp ? injp + r0 * irow : nullptr, irow, sr, (int)hc, (int)lr);
@@ -2107,7 +2117,7 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
     {
         const dim3 grid((unsigned)(lr / 16), (unsigned)S);
 #define HCF_DEC(RT) hcf_down_dec_kernel<RT, BF><<<grid, 256, 0, st>>>(hp, hrow, wp, wadd, scs, dp, dld, \
-            ip, P, pslice, pw, (int)rows, (int)n, (int)hc, (int)HN, (int)lr)
+            ip, P, pslice, pw, (int)rows, (int)n, (int)hc, (int)HN, (int)lr, det)
         switch ((rows + 15) / 16) {
             case 1: HCF_DEC(1); break;
             case 2: HCF_DEC(2); break;

@@ -3,8 +3,8 @@
 // instantiation of the h256/gqa6 kernel templates with WIN = 1 as r4d_attn_paged_h128_gqa2w.hip,
 // at gqa 8.
 //
-// Both bands: decode (q_len * gqa <= 64, so q_len <= 8: the drafter's block of 8) and the
-// query-tiled prefill kernel (its context pass). window >= 1 only.
+// Both bands: decode (q_len * gqa <= 128, so q_len <= 16: up to an eight-wave workgroup) and the
+// query-tiled prefill kernel (above q_len 16). window >= 1 only.
 #include "r4d.h"
 #include "r4d_attn_args.h"
 #include "r4d_common.h"
@@ -33,10 +33,10 @@ extern "C" long r4d_attn_decode_h128_gqa8w_scratch_bytes(const R4DArgs* a) {
 // The int8 cache: K is widened from the paged cache a fragment at a time, so without the one-round
 // raw K loads.
 extern "C" int r4d_attn_decode_h128_gqa8w_i8kv(const R4DArgs* a, hipStream_t s) {
-    return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI8, 0>(a, s);
+    return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI8, 0, 128>(a, s);
 }
 extern "C" int r4d_attn_decode_h128_gqa8w_bf16kv(const R4DArgs* a, hipStream_t s) {
-    return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, B_OPT, 1>(a, s);
+    return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, B_OPT, 1, 128>(a, s);
 }
 
 // ---- prefill ---------------------------------------------------------------------------------

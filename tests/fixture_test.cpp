@@ -292,6 +292,36 @@ TEST(a_weight_is_drawn_from_its_own_identity_and_not_the_case) {
     CHECK(s != kf_weight_seed(other, 0));
 }
 
+/* An int8 cache (RAD_FILL_KV_SCALES) is its codes, then each row's two f16 scales: every scale finite,
+ * positive and normal, and the codes the draw's own. Drawn as plain codes, the scales would be bit
+ * patterns, many of them infinities and NaNs, and attention would compare those. */
+TEST(an_int8_cache_row_ends_in_two_real_scales) {
+    const int64_t hd = 64, row = 2 * hd + 4;
+    KfOperand kv = opd_f32({ 3, 2, 16, row });
+    kv.dtype = RAD_I8;
+    kv.fill = KF_FILL_KV_SCALES;
+    std::vector<KfOperand> opd = { kv };
+    std::vector<uint8_t> b;
+    kf_draw(opd, 0, /*M=*/1, kf_vocab_rows(opd), kf_operand_seed(7, 0), &b);
+    REQUIRE_EQ(b.size(), (size_t)(3 * 2 * 16 * row));
+    int nonzero_codes = 0;
+    for (size_t r = 0; r < b.size() / (size_t)row; ++r) {
+        const uint8_t* p = b.data() + r * (size_t)row;
+        for (int64_t i = 0; i < 2 * hd; ++i) nonzero_codes += p[i] != 0;
+        for (int h = 0; h < 2; ++h) {
+            const uint16_t bits = (uint16_t)(p[2 * hd + 2 * h] | (p[2 * hd + 2 * h + 1] << 8));
+            const int exp = (bits >> 10) & 0x1F;
+            CHECK((bits & 0x8000u) == 0);                      /* positive */
+            CHECK(exp >= 8 && exp <= 11);                       /* [2^-7, 2^-3): normal, finite */
+        }
+    }
+    CHECK(nonzero_codes > 0);
+    /* The same seed draws the same cache: a replay reads what the recording read. */
+    std::vector<uint8_t> again;
+    kf_draw(opd, 0, 1, kf_vocab_rows(opd), kf_operand_seed(7, 0), &again);
+    CHECK(again == b);
+}
+
 /* A weight is drawn at a checkpoint's scale (rms 0.02), not unit variance; at unit variance an fp8
  * quantiser's amax would be orders of magnitude from a real model's. */
 TEST(a_weight_is_drawn_at_the_scale_a_checkpoint_holds) {
@@ -1966,9 +1996,10 @@ std::string one_input_fixture(uint32_t version, uint32_t fill, uint8_t flags) {
 
 }  /* namespace */
 
-/* The sampler laws arrived with version 6. A version-6 file carrying them loads; a version-5 file
- * still loads, but one claiming a law that version did not have is corrupt; an index flag or a
- * version this reader does not know is refused rather than drawn as something else. */
+/* The sampler laws arrived with version 6, the cache-scale law with version 7. A file carrying a
+ * law its version has loads; an older file still loads, but one claiming a law that version did not
+ * have is corrupt; an index flag or a version this reader does not know is refused rather than
+ * drawn as something else. */
 TEST(a_law_newer_than_its_file_or_unknown_to_the_reader_is_refused) {
     Kfixture fx;
     REQUIRE_EQ(fx.load(one_input_fixture(6, KF_FILL_SAMPLE_PARAMS, 0)), RAD_OK);
@@ -1986,6 +2017,12 @@ TEST(a_law_newer_than_its_file_or_unknown_to_the_reader_is_refused) {
     CHECK_EQ(fx.load(one_input_fixture(6, KF_FILL_NORMAL, 1 | 32)), RAD_E_FORMAT);
     CHECK_EQ(fx.load(one_input_fixture(6, KF_FILL_SAMPLE_PARAMS + 1, 0)), RAD_E_FORMAT);
     CHECK_EQ(fx.load(one_input_fixture(KF_VERSION + 1, KF_FILL_NORMAL, 0)), RAD_E_FORMAT);
+
+    /* The cache-scale law is version 7's: a version-6 file naming it is corrupt. */
+    REQUIRE_EQ(fx.load(one_input_fixture(7, KF_FILL_KV_SCALES, 0)), RAD_OK);
+    CHECK_EQ(fx.cases[0].opd[0].fill, (int)KF_FILL_KV_SCALES);
+    CHECK_EQ(fx.load(one_input_fixture(6, KF_FILL_KV_SCALES, 0)), RAD_E_FORMAT);
+    CHECK_EQ(fx.load(one_input_fixture(7, KF_FILL_KV_SCALES + 1, 0)), RAD_E_FORMAT);
 }
 
 /* ================================================================== the fallback shape table */

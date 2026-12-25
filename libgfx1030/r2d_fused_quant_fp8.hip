@@ -1306,6 +1306,9 @@ static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, boo
     if (gp < 0 || qp < 0 || sp < 0 || yp < 0) return R2D_NO(RAD_E_STRIDE);
     const int mode = act_mode(a, 0);                 /* silu: the gated MLP */
     if (mode < 0) return R2D_NO(RAD_E_UNSUPPORTED);
+    if (r2d_getf(a, "gate_cap", 0.0) > 0.0 || r2d_getf(a, "up_cap", 0.0) > 0.0 ||
+        r2d_geti_or(a, "ue8m0", 0) != 0)
+        return R2D_NO(RAD_E_UNSUPPORTED);
     const int e = gated_quant_fp8_launch(r2d_addr(gu), y ? r2d_addr(y) : 0, r2d_addr(q),
                                          r2d_addr(sc), (int)M, (int)K, mode, (int)gp, (int)yp,
                                          (int)qp, (int)sp, stream, rot, q->dtype == RAD_I8, wide,

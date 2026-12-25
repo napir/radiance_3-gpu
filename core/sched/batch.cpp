@@ -139,6 +139,9 @@ void BatchBuilder::carve(Set& s, char* h) {
      * moves a rotary position off the token index. */
     pair(&s.h_rope,  &s.d_rope,  mm_on_ ? 3 * T : 0);
     pair(&s.h_mmrow, &s.d_mmrow, mm_on_ ? T : 0);
+    /* The per-sequence bounds of the staged rows, carved only when an encoder cross-attends over
+     * its items: then the rows are clips, not tokens, and mm_rows says nothing. */
+    pair(&s.h_mmcu, &s.d_mmcu, cross_ ? S + 1 : 0);
     pair(&s.h_vl,    &s.d_vl,    mm_on_ ? T : 0);
     pair(&s.h_bidi,  &s.d_bidi,  bidi_on_ ? 4 * T : 0);
     /* Each row's adapter slot, carved only when the engine serves adapters, so an engine without
@@ -357,6 +360,7 @@ static inline T* on_rank(void* base_r, void* base_0, T* p0) {
 /* ------------------------------------------------------------------ init */
 int BatchBuilder::init(Program& prog, const Config& cfg, const ChunkGeometry& geo,
                        const KVGeom& kvg, const std::vector<RankIO>& ranks) {
+    derives_conv_state_index_ = false;
     prog_ = &prog;
     cfg_ = cfg;
     geo_ = geo;
@@ -491,6 +495,7 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
          * buffer names its group; 0 means the only conv group. With several conv groups and no
          * name, refuse: the wrong depth yields a cursor into history never written. */
         if (std::strcmp(d.name, "conv_state_index") == 0) {
+            derives_conv_state_index_ = true;
             if (b.decl.kv != 0) {
                 if (b.decl.kv >= prog.kv_groups.size() ||
                     prog.kv_groups[b.decl.kv].decl.kind != RAD_KV_CONV) {
@@ -524,6 +529,8 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
 
     mm_on_ = prog.encoder.modalities != 0 || prog.audio_encoder.modalities != 0;
     bidi_on_ = prog.encoder.modalities != 0 && prog.encoder.bidirectional != 0;
+    cross_ = (prog.encoder.modalities != 0 && prog.encoder.cross != 0) ||
+             (prog.audio_encoder.modalities != 0 && prog.audio_encoder.cross != 0);
     bidi_grp_ = -1;
     for (size_t i = 0; bidi_on_ && bidi_grp_ < 0 && i < prog.kv_groups.size(); ++i)
         if (prog.kv_groups[i].decl.kind == RAD_KV_WINDOW && !prog.kv_groups[i].drafter)
@@ -553,14 +560,24 @@ BatchBuilder::MediaBytes BatchBuilder::media_bytes() {
         /* Most segments one pass can hold; a segment is at least one output row. */
         enc_segs_ = std::max<int64_t>(enc_segs_, e->max_patches / (e->merge > 0 ? e->merge : 1) + 1);
     }
+    /* A cross-attending encoder's rows are not tokens: every sequence stages its whole clip, so
+     * the plane holds as many rows as max_seqs clips of them, not one step's tokens. */
+    mm_plane_ = max_tok_;
+    if (cross_) {
+        int64_t rows = 0;
+        for (const RadEncoderDecl* e : { &prog_->encoder, &prog_->audio_encoder })
+            if (e->modalities != 0 && e->cross != 0 && e->merge > 0)
+                rows = std::max(rows, e->max_patches / e->merge);
+        mm_plane_ = std::max<int64_t>(max_tok_, max_seqs_ * rows);
+    }
     MediaBytes m;
     const int64_t planes = 1 + mm_aux_count_;
     if (n_embd_ <= 0 || mm_aux_count_ < 0 || mm_aux_count_ > RAD_ENCODER_MAX_AUX ||
-        max_tok_ > INT64_MAX / n_embd_ / (int64_t)sizeof(uint16_t) / planes) {
+        mm_plane_ > INT64_MAX / n_embd_ / (int64_t)sizeof(uint16_t) / planes) {
         m.mm = -1;
         return m;
     }
-    m.mm = max_tok_ * n_embd_ * (int64_t)sizeof(uint16_t) * planes;
+    m.mm = mm_plane_ * n_embd_ * (int64_t)sizeof(uint16_t) * planes;
     m.pix = enc_pix_elems_ * (int64_t)sizeof(uint16_t);
     m.crd = 4 * enc_patches_ * (int64_t)sizeof(int32_t);
     m.cu  = (enc_segs_ + 1) * (int64_t)sizeof(int32_t);
@@ -690,11 +707,12 @@ int64_t BatchBuilder::stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift
         const auto& encoder = it.kind == mm::Kind::Audio ? prog_->audio_encoder : prog_->encoder;
         if ((int)it.aux_embd.size() != encoder.n_aux) {
             RAD_ERR("step batch: request %llu media item %d has %zu aux planes, encoder expects %d",
-                    (unsigned long long)e.seq, (int)run->item, it.aux_embd.size(), encoder.n_aux);
+                    (unsigned long long)e.seq, (int)run->item, (size_t)it.aux_embd.size(),
+                    (int)encoder.n_aux);
             return RAD_E_STATE;
         }
         for (int tap = 0; tap < mm_aux_count_; ++tap) {
-            auto* target = mm_host_ + ((int64_t)(tap + 1) * max_tok_ + n_rows + added) * n_embd_;
+            auto* target = mm_host_ + ((int64_t)(tap + 1) * mm_plane_ + n_rows + added) * n_embd_;
             if (tap < encoder.n_aux) {
                 const auto& plane = it.aux_embd[(size_t)tap];
                 if (row < 0 || take < 0 || row + take > it.n_rows() ||
@@ -713,6 +731,33 @@ int64_t BatchBuilder::stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift
         for (int64_t q = 0; q < take; ++q) rows[n_rows + added + q] = (int32_t)(k + j + q);
         added += take;
         j += (int32_t)take;
+    }
+    return added;
+}
+/* The whole of one entry's media items, for a cross-attending encoder (RadEncoderDecl::cross):
+ * every row of every item the request holds, from row `n_rows` on, in item order. The clip is not
+ * in the token stream, so no token names its rows -- RadBatch::mm_cu bounds them per sequence and
+ * the model's cross-attention reads all of them at every position. */
+int64_t BatchBuilder::stage_mm_cross(const StepEntry& e, int64_t n_rows) {
+    const mm::PromptMedia& pm = *e.req->media;
+    int64_t added = 0;
+    for (const mm::Placed& pl : pm.items) {
+        const mm::Item* it = pl.item.get();
+        if (!it || !it->encoded) {
+            RAD_ERR("step batch: request %llu reaches a media item that has not been encoded",
+                    (unsigned long long)e.seq);
+            return RAD_E_STATE;
+        }
+        const int64_t rows = it->n_rows();
+        if (rows < 0 || n_rows + added + rows > mm_plane_) {
+            RAD_ERR("step batch: request %llu's clips are %lld rows, past the %lld the staging "
+                    "holds", (unsigned long long)e.seq, (long long)(n_rows + added + rows),
+                    (long long)mm_plane_);
+            return RAD_E_STATE;
+        }
+        std::memcpy(mm_host_ + (n_rows + added) * n_embd_, it->embd.data(),
+                    (size_t)(rows * n_embd_) * sizeof(uint16_t));
+        added += rows;
     }
     return added;
 }
@@ -1138,6 +1183,12 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             pitch = ((reach + bs - 1) / bs + gq - 1) / gq * gq;
             if (need > pitch) pitch = bound_bucket(need, gq);
             if (pitch > s.groups[gi].max_blocks) pitch = s.groups[gi].max_blocks;
+            if (kvgeom_.g[gi].kind == RAD_KV_FULL) {
+                /* No position past max_ctx_ is addressable. Lookahead and bucket rounding must
+                 * not add a block beyond the context's last partial block. */
+                const int64_t context_blocks = (max_ctx_ + bs - 1) / bs;
+                if (pitch > context_blocks) pitch = context_blocks;
+            }
         }
         pitch_[gi] = pitch;
         pay_need += n_seq * pitch * (int64_t)sizeof(int32_t);
@@ -1175,6 +1226,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     int64_t n_out = 0, n_dout = 0;
     int32_t rope_mixed = 0;
     int64_t n_mm = 0;
+    if (s.h_mmcu) s.h_mmcu[0] = 0;
     int64_t n_bidi = 0, vl_rows = 0;
     if (mm_on_ && s.h_vl) std::memset(s.h_vl, 0, (size_t)max_tok_ * sizeof(int32_t));
     bool lora_rows = false;
@@ -1280,10 +1332,18 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
                     }
                     mm_ev_live_ = false;
                 }
-                const int64_t got = stage_mm_rows(e, k, shift, n_mm, s.h_mmrow, s.h_vl, &vl_rows);
+                const int64_t got = cross_ ? stage_mm_cross(e, n_mm)
+                                           : stage_mm_rows(e, k, shift, n_mm, s.h_mmrow, s.h_vl,
+                                                           &vl_rows);
                 if (got < 0) return fail((int)got, e.seq, "media staging failed");
                 n_mm += got;
             }
+            /* EVERY sequence's end bound, not only a sequence that staged media: a cross-enabled
+             * batch mixes clips and plain text, and a sequence with no item has an EMPTY range,
+             * which is `[n_mm, n_mm)` -- writing it only inside the branch above left the text
+             * sequence's endpoint at whatever an earlier batch or an uninitialised slot held, so
+             * its cross-attention reached another sequence's rows. */
+            if (cross_) s.h_mmcu[i + 1] = static_cast<int32_t>(n_mm);
         }
         /* The part of each picture's or video frame's run inside this chunk, read both ways
          * (RadBatch::n_bidi), on a trunk pass: its rows see the keys up to the run's end, or the
@@ -1528,7 +1588,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             return fail(err, 0, "media upload failed");
         };
         const int64_t bytes = n_mm * n_embd_ * (int64_t)sizeof(uint16_t);
-        const int64_t plane_bytes = max_tok_ * n_embd_ * (int64_t)sizeof(uint16_t);
+        const int64_t plane_bytes = mm_plane_ * n_embd_ * (int64_t)sizeof(uint16_t);
         for (size_t r = 0; r < ranks_.size(); ++r) {
             const int st = r == 0 ? rad_memcpy_async(mm_dev_[r], mm_host_, bytes, ranks_[r].stream)
                                   : rad_memset_async(mm_dev_[r], 0, bytes, ranks_[r].stream);
@@ -1608,18 +1668,26 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.rope_pos = mm_on_ ? on_rank(base, b0, s.d_rope) : nullptr;
         B.rope_mixed = rope_mixed;
         B.n_mm_rows = n_mm;
-        B.mm_rows = n_mm ? on_rank(base, b0, s.d_mmrow) : nullptr;
         B.n_bidi = n_bidi;
         B.bidi_used = n_bidi ? on_rank(base, b0, s.d_bidi) : nullptr;
         B.bidi_row  = n_bidi ? s.h_bidi + max_tok_ : nullptr;
         B.bidi_n    = n_bidi ? s.h_bidi + 2 * max_tok_ : nullptr;
         B.bidi_seq  = n_bidi ? s.h_bidi + 3 * max_tok_ : nullptr;
         B.mm_embd = n_mm ? mm_dev_[r] : nullptr;
+        /* A cross-attending encoder's rows are bounded per sequence, not by the tokens they
+         * replace (RadBatch::mm_cu); mm_rows stays null in that mode, for the rows replace none.
+         * The test is `cross_` and not the pointer: carve() hands back a valid address for a
+         * zero-length array, so s.h_mmcu exists for every model and testing it said nothing -- it
+         * published mm_cu to models that carry no clip in the token stream and nulled mm_rows for
+         * all of them. n_mm_rows is the total either way, which is what a cross step needs. */
+        B.mm_cu    = cross_ ? on_rank(base, b0, s.d_mmcu) : nullptr;
+        B.mm_rows  = (n_mm && !cross_) ? on_rank(base, b0, s.d_mmrow) : nullptr;
         B.vl_mask = vl_rows ? on_rank(base, b0, s.d_vl) : nullptr;
         B.n_mm_aux = mm_aux_count_;
         for (int tap = 0; tap < RAD_ENCODER_MAX_AUX; ++tap)
             B.mm_aux[tap] = n_mm && tap < mm_aux_count_
-                ? static_cast<char*>(mm_dev_[r]) + (int64_t)(tap + 1) * max_tok_ * n_embd_ * sizeof(uint16_t)
+                ? static_cast<char*>(mm_dev_[r]) +
+                      (int64_t)(tap + 1) * mm_plane_ * n_embd_ * sizeof(uint16_t)
                 : nullptr;
         /* Null on a step with no adapter row: the core then issues no adapter op, and the step
          * runs the same pass as an engine serving no adapters. */
@@ -1794,6 +1862,18 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
             return nullptr;
         }
     }
+    uint32_t pass_mod = 0;
+    for (const EncoderPart& p : parts) {
+        if (p.item->kind == mm::Kind::Image)      pass_mod |= RAD_MM_IMAGE;
+        else if (p.item->kind == mm::Kind::Video) pass_mod |= RAD_MM_VIDEO;
+        else if (p.item->kind == mm::Kind::Audio) pass_mod |= RAD_MM_AUDIO;
+    }
+    if (pass_mod & ~enc.modalities) {
+        RAD_ERR("encoder pass: item modality 0x%x is not served by encoder (0x%x)",
+                pass_mod, enc.modalities);
+        return nullptr;
+    }
+    const uint32_t enc_mod = pass_mod ? pass_mod : enc.modalities;
     Out& o = out_[out_next_];
     /* An encoder pass runs no sequence's KV. */
     o.has_seqs = false;
@@ -1805,7 +1885,7 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
         B.step = step;
         B.n_kv_groups = (int)o.kv[r].size();
         B.kv = o.kv[r].data();
-        B.enc = (int32_t)enc.modalities;
+        B.enc = (int32_t)enc_mod;
         B.enc_n_patch = n_patch;
         B.enc_pixels = enc_pix_dev_[r];
         B.enc_coord = static_cast<const int32_t*>(enc_coord_dev_[r]);

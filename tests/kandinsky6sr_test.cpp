@@ -175,7 +175,9 @@ TEST(kandinsky6sr_clip_parity) {
                     pixels[size_t(k)] = float((3 * i + 5 * j + 37 * t + 85 * c + (7 * i * j + 13 * t) % 23 * 3) % 256);
     const uint32_t seed[4] = {7, 0, 7, 0x80000000u};
     RadVideoGenBatch video{};
-    video.n_chunks = 1;
+    /* The second of a longer clip's windows, as the restoration driver numbers them. */
+    video.chunk = 1;
+    video.n_chunks = 2;
     video.enc_pixels = pixels.data();
     video.enc_frames = kFrames;
     video.enc_height = video.enc_width = kSide;

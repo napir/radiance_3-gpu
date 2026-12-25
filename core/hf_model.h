@@ -20,7 +20,9 @@ namespace rad {
  * be reported as missing, not looked up on the hub. */
 bool hf_repo_id(const std::string& s);
 
-/* $XDG_CACHE_HOME/radiance/hf, else $HOME/.cache/radiance/hf; empty if neither is set. */
+/* $XDG_CACHE_HOME/radiance/hf, else $HOME/.cache/radiance/hf (falling back to
+ * ${TMPDIR:-/tmp}/radiance/hf when $HOME is not writable, e.g. non-root containers with HOME=/);
+ * empty if neither XDG_CACHE_HOME nor HOME is set. */
 std::string hf_default_download_dir();
 
 /* What to serve from a fetched repo directory: its one top-level .rad, or the directory itself (a

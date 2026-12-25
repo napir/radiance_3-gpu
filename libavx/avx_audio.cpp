@@ -245,10 +245,12 @@ AVX_KERNEL(conv1d) {
     const bool clamp_out = act && !std::strcmp(act, "clamp");
     if (!tanh_out && !clamp_out && act && std::strcmp(act, "none")) return RAD_E_INVAL;
     /* A stride takes one of two forms: causal (bounds in cu_div units, each sequence a multiple of
-     * the stride) or, with `pad`, PyTorch's zero-padded one (bf16, one sequence, cu_div 1). */
-    const bool padded = ep >= 0 && st > 1;
+     * the stride) or, with `pad`, PyTorch's zero-padded one (bf16, one sequence, cu_div 1) at any
+     * stride, a stride of one included -- a symmetric temporal kernel over the mel bins is exactly
+     * that, and libref's ref_conv1d serves it the same way. */
+    const bool padded = ep >= 0;
     if (cin <= 0 || cout <= 0 || k <= 0 || (!causal && st <= 1 && (k & 1) == 0) || dil <= 0 ||
-        causal < 0 || causal > 1 || st < 1 || (ep >= 0 && (st <= 1 || causal || cd != 1)) ||
+        causal < 0 || causal > 1 || st < 1 || (ep >= 0 && (causal || cd != 1)) ||
         (st > 1 && ep < 0 && (!causal || dil * (k - 1) + 1 < st)) || cd < 1)
         return RAD_E_SHAPE;
     const int64_t n_seq = numel(cu) - 1;
@@ -264,7 +266,11 @@ AVX_KERNEL(conv1d) {
     int64_t r0 = x0 / st, r1 = x1 / st;
     if (padded) {
         if (X->dtype != RAD_BF16) return RAD_E_DTYPE;
-        if (n_seq != 1 || x0 != 0 || x1 != rows_of(X, cin)) return RAD_E_SHAPE;
+        /* Any number of segments, as ref and libr4d serve: the row loop below finds each output
+         * row's segment with seq_of and clamps its taps to that segment's bounds. A STRIDE is the
+         * exception, and only a stride -- see ref_conv1d for why one global index cannot serve a
+         * strided pass over several segments. */
+        if (x0 != 0 || x1 != rows_of(X, cin) || (st > 1 && n_seq != 1)) return RAD_E_SHAPE;
         r0 = 0;
         r1 = (x1 + 2 * ep - dil * (k - 1) - 1) / st + 1;
     }
@@ -1577,5 +1583,63 @@ AVX_KERNEL(cu_repeat) {
     if (n <= 0 || numel(len) < 1 || mult <= 0) return RAD_E_SHAPE;
     const int64_t l = at(len, 0);
     for (int64_t j = 0; j < n; ++j) st_int_dt(Y->dtype, Y->data, offlin(Y, j), j * l * mult);
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ fsq_tanh_round */
+/* y = rd(rint(rd(tanh(x)) * scale) / scale), IEEE round-half-to-even (libref's fsq_tanh_round). */
+AVX_KERNEL(fsq_tanh_round) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *Y = &a->t[1];
+    const int64_t n = p_int(a, "n", 0);
+    const float scale = p_f32(a, "scale", 0.0f);
+    if (n <= 0 || !(scale > 0.0f)) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(Y, n);
+    if (rows <= 0 || rows_of(X, n) < rows) return RAD_E_SHAPE;
+    const int64_t xs = laststride(X), ys = laststride(Y);
+    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t xb = rowoff(X, r, n), yb = rowoff(Y, r, n);
+        for (int64_t c = 0; c < n; ++c) {
+            const float t = narrow1(Y->dtype, sc_tanh(ldt(X, xb + c * xs)));
+            const float q = std::nearbyintf(t * scale) / scale;
+            stt(Y, yb + c * ys, q);
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ cfg_zero_euler */
+/* CFG-Zero* flow-matching Euler step per lane (libref's cfg_zero_euler). */
+AVX_KERNEL(cfg_zero_euler) {
+    if (!rad_args_have(a, 5)) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *V = &a->t[1], *CFG = &a->t[2], *DT = &a->t[3], *Y = &a->t[4];
+    const int64_t n = p_int(a, "n", 0);
+    if (n <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(Y, n);
+    if (rows <= 0 || rows_of(X, n) < rows || rows_of(V, n) < 2 * rows ||
+        numel(CFG) < rows || numel(DT) < 1)
+        return RAD_E_SHAPE;
+    const float dtv = ldt(DT, offlin(DT, 0));
+    const int64_t xs = laststride(X), vs = laststride(V), ys = laststride(Y);
+    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t pb = rowoff(V, r, n), nb = rowoff(V, rows + r, n);
+        float dot_pn = 0.0f, dot_nn = 0.0f;
+        for (int64_t c = 0; c < n; ++c) {
+            const float vp = ldt(V, pb + c * vs), vn = ldt(V, nb + c * vs);
+            dot_pn += vp * vn;
+            dot_nn += vn * vn;
+        }
+        const float st = dot_pn / (dot_nn + 1e-8f);
+        const float g = ldt(CFG, offlin(CFG, r));
+        const int64_t xb = rowoff(X, r, n), yb = rowoff(Y, r, n);
+        for (int64_t c = 0; c < n; ++c) {
+            const float vp = ldt(V, pb + c * vs), vn = ldt(V, nb + c * vs);
+            const float ns = vn * st;
+            const float dphi = ns + g * (vp - ns);
+            stt(Y, yb + c * ys, ldt(X, xb + c * xs) - dtv * dphi);
+        }
+    }
     return RAD_OK;
 }

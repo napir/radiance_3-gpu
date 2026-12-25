@@ -2,6 +2,7 @@
 #include "kvstream/plan.h"
 
 #include <algorithm>
+#include <cstring>
 
 namespace rad {
 
@@ -85,6 +86,18 @@ KVStreamOps kvstream_ops(const Program& prog, const KVGroupInfo* group) {
                 if (b.dom[d]) return true;
         return false;
     };
+    /* The FP8-DS row is an opaque U8 container, so its dtype alone cannot identify it. Accept it
+     * only when the architecture's stated quantized dimensions and the group's actual row bytes
+     * agree: [K | V] at head_dim D plus four f32 scale bytes per 128 quantization group. */
+    const auto fp8_ds_row_matches = [](const KVGroupInfo* group, int64_t d,
+                                       int64_t layer_bytes) {
+        if (!group || group->decl.dtype != RAD_U8 || group->decl.n_head_kv != 1 ||
+            d <= 0 || d % 128 != 0 || layer_bytes <= 0)
+            return false;
+        const int64_t groups = 2 * (d / 128);
+        const int64_t expected = 2 * d + 4 * groups;
+        return expected > 0 && layer_bytes == expected;
+    };
     /* The group's per-layer block pitch, which kv_resolve states as `block_bytes`. */
     const int64_t n_bound = group && !group->layers.empty() ? (int64_t)group->layers.size() : 1;
     const int64_t layer_bytes =
@@ -116,7 +129,16 @@ KVStreamOps kvstream_ops(const Program& prog, const KVGroupInfo* group) {
                 ops.slots = (int64_t)decl_slots;
             ops.resolve = true;
         } else if (op.op == "kv_store_streamed") {
-            ops.store = true;
+            long long d = 0;
+            const char* kvdt = op.base.get_s("kv_dtype");
+            const bool is_fp8_ds = kvdt && !std::strcmp(kvdt, "fp8_ds");
+            if (is_fp8_ds &&
+                (!op.base.get_i("head_dim", &d) || !fp8_ds_row_matches(group, d, layer_bytes)))
+                continue;
+            if (!ops.store) {
+                ops.store = true;
+                ops.fp8_ds = is_fp8_ds;
+            }
         } else {
             ops.folded = true;
         }

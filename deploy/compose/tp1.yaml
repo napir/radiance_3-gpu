@@ -45,10 +45,12 @@ services:
     # Docker's default seccomp profile refuses io_uring (used for the n-gram table's reads from the
     # model file) and the NUMA binding calls (mbind, set_mempolicy) the ROCm runtime makes for
     # host memory. seccomp-radiance.json beside this file is Docker's default plus exactly those
-    # calls; point RADIANCE_SECCOMP at it (absolute host path) to run confined, and audit your
-    # own card stack before you do -- unset, the service runs unconfined.
+    # calls; override RADIANCE_SECCOMP if your card stack needs a custom profile.
+    cap_drop:
+      - ALL
     security_opt:
-      - seccomp=${RADIANCE_SECCOMP:-unconfined}
+      - no-new-privileges:true
+      - seccomp=${RADIANCE_SECCOMP:-./seccomp-radiance.json}
     ulimits:
       memlock: -1
     volumes:

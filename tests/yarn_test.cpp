@@ -351,3 +351,34 @@ TEST(the_rotary_identity_tells_every_resolved_rotary_apart) {
 }
 
 RAD_TEST_MAIN()
+
+/* rope_type llama3 (Llama 3.1-3.3) is read only for a plugin that passes llama3_ok, one that
+ * declares every rotary through decl_rotary; the rest keep refusing it by name. Transformers'
+ * defaults fill what the config leaves out, and another type read later clears it. */
+TEST(llama3_rotary_scaling_is_read_only_where_the_plugin_serves_it) {
+    const char* keys[] = {"rope_scaling.rope_type", "rope_scaling.factor",
+                          "rope_scaling.low_freq_factor", "rope_scaling.high_freq_factor",
+                          "rope_scaling.original_max_position_embeddings"};
+    const char* vals[] = {"llama3", "32", "1", "4", "8192"};
+    RadModelMeta m{}; m.n_kv = 5; m.kv_key = keys; m.kv_val = vals;
+    Geom g{}; g.theta = 5e5f; g.rope_scale = 7.0f;
+    CHECK_EQ(yarn_from(g, &m, "", 64), RAD_E_UNSUPPORTED);
+    CHECK_EQ(g.llama3.factor, 0.0f); CHECK_EQ(g.rope_scale, 7.0f);
+    CHECK_OK(yarn_from(g, &m, "", 64, true));
+    CHECK_EQ(g.llama3.factor, 32.0f); CHECK_EQ(g.llama3.low, 1.0f);
+    CHECK_EQ(g.llama3.high, 4.0f); CHECK_EQ(g.llama3.orig, 8192.0f);
+    CHECK_EQ(g.yarn.factor, 0.0f); CHECK_EQ(g.rope_scale, 1.0f);
+    /* The frequency of the slowest pair of a 64-wide head at theta 5e5 is divided by the factor,
+     * the fastest kept, as transformers' _compute_llama3_parameters computes them. */
+    const float slow = std::pow(5e5f, -62.0f / 64.0f), fast = 1.0f;
+    CHECK_NEAR(g.llama3.frequency(slow), slow / 32.0f, 1e-12);
+    CHECK_EQ(g.llama3.frequency(fast), fast);
+    m.n_kv = 1;   /* transformers' defaults: factor 8, low 1, high 4, 8192 */
+    CHECK_OK(yarn_from(g, &m, "", 64, true));
+    CHECK_EQ(g.llama3.factor, 8.0f); CHECK_EQ(g.llama3.orig, 8192.0f);
+    m.n_kv = 4; vals[2] = "4";    /* low == high: no blend range */
+    CHECK_EQ(yarn_from(g, &m, "", 64, true), RAD_E_INVAL);
+    vals[2] = "1"; vals[0] = "linear"; vals[1] = "2";
+    CHECK_OK(yarn_from(g, &m, "", 64, true));
+    CHECK_EQ(g.llama3.factor, 0.0f); CHECK_EQ(g.rope_scale, 2.0f);
+}

@@ -138,6 +138,8 @@ struct Dflash2 {
          * drafter's declared depth and the verify are this wide. */
         int64_t tree_nodes = 0;
         int64_t window   = 0;     /* sliding attention width, 0 for none */
+        uint32_t full_mask    = 0; /* bit l set: layer l uses kv_full (window 0) */
+        uint32_t no_rope_mask = 0; /* bit l set: layer l skips q/k rotary */
         int     causal   = 0;
         /* The target's embedding scale, applied to the query block as the drafter was trained
          * (dflash_config.input_embedding_scale): 1 for Qwen, sqrt(hidden) in bf16 for Gemma. */
@@ -183,6 +185,10 @@ struct Dflash2 {
         /* A trellis drafter's FFN width splits on whole `ff_align` runs between ranks
          * (aligned_shard_span), so a run never crosses a rank's row slice. 0: even share. */
         int64_t ff_align  = 0;
+        /* Uneven block-aligned FFN slice [ff_lo, ff_hi) in model units when a rotated int8
+         * drafter's even TP share cuts `act_g8` (0 when even or replicated). */
+        int64_t ff_lo     = 0;
+        int64_t ff_hi     = 0;
         /* LiLiCorr's backbone (the LILICORR section above): sinks, and the head left to the
          * plugin. sel_rank and sel_topk are then unused. */
         int     lili = 0;
@@ -293,7 +299,8 @@ struct Dflash2 {
     rad_weight w_fcp[MAX_LAYERS] = {}, w_fcb[MAX_LAYERS] = {};
 
     /* context-pass ops */
-    rad_op op_cfc = 0, op_cnorm = 0, op_cnorm_q = 0, op_crope = 0, op_cstore = 0;
+    rad_kvgroup kv_full = 0;
+    rad_op op_cfc = 0, op_cnorm = 0, op_cnorm_q = 0, op_crope = 0, op_cstore = 0, op_cstore_full = 0;
     rad_op op_cgath = 0;   /* the split fc's all-gather */
     rad_op op_ck[MAX_LAYERS] = {}, op_cv[MAX_LAYERS] = {}, op_cknorm[MAX_LAYERS] = {};
     /* Plain rotated int8 (i8a8h, group 128) projections in one K-parallel launch at M <= 16. */
@@ -329,7 +336,7 @@ struct Dflash2 {
     rad_op op_aconv_lo[MAX_LAYERS] = {}, op_fconv_lo[MAX_LAYERS] = {}, op_sel_lo = 0;
     int64_t block_lo = 0;
     int64_t sel_lo_nodes = 0;   /* a tree's nodes at the short block (op_sel_lo) */
-    rad_op op_qrope = 0, op_krope = 0, op_store = 0, op_attn = 0;
+    rad_op op_qrope = 0, op_krope = 0, op_store = 0, op_store_full = 0, op_attn = 0, op_attn_full = 0;
     /* LiLiCorr: the attention with each layer's sinks, a weight, so one op a layer. */
     rad_weight w_sink[MAX_LAYERS] = {};
     rad_op     op_attn_sink[MAX_LAYERS] = {};
@@ -469,17 +476,26 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         const int64_t K   = cfg.n_taps * g.n_embd;
         const char*   fwn = nm.f("dflash.fc.weight");
         if (!cfg.fc_mapped) RAD_ARCH_TRY(map_linear(b, fwn, { nm.ckpt("%s.fc.weight", ck) }));
-        /* Split only block fp8 (an MXFP4 GEMM's K split is its own), into equal shares of whole
-         * 16-byte words (the gather's unit). */
+        /* Split block fp8 (via declare_slice) or rotated int8 / IQR (via RAD_SHARD_ROW when share
+         * is a multiple of 128 and, for a trellis weight, a whole number of trellis runs so a
+         * shard never cuts through a run). MXFP4 keeps fc whole because its K split is internal. */
         RadEncoding  fe{};
         const RadEncPlane* fsc = nullptr;
-        const bool fp8 = weight_enc(b, fwn, &fe) && rad_enc_is(&fe, "affine") && fe.n_planes == 2 &&
+        const bool have_fe = weight_enc(b, fwn, &fe);
+        const bool fp8 = have_fe && rad_enc_is(&fe, "affine") && fe.n_planes == 2 &&
                          !fe.transform[0] && fe.plane[0].dtype == RAD_F8E4M3 &&
                          (fsc = rad_enc_plane(&fe, "scale")) && fsc->block[0] == RAD_SCALE_GROUP &&
                          fsc->block[1] == RAD_SCALE_GROUP;
-        const int64_t share = (g.world > 1 && g.n_embd % RAD_SCALE_GROUP == 0 &&
+        const bool have_ag = g.world > 1 && rad_op_declared(b, "all_gather");
+        const int64_t share = (have_ag && g.n_embd % RAD_SCALE_GROUP == 0 &&
                                g.n_embd % g.world == 0 && (g.n_embd / g.world) % 8 == 0)
                                   ? g.n_embd / g.world : 0;
+        const W8hForm fform = have_fe ? linear_w8h_form(fe) : W8hForm::None;
+        const RadEncPlane* ftp = fform == W8hForm::Trellis ? rad_enc_plane(&fe, "trellis") : nullptr;
+        const bool trellis_ok = fform != W8hForm::Trellis ||
+                                (ftp && ftp->block[0] > 0 && (share % ftp->block[0]) == 0);
+        const bool i8h_shard = cfg.act_i8 && fform != W8hForm::None &&
+                               share > 0 && (share % RAD_SCALE_GROUP) == 0 && trellis_ok;
         if (fp8 && share > 0) {
             const int64_t B  = RAD_SCALE_GROUP;
             const int64_t lo = share * g.rank / B * B;
@@ -489,6 +505,15 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
             fc_off   = share * g.rank - lo;
             RAD_ARCH_TRY(w_fc.declare_slice(b, nm, nm.f("dflash.fc"), fwn, lo, hi, K,
                                             RAD_ACCESS_PER_TOKEN, grp_model()));
+            if (!w.cpart)
+                w.cpart = decl_b(b, nm.f("df_cpart"), g.act_dtype, { g.max_tok, fc_rows });
+        } else if (i8h_shard) {
+            fc_share = share;
+            fc_rows  = share;
+            fc_off   = 0;
+            RAD_ARCH_TRY(w_fc.declare(b, nm, nm.f("dflash.fc"), share, K, RAD_ACCESS_PER_TOKEN,
+                                      RAD_SHARD_ROW, grp_model(), { nm.ckpt("%s.fc.weight", ck) },
+                                      {}, true));
             if (!w.cpart)
                 w.cpart = decl_b(b, nm.f("df_cpart"), g.act_dtype, { g.max_tok, fc_rows });
         } else {
@@ -598,6 +623,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                      { nm.ckpt("%s.layers.%d.mlp.gate_proj.weight", ck, i),
                                        nm.ckpt("%s.layers.%d.mlp.up_proj.weight", ck, i) },
                                      { g.n_ff, g.n_ff }));
+        if (cfg.ff_hi > 0) RAD_ARCH_TRY(w_gu[i].span(b, cfg.ff_lo, cfg.ff_hi));
         RAD_ARCH_TRY(w_dn[i].declare(b, nm, nm.f("dflash.blk.%d.ffn_down", i), g.n_embd, g.n_ff,
                                      RAD_ACCESS_PER_TOKEN, scol, grp_layer(first_layer + i),
                                      { nm.ckpt("%s.layers.%d.mlp.down_proj.weight", ck, i) }));
@@ -607,6 +633,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
             const int64_t tot[2] = { g.n_ff_all, g.n_ff_all };
             RAD_ARCH_TRY(w_gu[i].span_parts(b, lo, hi, tot, 2));
             RAD_ARCH_TRY(w_dn[i].span_col(b, ff_lo, ff_hi));
+        } else if (cfg.ff_hi > 0) {
+            RAD_ARCH_TRY(w_dn[i].col_span(b, cfg.ff_lo, cfg.ff_hi));
         }
         w_acp[i]   = decl_w(b, nm.f("dflash.blk.%d.attn_conv_proj.weight", i), RAD_BF16,
                             {CD, g.n_embd}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
@@ -639,10 +667,15 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
      * rad_kv_block_size(); before this declaration it returns zero. */
     if (!cfg.lili) {
         op_attn = dflash_decl_attn_paged(b, g, cfg.block, cfg.causal, cfg.window, w.q, w.attn);
+        if (kv_full) {
+            op_attn_full = dflash_decl_attn_paged(b, g, cfg.block, cfg.causal, 0, w.q, w.attn);
+            if (!op_attn_full) return RAD_E_INVAL;
+        }
     } else {
         for (int64_t l = 0; l < g.n_layer; ++l) {
             const int i = (int)l;
-            op_attn_sink[i] = dflash_decl_attn_paged(b, g, cfg.block, cfg.causal, cfg.window,
+            const int64_t lwin = (kv_full && ((cfg.full_mask >> i) & 1u)) ? 0 : cfg.window;
+            op_attn_sink[i] = dflash_decl_attn_paged(b, g, cfg.block, cfg.causal, lwin,
                                                      w.q, w.attn, w_sink[i]);
             if (!op_attn_sink[i]) return RAD_E_INVAL;
         }
@@ -718,7 +751,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                           rad_op_declared(b, "gemm_nt_q_multi");
     auto is_plain_i8h = [&](const char* wn) -> bool {
         RadEncoding enc{};
-        return weight_enc(b, wn, &enc) && lora_plain_view_enc(enc);
+        return weight_enc(b, wn, &enc) && rotated_plain_i8_enc(enc);
     };
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
@@ -746,6 +779,10 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     }
     op_crope  = dflash_decl_rope(b, g, crows, g.n_head_kv, w.ck);
     op_cstore = dflash_decl_kv_store(b, g, kv, crows, g.n_head_kv, w.ck, w.cv);
+    if (kv_full) {
+        op_cstore_full = dflash_decl_kv_store(b, g, kv_full, crows, g.n_head_kv, w.ck, w.cv);
+        if (!op_cstore_full) return RAD_E_INVAL;
+    }
 
     /* ---------------------------------------------------------------- the query pass */
     op_embed = dflash_decl_embed(b, g, qrows, cfg.escale, g.dtype, w_tok, w.x);
@@ -870,6 +907,10 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     op_qrope = dflash_decl_rope(b, g, qrows, g.n_head, w.q);
     op_krope = dflash_decl_rope(b, g, qrows, g.n_head_kv, w.k);
     op_store = dflash_decl_kv_store(b, g, kv, qrows, g.n_head_kv, w.k, w.v);
+    if (kv_full) {
+        op_store_full = dflash_decl_kv_store(b, g, kv_full, qrows, g.n_head_kv, w.k, w.v);
+        if (!op_store_full) return RAD_E_INVAL;
+    }
     /* The query pass's q/k norms, rotaries and store as one launch a layer where a library
      * serves it: qkv_norm_rope_kv_store with v_norm 0 (v stored as it is), byte-identical to the
      * two rmsnorms, the two ropes and kv_store (docs/OPS.md), which stay declared beside it for
@@ -883,11 +924,14 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         const bool fold_shape = (g.head_dim == 128 ||
                                  (g.head_dim >= 256 && g.head_dim <= 512 && g.head_dim % 256 == 0)) &&
                                 !std::strcmp(g.dtype, "bf16") && kv_ok;
-        if (fold_shape && g.yarn.factor == 0.0f &&
+        if (fold_shape && g.yarn.factor == 0.0f && g.llama3.factor == 0.0f &&
             rad_op_declared(b, "qkv_norm_rope_kv_store")) {
-            const int64_t bsz = rad_kv_block_size(b, kv);
+            bool any_qkr = false;
             for (int64_t l = 0; l < g.n_layer; ++l) {
                 const int i = (int)l;
+                if ((cfg.no_rope_mask >> i) & 1u) continue;
+                const bool is_full = kv_full && ((cfg.full_mask >> i) & 1u);
+                const int64_t bsz = rad_kv_block_size(b, is_full ? kv_full : kv);
                 op_qkr[i] = RAD_OP_OPT(b, "qkv_norm_rope_kv_store",
                                RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("head_dim", g.head_dim),
                                           RAD_INT("n_head", g.n_head),
@@ -900,14 +944,19 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                RAD_WEIGHTS(w_qn[i], w_kn[i]));
                 if (!op_qkr[i] || !rad_op_resolved(b, op_qkr[i])) {
                     for (int j = 0; j <= i; ++j) op_qkr[j] = 0;
+                    any_qkr = false;
                     break;
                 }
                 op_qkr[i] = rw(b, op_qkr[i], {w.q, w.k, w.v}, {w.q, w.k, w.v});
+                any_qkr = true;
             }
             /* The context pass's keys the same way: no q (n_head 0, `q` passed as k's buffer and
              * `q_w` as k's norm, neither read), the context rows' slots. */
-            for (int64_t l = 0; op_qkr[0] && l < g.n_layer; ++l) {
+            for (int64_t l = 0; any_qkr && l < g.n_layer; ++l) {
                 const int i = (int)l;
+                if ((cfg.no_rope_mask >> i) & 1u) continue;
+                const bool is_full = kv_full && ((cfg.full_mask >> i) & 1u);
+                const int64_t bsz = rad_kv_block_size(b, is_full ? kv_full : kv);
                 op_cqkr[i] = RAD_OP_OPT(b, "qkv_norm_rope_kv_store",
                                 RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("head_dim", g.head_dim),
                                            RAD_INT("n_head", 0), RAD_INT("n_head_kv", g.n_head_kv),
@@ -1155,7 +1204,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     if (cfg.scap > 0.0 && !cfg.cap_after) {
         op_dcap = rw(b, RAD_OP(b, "logit_softcap",
                         RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("n", head_rows(g)),
-                                   RAD_F64("cap", cfg.scap), RAD_STR("dtype", g.dtype)),
+                                   RAD_F64("cap", cfg.scap), RAD_STR("dtype", dlt)),
                         RAD_NOWEIGHTS),
                     {w.dlog}, {w.dlog});
         if (!op_dcap) return RAD_E_INVAL;
@@ -1272,6 +1321,8 @@ inline void Dflash2::context(RadCtx* c, const RadBatch* batch) const {
     if (T <= 0) return;
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
+    const RadKVGroupBatch* kvb_full = kv_full ? kv_batch(batch, kv_full) : nullptr;
+    const int32_t* slot_full = kvb_full ? kvb_full->slot_mapping : nullptr;
 
     /* As wide as the prefill chunk, one launch per op (the fp8a8 pair covers every M). */
     RAD_ISSUE_N(c, op_qsrc, T, brows(w.src, T), brows(w.srcq, T), brows(w.srcs, T));
@@ -1308,17 +1359,22 @@ inline void Dflash2::context(RadCtx* c, const RadBatch* batch) const {
             RAD_ISSUE_N(c, op_cv[i], T, brows(w.cq, T), brows(w.cs, T),
                         RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.cv, T), RAD_NONE, w_v[i].bref());
         }
+        const bool is_full = kv_full && ((cfg.full_mask >> i) & 1u);
+        const bool no_rope = ((cfg.no_rope_mask >> i) & 1u) != 0;
+        const rad_kvgroup lkv = is_full ? kv_full : kv;
+        const int32_t* lslot = is_full ? slot_full : slot;
         if (op_cqkr[i]) {
             RAD_ISSUE_N(c, op_cqkr[i], T, brows(w.ck, T), brows(w.ck, T), brows(w.cv, T),
                         praw(batch->positions, RAD_I32, T), RAD_W(w_kn[i]), RAD_W(w_kn[i]),
-                        praw(slot, RAD_I32, T), kv_cache(kv, first_layer + i));
+                        praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
             continue;
         }
         RAD_ISSUE_N(c, op_cknorm[i], T * g.n_head_kv,
                     brows(w.ck, T), RAD_W(w_kn[i]), brows(w.ck, T));
-        RAD_ISSUE_N(c, op_crope, T, brows(w.ck, T), praw(batch->positions, RAD_I32, T));
-        RAD_ISSUE_N(c, op_cstore, T, brows(w.ck, T), brows(w.cv, T),
-                    praw(slot, RAD_I32, T), kv_cache(kv, first_layer + i));
+        if (!no_rope)
+            RAD_ISSUE_N(c, op_crope, T, brows(w.ck, T), praw(batch->positions, RAD_I32, T));
+        RAD_ISSUE_N(c, is_full ? op_cstore_full : op_cstore, T, brows(w.ck, T), brows(w.cv, T),
+                    praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
     }
 }
 
@@ -1331,6 +1387,10 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
     const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
     const int32_t* table = kvb ? kvb->block_table  : nullptr;
     const int32_t* used  = kvb ? kvb->seqused      : nullptr;
+    const RadKVGroupBatch* kvb_full = kv_full ? kv_batch(batch, kv_full) : nullptr;
+    const int32_t* slot_full  = kvb_full ? kvb_full->slot_mapping : nullptr;
+    const int32_t* table_full = kvb_full ? kvb_full->block_table  : nullptr;
+    const int32_t* used_full  = kvb_full ? kvb_full->seqused      : nullptr;
 
     const int64_t NG = cfg.ng(g.n_embd);
     const int64_t half = cfg.taps * NG;      /* prepare's coefficients, then finish's */
@@ -1409,32 +1469,41 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
                         RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.v, T), RAD_NONE, w_v[i].bref());
         }
         prefetch_beside(c, op_pfo[i], pfo_w[i], T);
+        const bool is_full = kv_full && ((cfg.full_mask >> i) & 1u);
+        const bool no_rope = ((cfg.no_rope_mask >> i) & 1u) != 0;
+        const rad_kvgroup lkv = is_full ? kv_full : kv;
+        const RadKVGroupBatch* lkvb = is_full ? kvb_full : kvb;
+        const int32_t* lslot  = is_full ? slot_full  : slot;
+        const int32_t* ltable = is_full ? table_full : table;
+        const int32_t* lused  = is_full ? used_full  : used;
         if (op_qkr[i]) {
             RAD_ISSUE_N(c, op_qkr[i], T, brows(w.q, T), brows(w.k, T), brows(w.v, T),
                         praw(batch->positions, RAD_I32, T), RAD_W(w_qn[i]), RAD_W(w_kn[i]),
-                        praw(slot, RAD_I32, T), kv_cache(kv, first_layer + i));
+                        praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
         } else {
             RAD_ISSUE_N(c, op_qn[i], T * g.n_head, brows(w.q, T), RAD_W(w_qn[i]), brows(w.q, T));
             RAD_ISSUE_N(c, op_kn[i], T * g.n_head_kv,
                         brows(w.k, T), RAD_W(w_kn[i]), brows(w.k, T));
-            RAD_ISSUE_N(c, op_qrope, T, brows(w.q, T), praw(batch->positions, RAD_I32, T));
-            RAD_ISSUE_N(c, op_krope, T, brows(w.k, T), praw(batch->positions, RAD_I32, T));
-            RAD_ISSUE_N(c, op_store, T, brows(w.k, T), brows(w.v, T),
-                        praw(slot, RAD_I32, T), kv_cache(kv, first_layer + i));
+            if (!no_rope) {
+                RAD_ISSUE_N(c, op_qrope, T, brows(w.q, T), praw(batch->positions, RAD_I32, T));
+                RAD_ISSUE_N(c, op_krope, T, brows(w.k, T), praw(batch->positions, RAD_I32, T));
+            }
+            RAD_ISSUE_N(c, is_full ? op_store_full : op_store, T, brows(w.k, T), brows(w.v, T),
+                        praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
         }
         if (cfg.lili)
             RAD_ISSUE_N(c, op_attn_sink[i], batch->max_q_len,
-                        brows(w.q, T), kv_cache(kv, first_layer + i),
-                        praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
-                        praw(used, RAD_I32, batch->n_seq),
+                        brows(w.q, T), kv_cache(lkv, first_layer + i),
+                        praw2(ltable, RAD_I32, batch->n_seq, lkvb ? lkvb->block_table_pitch : 0),
+                        praw(lused, RAD_I32, batch->n_seq),
                         RAD_NONE, RAD_NONE,
                         praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                         RAD_W(w_sink[i]), brows(w.attn, T));
         else
-            RAD_ISSUE_N(c, op_attn, batch->max_q_len,
-                        brows(w.q, T), kv_cache(kv, first_layer + i),
-                        praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
-                        praw(used, RAD_I32, batch->n_seq),
+            RAD_ISSUE_N(c, is_full ? op_attn_full : op_attn, batch->max_q_len,
+                        brows(w.q, T), kv_cache(lkv, first_layer + i),
+                        praw2(ltable, RAD_I32, batch->n_seq, lkvb ? lkvb->block_table_pitch : 0),
+                        praw(lused, RAD_I32, batch->n_seq),
                         RAD_NONE, RAD_NONE,
                         praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                         brows(w.attn, T));
@@ -1560,6 +1629,7 @@ struct Dflash2MetaOpts {
     rad_weight  head_w       = 0;        /* non-zero enables logit_rerank probe on output.weight */
     bool        rerank_bf16  = false;    /* also allow RAD_BF16 output.weight for logit_rerank */
     bool        kv_repl_ok   = false;
+    bool        allow_mixed_kv = false;
     bool        repl_layers  = false;    /* replicate drafter layers + KV across TP ranks */
     bool        check_embd   = false;    /* verify draft.hidden_size == target.n_embd */
     bool        speculators  = false;    /* vLLM speculators key layout (draft.* before draft.dflash_config.*) */
@@ -1597,6 +1667,11 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
             return RAD_E_UNSUPPORTED;
         }
         dg.n_ff = hi - lo;
+    }
+    if (dg.n_layer <= 0 || dg.n_layer > Dflash2::MAX_LAYERS) {
+        fprintf(stderr, "%s: DFlash2 has %lld layers; this block carries 1..%d\n",
+                o.log_prefix, (long long)dg.n_layer, Dflash2::MAX_LAYERS);
+        return RAD_E_UNSUPPORTED;
     }
 
     const char* lp = o.speculators ? drafter_layer_prefix(meta) : "draft.";
@@ -1649,32 +1724,80 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
         return RAD_E_INVAL;
     }
 
-    if (o.speculators) {
+    uint32_t slide_mask = 0;
+    {
         std::snprintf(key, sizeof key, "%slayer_types", lp);
+        const char* lt = rad_meta_gets(meta, key, rad_meta_gets(meta, "draft.layer_types", nullptr));
         std::vector<int> sliding;
-        if (const char* lt = rad_meta_gets(meta, key, nullptr))
+        if (lt && *lt)
             RAD_ARCH_TRY(parse_layer_kinds(o.tag, lt, {"sliding_attention"},
                                            "full_attention", &sliding));
         const bool any_full = std::find(sliding.begin(), sliding.end(), 0) != sliding.end();
         const bool any_slide = std::find(sliding.begin(), sliding.end(), 1) != sliding.end();
-        if (any_full && any_slide) {
+        if (any_full && any_slide && !o.allow_mixed_kv) {
             fprintf(stderr, "%s: the DFlash2 drafter mixes sliding and full layers; the block "
                             "takes one attention width for all of them\n", o.log_prefix);
             return RAD_E_UNSUPPORTED;
         }
-        std::snprintf(key, sizeof key, "%ssliding_window", lp);
-        const long long win = rad_meta_geti(meta, key, 0);
-        std::snprintf(key, sizeof key, "%suse_sliding_window", lp);
-        if (any_slide || rad_meta_geti(meta, key, 0))
-            dc.window = dflash2_meta_geti(meta, "swa_window_size", win, true);
-        const long long nc = rad_meta_geti(meta, "draft.sliding_window_non_causal", -1);
-        dc.causal = nc >= 0 ? (nc ? 0 : 1) : (rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0);
-    } else {
-        dc.causal = rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0;
-        if (rad_meta_geti(meta, "draft.use_sliding_window", 0) ||
-            rad_meta_geti(meta, "draft.dflash_config.use_swa", 0))
-            dc.window = rad_meta_geti(meta, "draft.dflash_config.swa_window_size",
-                                      rad_meta_geti(meta, "draft.sliding_window", 0));
+        if (any_full && any_slide && (int64_t)sliding.size() != dg.n_layer) {
+            fprintf(stderr, "%s: the DFlash2 drafter layer_types length (%zu) != num_hidden_layers (%lld)\n",
+                    o.log_prefix, sliding.size(), (long long)dg.n_layer);
+            return RAD_E_INVAL;
+        }
+        if (any_full && any_slide) {
+            for (int64_t l = 0; l < dg.n_layer; ++l) {
+                if (sliding[(size_t)l] == 0) dc.full_mask |= (1u << l);
+                else slide_mask |= (1u << l);
+            }
+        }
+        if (o.speculators) {
+            std::snprintf(key, sizeof key, "%ssliding_window", lp);
+            const long long win = rad_meta_geti(meta, key, 0);
+            std::snprintf(key, sizeof key, "%suse_sliding_window", lp);
+            if (any_slide || rad_meta_geti(meta, key, 0))
+                dc.window = dflash2_meta_geti(meta, "swa_window_size", win, true);
+            const long long nc = rad_meta_geti(meta, "draft.sliding_window_non_causal", -1);
+            dc.causal = nc >= 0 ? (nc ? 0 : 1) : (rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0);
+        } else {
+            dc.causal = rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0;
+            if (any_slide || rad_meta_geti(meta, "draft.use_sliding_window", 0) ||
+                rad_meta_geti(meta, "draft.dflash_config.use_swa", 0))
+                dc.window = rad_meta_geti(meta, "draft.dflash_config.swa_window_size",
+                                          rad_meta_geti(meta, "draft.sliding_window", 0));
+        }
+        if (any_full && !any_slide) dc.window = 0;
+        if (any_slide && dc.window <= 0) {
+            fprintf(stderr, "%s: DFlash2 drafter has sliding layers with window %lld\n",
+                    o.log_prefix, (long long)dc.window);
+            return RAD_E_INVAL;
+        }
+        std::snprintf(key, sizeof key, "%sno_rope_layers", lp);
+        const char* nr = rad_meta_gets(meta, key, rad_meta_gets(meta, "draft.no_rope_layers", nullptr));
+        if (nr && *nr) {
+            bool bad = false;
+            for_each_token(nr, [&](const char* tok, size_t len) {
+                char buf[32];
+                if (len == 0 || len >= sizeof buf) {
+                    fprintf(stderr, "%s: DFlash2 no_rope_layers has invalid token '%.*s'\n",
+                            o.log_prefix, (int)len, tok);
+                    bad = true;
+                    return false;
+                }
+                std::memcpy(buf, tok, len);
+                buf[len] = 0;
+                char* end = nullptr;
+                const long idx = std::strtol(buf, &end, 10);
+                if (end == buf || *end != 0 || idx < 0 || idx >= dg.n_layer || idx >= 32) {
+                    fprintf(stderr, "%s: DFlash2 no_rope_layers token '%s' is out of range for %lld layers\n",
+                            o.log_prefix, buf, (long long)dg.n_layer);
+                    bad = true;
+                    return false;
+                }
+                dc.no_rope_mask |= (1u << idx);
+                return true;
+            });
+            if (bad) return RAD_E_INVAL;
+        }
     }
 
     if (dc.block < 2 || (dc.block & (dc.block - 1))) {
@@ -1704,8 +1827,19 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
         dc.scap = scap;
     }
 
-    RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, o.base_layer, kv_out));
-    if (dc.repl_layers) RAD_ARCH_TRY(rad_kv_group_replicated(b, *kv_out));
+    if (dc.full_mask) {
+        RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, o.base_layer, kv_out,
+                                      slide_mask, "kv_draft"));
+        RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, 0, o.base_layer, &df->kv_full,
+                                      dc.full_mask, "kv_draft_full"));
+        if (dc.repl_layers) {
+            RAD_ARCH_TRY(rad_kv_group_replicated(b, *kv_out));
+            RAD_ARCH_TRY(rad_kv_group_replicated(b, df->kv_full));
+        }
+    } else {
+        RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, o.base_layer, kv_out));
+        if (dc.repl_layers) RAD_ARCH_TRY(rad_kv_group_replicated(b, *kv_out));
+    }
 
     const int64_t qd  = dg.n_head * dg.head_dim;
     const int64_t kvd = dg.n_head_kv * dg.head_dim;
@@ -1727,14 +1861,23 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     dw.k       = decl_b(b, nm.f("df_k"),       dg.act_dtype, {qr, kvd});
     dw.v       = decl_b(b, nm.f("df_v"),       dg.act_dtype, {qr, kvd});
     dw.attn    = decl_b(b, nm.f("df_attn"),    dg.act_dtype, {qr, qd});
-    dw.gate_up = decl_b(b, nm.f("df_gate_up"), dg.act_dtype, {qr, 2 * dg.n_ff});
-    dw.ffn     = decl_b(b, nm.f("df_ffn"),     dg.act_dtype, {qr, dg.n_ff});
     if (o.probe_i8) {
         RAD_ARCH_TRY(Dflash2::probe_i8(b, nm, "draft", &dc.act_i8, &dc.act_g8));
         dc.fc_mapped = true;
     }
     const uint32_t dqt = dc.act_i8 ? RAD_I8 : RAD_F8E4M3;
     const int64_t  dqg = dc.act_i8 ? dc.act_g8 : (int64_t)RAD_SCALE_GROUP;
+    if (dc.act_i8 && !dc.repl_layers && dg.world > 1 && dg.n_ff_all % dqg == 0 &&
+        dg.n_ff % dqg != 0 && dg.n_ff_all >= (int64_t)dg.world * dqg) {
+        const int64_t nb = dg.n_ff_all / dqg;
+        const int64_t base = nb / dg.world, extra = nb % dg.world;
+        const int64_t b0 = (int64_t)dg.rank * base + std::min<int64_t>(dg.rank, extra);
+        dc.ff_lo = b0 * dqg;
+        dc.ff_hi = (b0 + base + (dg.rank < extra ? 1 : 0)) * dqg;
+        dg.n_ff = dc.ff_hi - dc.ff_lo;
+    }
+    dw.gate_up = decl_b(b, nm.f("df_gate_up"), dg.act_dtype, {qr, 2 * dg.n_ff});
+    dw.ffn     = decl_b(b, nm.f("df_ffn"),     dg.act_dtype, {qr, dg.n_ff});
     if (dc.act_i8 && ((dc.n_taps * dg.n_embd) % dqg || dg.n_embd % dqg || qd % dqg ||
                       dg.n_ff % dqg)) {
         fprintf(stderr, "radiance: a rotated int8 drafter takes widths in whole %lld-column scale "
@@ -1754,8 +1897,6 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     dw.dq      = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
     dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
     dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
-    dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
-
     if (o.head_w) {
         const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
         const bool ok_dt = hd == RAD_F8E4M3 || hd == RAD_I8 || (o.rerank_bf16 && hd == RAD_BF16);
@@ -1765,6 +1906,8 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
         }
     }
     if (o.on_wire) RAD_ARCH_TRY(o.on_wire(b, dg, qr, sr, *df, dw, o.on_wire_ctx));
+    dw.dlog    = decl_b(b, nm.f("df_dlog"), df->w_thead ? RAD_F32 : dg.act_dtype,
+                        {sr, Dflash2::head_rows(dg)});
 
     const int64_t tw = df->w_lm ? df->top_w : dc.sel_topk;
     dw.cand  = decl_b(b, nm.f("df_cand"),  RAD_I32, {sr, tw});
@@ -1808,7 +1951,7 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     }
 
     RAD_ARCH_TRY(df->declare(b, nm, dg, dc, o.base_layer, *kv_out, o.tok_embd, "draft",
-                             nm.ckpt("%s", o.ck_head), dw));
+                             o.ck_head ? nm.ckpt("%s", o.ck_head) : nullptr, dw));
     if (o.tree) {
         *o.tree = df->cfg.tree;
         if (!*o.tree && nodes != dc.steps()) {
@@ -1820,7 +1963,7 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     }
 
     RAD_ARCH_TRY(dflash_decl_drafter(b, "dflash2", ctx->max_spec, dc.block, dw.tokens, nodes,
-                                     dc.window,
+                                     dc.full_mask ? 0 : dc.window,
                                      (int32_t)dflash2_meta_geti(meta, "mask_token_id", -1,
                                                                 o.speculators),
                                      o.log_prefix));

@@ -130,6 +130,7 @@ class Backend:
         if self.native:
             return [self.native] + args
         cmd = [self.docker(), "run", "--rm", "--pull", "never", "--network", "none",
+               "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
                "-u", f"{os.getuid()}:{os.getgid()}"]
         if self.memory:
             cmd += ["--memory", self.memory]
@@ -218,13 +219,21 @@ def st_header(path):
     return {k: (v["dtype"], list(v["shape"])) for k, v in h.items() if k != "__metadata__"}
 
 
+def is_bare_filename(f):
+    return isinstance(f, str) and bool(f) and f == os.path.basename(f) and f not in (".", "..") and "/" not in f and "\\" not in f
+
+
 def weight_files(d):
     """The checkpoint's shards and the tensors each holds: the index's assignment when there is one
     (a shard on disk that the index does not name is not read), else every *.safetensors."""
     idx = read_json(os.path.join(d, "model.safetensors.index.json"), strict=True).get("weight_map")
     if idx:
+        if not isinstance(idx, dict):
+            die(f"{d}/model.safetensors.index.json: weight_map is not an object")
         out = {}
         for k, f in idx.items():
+            if not is_bare_filename(f):
+                die(f"{d}/model.safetensors.index.json: shard name {f!r} is not a bare file name")
             out.setdefault(f, []).append(k)
         return out
     out, seen = {}, {}
@@ -261,7 +270,9 @@ def complete(d):
         return False
     idx = read_json(os.path.join(d, "model.safetensors.index.json")).get("weight_map")
     if idx:
-        return all(os.path.exists(os.path.join(d, f)) for f in set(idx.values()))
+        if not isinstance(idx, dict):
+            return False
+        return all(is_bare_filename(f) and os.path.exists(os.path.join(d, f)) for f in set(idx.values()))
     return any(os.path.exists(p) for p in glob.glob(os.path.join(d, "*.safetensors")))
 
 
@@ -383,12 +394,70 @@ def out_stem(src):
 
 # ---------------------------------------------------------------- LoRA merge
 
+def _safe_peft_regex(k):
+    """Reject backreferences, lookarounds, unbalanced groups, or nested/alternated quantifiers."""
+    if not isinstance(k, str) or len(k) > 256:
+        return False
+    in_class = False
+    grps = []
+    quants = 0
+    i = 0
+    while i < len(k):
+        ch = k[i]
+        if ch == "\\":
+            if not in_class and i + 1 < len(k) and "1" <= k[i + 1] <= "9":
+                return False
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch == "(":
+            grps.append([False, False])  # [has_quant, has_alt]
+            if len(grps) > 16:
+                return False
+            if i + 1 < len(k) and k[i + 1] == "?":
+                if i + 2 < len(k) and k[i + 2] == ":":
+                    i += 3
+                    continue
+                return False
+        elif ch == ")":
+            if not grps:
+                return False
+            hq, ha = grps.pop()
+            if i + 1 < len(k) and k[i + 1] in "*+?{" and (hq or ha):
+                return False
+            if grps:
+                grps[-1][0] |= hq
+                grps[-1][1] |= ha
+        elif ch == "|":
+            if grps:
+                grps[-1][1] = True
+        elif ch in "*+?{":
+            quants += 1
+            if quants > 16:
+                return False
+            if grps:
+                grps[-1][0] = True
+        i += 1
+    return not in_class and not grps
+
+
 def pattern_key(patterns, module):
     """PEFT's get_pattern_key: the first rank_pattern / alpha_pattern key that matches the end of
     the module name on a dot boundary, or None."""
     for k in patterns:
-        if re.match(rf"(.*\.)?({k})$", module):
-            return k
+        if not _safe_peft_regex(k):
+            die(f"adapter_config.json: unsafe pattern key {k!r}")
+        try:
+            if re.match(rf"(.*\.)?({k})$", module):
+                return k
+        except re.error as e:
+            die(f"adapter_config.json: invalid pattern key {k!r}: {e}")
     return None
 
 

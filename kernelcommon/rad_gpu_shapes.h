@@ -19,6 +19,10 @@
 #include <cstdint>
 #include <cstring>
 
+#ifndef RAD_SHAPES_IS_HALO
+#define RAD_SHAPES_IS_HALO 0
+#endif
+
 #ifndef RAD_SHAPES_PFX
 
 namespace rad_gpu_shapes {
@@ -175,6 +179,17 @@ uint32_t dt_par(const RadParam* p, int n_p, const char* key) {
 uint32_t dt_act(const RadParam* p, int n_p, const char* key) {
     const uint32_t dt = dt_par(p, n_p, key);
     return dt == (uint32_t)RAD_DT_INVALID ? (uint32_t)RAD_BF16 : dt;
+}
+
+/* Bytes of a token's row in one head of a paged cache at `kv` (abi/rad_builder.h,
+ * rad_kv_row_elems): 2 * head_dim elements, plus the two f16 scales at i8, and the rotated
+ * caches' code planes and scales (abi/rad_kv_i4r.h). 0 for a rotated cache at a head_dim it
+ * cannot take, which a hook declines. */
+static inline int64_t kv_cache_row(uint32_t kv, int64_t hd) {
+    if (kv == (uint32_t)RAD_I8) return 2 * hd + 4;
+    if (kv == (uint32_t)RAD_I4R || kv == (uint32_t)RAD_I6R)
+        return rad_kv_i4r_hd_ok(hd) ? rad_kvr_row_bytes(hd, kv == (uint32_t)RAD_I4R ? 4 : 6) : 0;
+    return 2 * hd;
 }
 
 /* ==================================================================== the sampler's params row
@@ -414,7 +429,7 @@ extern "C" int RAD_SHAPES_FN(shape_moe_mxfp4)(const RadParam* p, int n_p, int op
     const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
     const int64_t N1 = rad_param_geti(p, n_p, "N_odd", N), K1 = rad_param_geti(p, n_p, "K_odd", K);
     const int64_t ne = pi(p, n_p, "n_expert"), top = pi(p, n_p, "top_k");
-#if RAD_SHAPES_IS_R4D
+#if RAD_SHAPES_IS_R4D || RAD_SHAPES_IS_HALO
     const int64_t ag = rad_param_geti(p, n_p, "a_group", 128);
     if (ag != 128 && ag != 32) return RAD_E_UNSUPPORTED;
 #endif
@@ -426,7 +441,7 @@ extern "C" int RAD_SHAPES_FN(shape_moe_mxfp4)(const RadParam* p, int n_p, int op
     s0.fill = s1.fill = RAD_FILL_INDEX;
     s0.idx_const = s1.idx_const = 127;
     const RadOpdDesc l[] = { opd((uint32_t)RAD_F8E4M3, ar, nk),
-#if RAD_SHAPES_IS_R4D
+#if RAD_SHAPES_IS_R4D || RAD_SHAPES_IS_HALO
                              opd((uint32_t)RAD_F32, ar, nk / ag),
 #else
                              opd((uint32_t)RAD_F32, ar, nk / 128),
@@ -672,6 +687,16 @@ extern "C" int RAD_SHAPES_FN(shape_router_sigmoid_topk_scatter)(const RadParam* 
                              opd((uint32_t)RAD_I32, M * k) };
     RAD_SHAPE_PICK(l);
 }
+extern "C" int RAD_SHAPES_FN(shape_router_sigmoid_group_topk_scatter)(const RadParam* p, int n_p,
+                                                                      int operand,
+                                                                      RadOpdDesc* out) {
+    const int64_t ne = pi(p, n_p, "n_expert"), k = pi(p, n_p, "top_k");
+    const int64_t ng = pi(p, n_p, "n_group"), kg = pi(p, n_p, "topk_group");
+    if (ne <= 0 || ne > 512 || k <= 0 || ng <= 0 || ng > 32 || ne % ng || ne / ng < 2 || kg <= 0 ||
+        kg > ng || k > kg * (ne / ng))
+        return RAD_E_UNSUPPORTED;
+    return RAD_SHAPES_FN(shape_router_sigmoid_topk_scatter)(p, n_p, operand, out);
+}
 extern "C" int RAD_SHAPES_FN(shape_router_ernie_topk_scatter)(const RadParam* p, int n_p, int operand,
                                                               RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), ne = pi(p, n_p, "n_expert"), k = pi(p, n_p, "top_k");
@@ -740,6 +765,10 @@ extern "C" int RAD_SHAPES_FN(shape_dsa_index_store)(const RadParam* p, int n_p, 
         opd((uint32_t)RAD_F32, M),
         opd_idx(M, 0, pages * bs, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
         opd((uint32_t)RAD_U8, pages, 1, bs, n + 4),
+        opd_none(),
+        opd_none(),
+        opd_none(),
+        opd_none(),
     };
     RAD_SHAPE_PICK(list);
 }
@@ -915,8 +944,8 @@ extern "C" int RAD_SHAPES_FN(shape_kv_store)(const RadParam* p, int n_p, int ope
     /* Two blocks of slack, so the slot mapping is not a dense prefix and the block index is
      * actually tested. */
     const int64_t nb = (M + bs - 1) / bs + 2;
-    const int64_t row = KV == (uint32_t)RAD_I6R ? rad_kvr_row_bytes(hd, 6) : 2 * hd;
-    if (KV == (uint32_t)RAD_I6R && !rad_kv_i4r_hd_ok(hd)) return RAD_E_UNSUPPORTED;
+    const int64_t row = kv_cache_row(KV, hd);
+    if (row <= 0) return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[] = {
         /* [tokens, kv_heads, head_dim], as ref spells it. The shim folds trailing extents into
          * one row pitch, so a flattened [M, kv_heads * head_dim] is the same bytes and pitch. */
@@ -1275,9 +1304,15 @@ extern "C" int RAD_SHAPES_FN(shape_attn_paged)(const RadParam* p, int n_p, int o
     const int64_t nblk = (ctx + bs - 1) / bs;
     const uint32_t Q  = dt_act(p, n_p, "q_dtype");
     const uint32_t KV = dt_act(p, n_p, "kv_dtype");
+    /* The int8 cache as libref's hook describes it: 2 * head_dim + 4 bytes a row, its two f16
+     * scales written by RAD_FILL_KV_SCALES. The rotated int4 / int6 caches are not described: their
+     * packed code planes are nothing a drawer writes. */
+    if (KV == (uint32_t)RAD_I4R || KV == (uint32_t)RAD_I6R) return RAD_E_UNSUPPORTED;
+    RadOpdDesc kvd = opd(KV, nblk, kvh, bs, kv_cache_row(KV, hd));
+    if (KV == (uint32_t)RAD_I8) kvd.fill = (uint32_t)RAD_FILL_KV_SCALES;
     const RadOpdDesc l[] = {
         opd(Q, q_len, nh, hd),
-        opd(KV, nblk, kvh, bs, 2 * hd),
+        kvd,
         /* A block-table entry indexes n_blocks; it is read-side, so it may repeat. */
         opd_idx(1, nblk, nblk),
         /* Fixed at ctx, not drawn: a shorter context would make causal attention read a missing
@@ -1396,6 +1431,7 @@ extern "C" int RAD_SHAPES_FN(shape_qk_norm_rope_gate)(const RadParam* p, int n_p
     const int64_t nq  = pi(p, n_p, "n_head");
     const int64_t nkv = pi(p, n_p, "n_head_kv");
     const int64_t rot = pi(p, n_p, "rot");
+    const bool no_norm = pi(p, n_p, "no_norm", 0) != 0;
     const uint32_t Q  = dt_act(p, n_p, "q_dtype");
     /* The kernel reads the cos/sin and position widths off the operands; the optional `cs_f32` /
      * `pos_i64` keys declare the same, so they decide what is allocated here. The issuing arch
@@ -1412,9 +1448,9 @@ extern "C" int RAD_SHAPES_FN(shape_qk_norm_rope_gate)(const RadParam* p, int n_p
         opd(CS, M, rot),
         opd_idx(M, 0, M),
         /* The QK norm gains, one per head channel: f32 in every architecture plugin here (vLLM's
-         * are bf16). The shim requires both to agree, since one flag serves both. */
-        nq ? opd((uint32_t)RAD_F32, hd) : opd_none(),
-        opd((uint32_t)RAD_F32, hd),
+         * are bf16). Absent when `no_norm` is set (models without QK norms). */
+        (!no_norm && nq) ? opd((uint32_t)RAD_F32, hd) : opd_none(),
+        no_norm ? opd_none() : opd((uint32_t)RAD_F32, hd),
         nq ? opd(Q, M, nq * hd) : opd_none(),
         opd(Q, M, nkv * hd),
         /* `gate_out` absent, as the fp8 gated attention block passes it: `gate_quant_fp8` reads
@@ -1434,14 +1470,14 @@ extern "C" int RAD_SHAPES_FN(shape_qk_norm_rope_gate_kv_store)(const RadParam* p
     const int64_t kvh = pi(p, n_p, "n_head_kv");
     const int64_t bs  = pi(p, n_p, "block_size");
     const uint32_t KV = dt_act(p, n_p, "kv_dtype");
-    if (M <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
+    if (M <= 0 || bs <= 0 || kv_cache_row(KV, hd) <= 0) return RAD_E_UNSUPPORTED;
     const int64_t nb = (M + bs - 1) / bs + 2;
     const RadOpdDesc l[] = {
         opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
         opd_none(), opd_none(),
         opd((uint32_t)RAD_BF16, M, kvh, hd),
         opd_idx(M, 0, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),
-        opd(KV, nb, kvh, bs, KV == (uint32_t)RAD_I6R ? rad_kvr_row_bytes(hd, 6) : 2 * hd),
+        opd(KV, nb, kvh, bs, kv_cache_row(KV, hd)),
     };
     RAD_SHAPE_PICK(l);
 }
@@ -1478,12 +1514,12 @@ extern "C" int RAD_SHAPES_FN(shape_qkv_norm_rope_kv_store)(const RadParam* p, in
     const int64_t kvh = pi(p, n_p, "n_head_kv");
     const int64_t bs  = pi(p, n_p, "block_size");
     const uint32_t KV = dt_act(p, n_p, "kv_dtype");
-    if (M <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
+    if (M <= 0 || bs <= 0 || kv_cache_row(KV, hd) <= 0) return RAD_E_UNSUPPORTED;
     const int64_t nb = (M + bs - 1) / bs + 2;
     const RadOpdDesc l[] = {
         opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
         opd_idx(M, 0, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),
-        opd(KV, nb, kvh, bs, KV == (uint32_t)RAD_I6R ? rad_kvr_row_bytes(hd, 6) : 2 * hd),
+        opd(KV, nb, kvh, bs, kv_cache_row(KV, hd)),
     };
     RAD_SHAPE_PICK(l);
 }
@@ -1662,6 +1698,26 @@ extern "C" int RAD_SHAPES_FN(shape_ar_rmsnorm_had_quant_i8g)(const RadParam* p, 
     };
     RAD_SHAPE_PICK(l);
 }
+
+#if RAD_SHAPES_IS_R4D
+extern "C" int RAD_SHAPES_FN(shape_ar_rmsnorm_post_had_quant_i8g)(const RadParam* p, int n_p,
+                                                                   int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", RAD_SHAPES_SYM(I8_GROUP_WIDE));
+    if (g != RAD_SHAPES_SYM(I8_GROUP_WIDE)) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_BF16, M, n),              /* 0: x inout */
+        opd((uint32_t)RAD_BF16, M, n),              /* 1: residual inout */
+        opd((uint32_t)RAD_F32,  n),                 /* 2: w */
+        opd((uint32_t)RAD_I8,   M, n),              /* 3: q */
+        opd((uint32_t)RAD_F32,  M, (n + g - 1) / g),/* 4: scale */
+        opd((uint32_t)RAD_BF16, M, n),              /* 5: out_bf16? */
+        opd((uint32_t)RAD_F32,  n),                 /* 6: w_post */
+    };
+    RAD_SHAPE_PICK(l);
+}
+#endif
 
 /* ==========================================================================================
  * GEMM (shims in the r4d_gemm_*.hip units).
@@ -2137,6 +2193,8 @@ extern "C" int RAD_SHAPES_FN(shape_quant_act_fp8)(const RadParam* p, int n_p, in
     const uint32_t D = dt_act(p, n_p, "dtype");   /* the input's width; the output is E4M3 */
 #if RAD_SHAPES_IS_R4D
     if (g != RAD_SHAPES_SYM(I8_GROUP) && g != 32) return RAD_E_UNSUPPORTED;
+#elif RAD_SHAPES_IS_HALO
+    if (g != RAD_SHAPES_SYM(FP8_BLOCK) && g != 32) return RAD_E_UNSUPPORTED;
 #else
     if (g != RAD_SHAPES_SYM(FP8_BLOCK)) return RAD_E_UNSUPPORTED;
 #endif
@@ -2286,7 +2344,7 @@ extern "C" int RAD_SHAPES_FN(shape_gated_quant_fp8)(const RadParam* p, int n_p, 
 #if RAD_SHAPES_IS_R4D
     const int64_t g = pi(p, n_p, "group", RAD_SHAPES_SYM(I8_GROUP));
     const uint32_t D = dt_act(p, n_p, "dtype");
-    if (g != RAD_SHAPES_SYM(I8_GROUP)) return RAD_E_UNSUPPORTED;
+    if (g != RAD_SHAPES_SYM(I8_GROUP) && g != 32) return RAD_E_UNSUPPORTED;
 #else
     const int64_t g = pi(p, n_p, "group", RAD_SHAPES_SYM(FP8_BLOCK));
     const uint32_t D = dt_act(p, n_p, "dtype");
