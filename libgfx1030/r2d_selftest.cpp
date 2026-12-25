@@ -27521,6 +27521,154 @@ static void f32_forms(const Plugin& pl, int64_t M, int64_t N, int64_t K, int ite
     }
 }
 
+/* gemm_nt_f32 with bf16 weights (the upstream DeepSeek-41 compressor form) must be byte-identical
+ * to the same weights widened to f32, and the f32-weight path must be unchanged. The weights are
+ * generated once as bf16 and the f32 tensor is exactly their widening, so both runs have identical
+ * operands; the row must widen on load without changing the per-lane fmaf order or the fold.
+ * Shapes are the compressor GEMM (N=2*hd, K=D) at decode and prefill row counts. */
+/* r2d_shape_gemm_nt_f32 must validate w_dtype exactly as the launcher (absent/f32 -> RAD_F32,
+ * bf16 -> RAD_BF16, anything else -> RAD_E_UNSUPPORTED) and report the operand descriptors the
+ * launcher sizes: operand 0 X bf16 [M,K], operand 1 W [N,K], operand 2 Y f32 [M,N]. */
+static void gemm_nt_f32_shape_hook_forms(const Plugin& pl) {
+    typedef int (*ShapeFn)(const RadParam*, int, int, RadOpdDesc*);
+    ShapeFn shape = nullptr;
+    if (!sym(pl.h, "r2d_shape_gemm_nt_f32", &shape)) return;
+    const int64_t M = 8, N = 1024, K = 5120;
+    auto wdt_of = [&](const char* wdt, uint32_t* dtype, int64_t* dims, int* rc) {
+        std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K) };
+        if (wdt) ps.push_back(PS("w_dtype", wdt));
+        RadOpdDesc d{};
+        *rc = shape(ps.data(), (int)ps.size(), 1, &d);
+        *dtype = d.dtype;
+        if (dims) { dims[0] = d.rank; dims[1] = d.shape[0]; dims[2] = d.shape[1]; }
+    };
+    uint32_t dt = 0; int64_t sh[3] = { 0, 0, 0 }; int rc = 0;
+    wdt_of(nullptr, &dt, sh, &rc);
+    ok("shape gemm_nt_f32 absent w_dtype -> W RAD_F32 [N,K]",
+       rc == RAD_OK && dt == (uint32_t)RAD_F32 && sh[0] == 2 && sh[1] == N && sh[2] == K,
+       fmt("rc=%d dtype=%u rank=%lld", rc, dt, (long long)sh[0]));
+    wdt_of("f32", &dt, sh, &rc);
+    ok("shape gemm_nt_f32 w_dtype f32 -> W RAD_F32",
+       rc == RAD_OK && dt == (uint32_t)RAD_F32, fmt("rc=%d dtype=%u", rc, dt));
+    wdt_of("bf16", &dt, sh, &rc);
+    ok("shape gemm_nt_f32 w_dtype bf16 -> W RAD_BF16",
+       rc == RAD_OK && dt == (uint32_t)RAD_BF16, fmt("rc=%d dtype=%u", rc, dt));
+    wdt_of("q4", &dt, sh, &rc);
+    ok("shape gemm_nt_f32 w_dtype q4 -> RAD_E_UNSUPPORTED", rc == RAD_E_UNSUPPORTED, fmt("rc=%d", rc));
+    wdt_of("f16", &dt, sh, &rc);
+    ok("shape gemm_nt_f32 w_dtype f16 -> RAD_E_UNSUPPORTED", rc == RAD_E_UNSUPPORTED, fmt("rc=%d", rc));
+    wdt_of("", &dt, sh, &rc);
+    ok("shape gemm_nt_f32 empty w_dtype -> RAD_E_UNSUPPORTED", rc == RAD_E_UNSUPPORTED, fmt("rc=%d", rc));
+    std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K) };
+    RadOpdDesc d{};
+    const int rc0 = shape(ps.data(), (int)ps.size(), 0, &d);
+    ok("shape gemm_nt_f32 operand0 X bf16 [M,K]",
+       rc0 == RAD_OK && d.dtype == (uint32_t)RAD_BF16 && d.shape[0] == M && d.shape[1] == K,
+       fmt("rc=%d dtype=%u", rc0, d.dtype));
+    const int rc2 = shape(ps.data(), (int)ps.size(), 2, &d);
+    ok("shape gemm_nt_f32 operand2 Y f32 [M,N]",
+       rc2 == RAD_OK && d.dtype == (uint32_t)RAD_F32 && d.shape[0] == M && d.shape[1] == N,
+       fmt("rc=%d dtype=%u", rc2, d.dtype));
+}
+
+static void f32_weight_dtype_forms(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "gemm_nt_f32_bf16");
+    if (!r) { ok("gemm_nt_f32_bf16 bf16-weight forms", false, "row absent"); return; }
+    const int64_t N = 1024, K = 5120;
+    const int64_t xp = K + 5, yp = N + 3;
+    /* One launch with an explicit weight tensor dtype, declared w_dtype and weight pitch. */
+    auto launch = [&](void* dx, void* dw, int64_t M, int64_t wp, uint32_t wtensor,
+                      const char* wdt, void* dy, size_t ybytes) {
+        std::vector<RadTensor> ts = {
+            T(dx, RAD_BF16, { M, K }), T(dw, wtensor, { N, K }), T(dy, RAD_F32, { M, N }),
+        };
+        ts[0].stride[0] = xp; ts[1].stride[0] = wp; ts[2].stride[0] = yp;
+        std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K),
+                                     PS("dtype", "bf16"), PS("w_dtype", wdt) };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = 3; a.p = ps.data(); a.n_p = (int)ps.size(); a.world_size = 1;
+        st_memset(dy, 0, ybytes);
+        int rc = r->launch(&a, nullptr);
+        if (rc == RAD_OK && st_stream_sync(nullptr) != hipSuccess) rc = RAD_E_DEVICE;
+        std::vector<uint8_t> out(ybytes);
+        if (rc == RAD_OK) st_memcpy(out.data(), dy, ybytes, hipMemcpyDeviceToHost);
+        return std::make_pair(rc, out);
+    };
+    /* Build x and a weight pair whose valid K columns are identical (f32 is exactly the widening
+     * of bf16) and whose padding, when wp > K, is a dtype-distinct sentinel so a wrong stride or
+     * an over-read shows as an output difference. */
+    auto build = [&](int64_t M, int64_t wp, std::vector<uint16_t>& x, void*& dx,
+                     std::vector<uint16_t>& w16, void*& d16, std::vector<float>& w32, void*& d32,
+                     void*& dy, size_t& ybytes) {
+        const size_t xbytes = (size_t)M * (size_t)xp * 2;
+        ybytes = (size_t)M * (size_t)yp * 4;
+        const size_t b16 = (size_t)N * (size_t)wp * 2, b32 = (size_t)N * (size_t)wp * 4;
+        dx = dalloc(xbytes); d16 = dalloc(b16); d32 = dalloc(b32); dy = dalloc(ybytes);
+        if (!dx || !d16 || !d32 || !dy) return false;
+        x.resize((size_t)M * (size_t)xp);
+        for (size_t i = 0; i < x.size(); ++i)
+            x[i] = h_to_bf16((float)((int)(st_mix32((uint32_t)i) % 2001) - 1000) / 1000);
+        w16.assign((size_t)N * (size_t)wp, h_to_bf16(1.5f));   /* bf16 padding sentinel */
+        w32.assign((size_t)N * (size_t)wp, -2.5f);              /* f32 padding sentinel */
+        for (int64_t n = 0; n < N; ++n)
+            for (int64_t j = 0; j < K; ++j) {
+                const float v = (float)((int)(st_mix32((uint32_t)(n * K + j) + 0x51ed27u) % 2001) - 1000) / 8000;
+                w16[(size_t)(n * wp + j)] = h_to_bf16(v);
+                w32[(size_t)(n * wp + j)] = h_bf16(w16[(size_t)(n * wp + j)]);  /* exact widening */
+            }
+        st_memcpy(dx, x.data(), xbytes, hipMemcpyHostToDevice);
+        st_memcpy(d16, w16.data(), b16, hipMemcpyHostToDevice);
+        st_memcpy(d32, w32.data(), b32, hipMemcpyHostToDevice);
+        return true;
+    };
+    auto eq_case = [&](int64_t M, int64_t wp) {
+        std::vector<uint16_t> x, w16;
+        std::vector<float> w32;
+        void *dx = nullptr, *d16 = nullptr, *d32 = nullptr, *dy = nullptr;
+        size_t ybytes = 0;
+        if (!build(M, wp, x, dx, w16, d16, w32, d32, dy, ybytes)) {
+            ok("gemm_nt_f32_bf16 bf16-weight forms", false, "allocation failed");
+            return;
+        }
+        const auto a32 = launch(dx, d32, M, wp, RAD_F32, "f32", dy, ybytes);
+        const auto a16 = launch(dx, d16, M, wp, RAD_BF16, "bf16", dy, ybytes);
+        const bool same = a32.first == RAD_OK && a16.first == RAD_OK && a32.second == a16.second;
+        std::string why;
+        if (a32.first != RAD_OK) why = fmt("f32 rc=%d", a32.first);
+        else if (a16.first != RAD_OK) why = fmt("bf16 rc=%d", a16.first);
+        ok(fmt("gemm_nt_f32 bf16 weights == f32 widening at M=%lld N=%lld K=%lld pitch=%lld, bit for bit",
+               (long long)M, (long long)N, (long long)K, (long long)wp).c_str(), same, why);
+    };
+    /* Dense (pitch == K): both kernels. */
+    for (int64_t M : { 1, 8, 32, 2048 }) eq_case(M, K);
+    /* Nontrivial pitch and padding: the small-M and tiled kernels. */
+    for (int64_t M : { 1, 8 }) eq_case(M, K + 7);
+    /* Negative controls: unknown w_dtype and a tensor/declaration dtype mismatch. */
+    {
+        std::vector<uint16_t> x, w16;
+        std::vector<float> w32;
+        void *dx = nullptr, *d16 = nullptr, *d32 = nullptr, *dy = nullptr;
+        size_t ybytes = 0;
+        if (build(8, K, x, dx, w16, d16, w32, d32, dy, ybytes)) {
+            const int rc_unknown = launch(dx, d32, 8, K, RAD_F32, "q4", dy, ybytes).first;
+            const int rc_empty = launch(dx, d32, 8, K, RAD_F32, "", dy, ybytes).first;
+            const int rc_bf16_decl_f32 = launch(dx, d32, 8, K, RAD_F32, "bf16", dy, ybytes).first;
+            const int rc_f32_decl_bf16 = launch(dx, d16, 8, K, RAD_BF16, "f32", dy, ybytes).first;
+            ok("gemm_nt_f32 unknown w_dtype refused with RAD_E_UNSUPPORTED",
+               rc_unknown == RAD_E_UNSUPPORTED, fmt("rc=%d", rc_unknown));
+            ok("gemm_nt_f32 empty w_dtype refused with RAD_E_UNSUPPORTED",
+               rc_empty == RAD_E_UNSUPPORTED, fmt("rc=%d", rc_empty));
+            ok("gemm_nt_f32 w_dtype bf16 with an f32 tensor refused with RAD_E_DTYPE",
+               rc_bf16_decl_f32 == RAD_E_DTYPE, fmt("rc=%d", rc_bf16_decl_f32));
+            ok("gemm_nt_f32 w_dtype f32 with a bf16 tensor refused with RAD_E_DTYPE",
+               rc_f32_decl_bf16 == RAD_E_DTYPE, fmt("rc=%d", rc_f32_decl_bf16));
+        } else {
+            ok("gemm_nt_f32_bf16 negative controls", false, "allocation failed");
+        }
+    }
+}
+
 /* ---- gemm_nt_ggml / logits_gemm_ggml's decode band in the multi-row form (r2d_ds41_ggml_mr.hip) ---- */
 struct MrShape { const char* name; int64_t N, K; const char* types; bool logits; };
 static const MrShape kMrShapes[] = {
@@ -43681,6 +43829,8 @@ static void device_phase(const Plugin& pl) {
         f32_forms(pl, 70, 13, 130, 0, false);
         for (int64_t rows : { 1, 7, 33 })
             for (int64_t cols : { 512, 1024 }) f32_forms(pl, rows, cols, 4096, 0, false);
+        f32_weight_dtype_forms(pl);
+        gemm_nt_f32_shape_hook_forms(pl);
     }
     if (sel("dsa_score_fp8")) {
         dsa_score_check(pl, 1, 17);

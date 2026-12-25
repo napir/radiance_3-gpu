@@ -319,6 +319,144 @@ TEST(a_copy_issued_after_a_pause_finds_the_record_written_for_it) {
     rad_dev_set(0);
 }
 
+/* A tape dispatch of a chain-capable (r4dchain*) kernel that is NOT chained at launch time (for
+ * example because kFenceReleaseSystem is set on a peer collective like
+ * r2d_r4dchain_ar_twoshot_wide_exact or a host-pinned memset/copy) still reads RAD_CHAIN_KARG_OFF
+ * in its recycled argument ring slot. On tape playback, PlayRun::put() must clear that slot's
+ * tail even though r.chain == 0; otherwise a stale valid RadChainRec from a prior ring lap lets
+ * the kernel increment *s->chain_ctr without s->chain_issued advancing, so later chained kernels
+ * skip their waits. */
+TEST(a_tape_nonchained_r4dchain_clears_recycled_chain_record) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("launches chain on the AQL backend only");
+    constexpr unsigned kLap = 4096 + 64;
+    constexpr int64_t kFillBytes = 256 * 1024;
+    constexpr unsigned kPairs = 32, kBlocks = 64;
+    for (int fenced = 0; fenced < 2; ++fenced) {
+        Stream st;
+        rad_dev_chain_infer(fenced ? 1 : 2);
+        if (!rad::aql::chains(st.s)) {
+            rad_dev_chain_infer(0);
+            SKIP("the card keeps kernel arguments in host memory, where launches do not chain");
+        }
+        DevBuf<unsigned> prime((int64_t)kLap * sizeof(unsigned), RAD_MEM_DEVICE);
+        DevBuf<uint8_t> dev_buf(kFillBytes, RAD_MEM_DEVICE);
+        DevBuf<uint8_t> host_buf(kFillBytes, RAD_MEM_HOST_PINNED);
+        DevBuf<unsigned> x(64 * sizeof(unsigned), RAD_MEM_DEVICE);
+        DevBuf<unsigned> seen((int64_t)kPairs * kBlocks * sizeof(unsigned), RAD_MEM_DEVICE);
+        REQUIRE(prime && dev_buf && host_buf && x && seen);
+
+        /* Prime every slot of the 4096-entry argument ring with valid RadChainRecs. */
+        CHECK_OK(rad::aql::chain_marks(st.s, prime, kLap));
+        uint64_t iss0 = 0, ctr0 = 0;
+        CHECK_OK(rad::aql::chain_counters(st.s, &iss0, &ctr0));
+        CHECK(iss0 >= 4096u);
+        CHECK_EQ(ctr0, iss0);
+
+        CHECK_OK(rad::tape_begin());
+        rad_dev_peer_launch(1);
+        CHECK_OK(rad_memset_async(dev_buf, 0x5a, kFillBytes, st.s));
+        rad_dev_peer_launch(0);
+        CHECK_OK(rad_memset_async(host_buf, 0xa5, kFillBytes, st.s));
+        CHECK_OK(rad::aql::chain_probe(st.s, x, seen, kPairs, kBlocks));
+        rad::RadTape t = rad::tape_end(true);
+        REQUIRE(t != nullptr);
+        uint64_t iss1 = 0, ctr1 = 0;
+        CHECK_OK(rad::aql::chain_counters(st.s, &iss1, &ctr1));
+        CHECK_EQ(ctr1, iss1);
+        CHECK(iss1 > iss0);
+
+        std::vector<uint8_t> dev_got((size_t)kFillBytes);
+        std::vector<unsigned> seen_got((size_t)kPairs * kBlocks);
+        for (int play = 0; play < 16; ++play) {
+            void* gate = nullptr;
+            if (play == 15) {
+                std::memset(host_buf, 0, (size_t)kFillBytes);
+                CHECK_OK(rad_memset_async(dev_buf, 0, kFillBytes, st.s));
+                CHECK_OK(rad_memset_async(x, 0, 64 * sizeof(unsigned), st.s));
+                CHECK_OK(rad_memset_async(seen, 0, (int64_t)kPairs * kBlocks * sizeof(unsigned), st.s));
+                CHECK_OK(rad_stream_sync(st.s));
+                REQUIRE_EQ(rad_stream_gate(st.s, &gate), RAD_OK);
+                REQUIRE(rad_gate_room(st.s) >= rad::tape_len(t));
+            }
+            CHECK_OK(rad::tape_play(t, 0, rad::tape_len(t)));
+            if (gate) CHECK_OK(rad_gate_open(gate));
+            if (play == 0 || play == 15) {
+                uint64_t iss = 0, ctr = 0;
+                CHECK_OK(rad::aql::chain_counters(st.s, &iss, &ctr));
+                CHECK_EQ(ctr, iss);
+            }
+        }
+
+        CHECK_OK(rad_memcpy_async(dev_got.data(), dev_buf, kFillBytes, st.s));
+        CHECK_OK(rad_memcpy_async(seen_got.data(), seen, (int64_t)kPairs * kBlocks * sizeof(unsigned), st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+
+        int64_t bad_host = 0, bad_dev = 0, stale = 0;
+        for (int64_t i = 0; i < kFillBytes; ++i) {
+            bad_host += host_buf[i] != 0xa5;
+            bad_dev += dev_got[(size_t)i] != 0x5a;
+        }
+        for (unsigned i = 0; i < kPairs; ++i)
+            for (unsigned b = 0; b < kBlocks; ++b)
+                stale += seen_got[(size_t)i * kBlocks + b] != i + 1u;
+        CHECK_EQ(bad_host, 0);
+        CHECK_EQ(bad_dev, 0);
+        CHECK_EQ(stale, 0);
+        rad::tape_destroy(t);
+    }
+    rad_dev_peer_launch(0);
+    rad_dev_chain_infer(0);
+}
+
+/* A tape of r4dchain* dispatches captured while chaining is off (r.chain == 0, r.k_chained == 1)
+ * and replayed after chaining has been turned on and primed every ring slot must clear those
+ * recycled slot tails and leave s->chain_issued and *s->chain_ctr untouched. */
+TEST(a_tape_captured_unchained_r4dchain_clears_recycled_chain_record) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("launches chain on the AQL backend only");
+    constexpr unsigned kLap = 4096 + 64;
+    constexpr unsigned kMarks = 32;
+    Stream st;
+    DevBuf<unsigned> prime((int64_t)kLap * sizeof(unsigned), RAD_MEM_DEVICE);
+    DevBuf<unsigned> marks((int64_t)kMarks * sizeof(unsigned), RAD_MEM_DEVICE);
+    REQUIRE(prime && marks);
+
+    rad_dev_chain_infer(0);
+    CHECK_OK(rad::tape_begin());
+    CHECK_OK(rad::aql::chain_marks(st.s, marks, kMarks));
+    rad::RadTape t = rad::tape_end(true);
+    CHECK_OK(rad_stream_sync(st.s));
+    REQUIRE(t != nullptr);
+
+    rad_dev_chain_infer(2);
+    if (!rad::aql::chains(st.s)) {
+        rad::tape_destroy(t);
+        rad_dev_chain_infer(0);
+        SKIP("the card keeps kernel arguments in host memory, where launches do not chain");
+    }
+
+    CHECK_OK(rad::aql::chain_marks(st.s, prime, kLap));
+    CHECK_OK(rad_memset_async(marks, 0, (int64_t)kMarks * sizeof(unsigned), st.s));
+    uint64_t iss0 = 0, ctr0 = 0;
+    CHECK_OK(rad::aql::chain_counters(st.s, &iss0, &ctr0));
+    CHECK(iss0 >= 4096u);
+    CHECK_EQ(ctr0, iss0);
+    for (int play = 0; play < 4; ++play) CHECK_OK(rad::tape_play(t, 0, rad::tape_len(t)));
+    uint64_t iss1 = 0, ctr1 = 0;
+    CHECK_OK(rad::aql::chain_counters(st.s, &iss1, &ctr1));
+    CHECK_EQ(iss1, iss0);
+    CHECK_EQ(ctr1, iss0);
+
+    std::vector<unsigned> got(kMarks);
+    CHECK_OK(rad_memcpy_async(got.data(), marks, (int64_t)kMarks * sizeof(unsigned), st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    unsigned wrong = 0;
+    for (unsigned i = 0; i < kMarks; ++i) wrong += got[i] != i + 1u;
+    CHECK_EQ(wrong, 0u);
+
+    rad::tape_destroy(t);
+    rad_dev_chain_infer(0);
+}
+
 /* An engine of more than one rank claims its cards (rad_dev_cards_claim). The claim that makes a
  * card shared returns only once everything issued on that card's queues before it has finished:
  * from then on no chained launch waits on the card behind a collective, and nothing issued under

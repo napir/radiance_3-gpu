@@ -72,6 +72,8 @@
 #include <cstring>
 #include <algorithm>
 #include "r2d_plugin.h"
+#include "r2d_args.h"
+#include "r2d_row_i8_geom.h"
 #include "rad_kv_fp8.h"
 
 namespace {
@@ -1123,7 +1125,17 @@ extern "C" int r2d_shape_ar_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, in
 
 extern "C" int r2d_shape_gemm_nt_f32(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
-    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, K), opd((uint32_t)RAD_F32, N, K),
+    /* W is f32 by default; `w_dtype: bf16` (the upstream compressor's form) is a bf16 tensor the
+     * kernel widens on load, so the descriptor must match the tensor it sizes. Validate exactly as
+     * the launcher does, so an invalid spelling is refused here (RAD_E_UNSUPPORTED) rather than
+     * silently described as f32. */
+    const char* wd = r2d_pgets(p, n_p, "w_dtype");
+    uint32_t wdt = (uint32_t)RAD_F32;
+    if (wd) {
+        if (std::strcmp(wd, "bf16") == 0) wdt = (uint32_t)RAD_BF16;
+        else if (std::strcmp(wd, "f32") != 0) return RAD_E_UNSUPPORTED;
+    }
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, K), opd(wdt, N, K),
                              opd((uint32_t)RAD_F32, M, N) };
     R2D_PICK(l);
 }
@@ -1801,3 +1813,5 @@ extern "C" int r2d_shape_ar_mhc_post_collapse_rmsnorm(const RadParam* p, int n_p
         return RAD_E_UNSUPPORTED;
     return r2d_shape_mhc_post_collapse_rmsnorm(p, n_p, operand, out);
 }
+
+#include "r2d_hy4_shapes.inc"
