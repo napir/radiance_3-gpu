@@ -229,7 +229,22 @@ int Pools::configure(const Config& cfg, int64_t vram_capacity,
      * the link and so need a kernel-addressable base: with hipHostMallocDefault,
      * rad_dev_device_ptr returns null in Mover::init and Site::DeviceZeroCopy experts get an
      * unusable pointer. On the host backend all memory kinds are the same aligned pages. */
+    /* Opt-in RADIANCE_HOST_POOL_COARSE=1: lock the host pool coarse-grained (rad_dev_pin_coarse),
+     * so zero-copy expert reads keep their lines in the card's L2 and run at the link's rate. The
+     * pool must then never be rewritten under a kernel that may read it, which copyless-residents
+     * guarantees (every movable unit's host copy is seeded once; a demotion drops, never copies
+     * back). Without it the request is refused with a warning and the pool stays fine-grained. */
+    bool coarse = false;
+    if (const char* co = std::getenv("RADIANCE_HOST_POOL_COARSE"); co && !std::strcmp(co, "1")) {
+        if (cfg.copyless_residents && host == &rad_device_allocator())
+            coarse = true;
+        else
+            RAD_WARN("RADIANCE_HOST_POOL_COARSE=1 ignored: it needs copyless-residents: true, so no "
+                     "pool slot is rewritten while kernels read it");
+    }
+    if (coarse) rad_dev_pin_coarse(1);
     if ((s = host_   .init("host_pool",   hp, RAD_MEM_HOST_MAPPED, host)) < 0) st = s;
+    if (coarse) rad_dev_pin_coarse(0);
 
     fit_report_  = weights_.report();
     fit_report_ += kv_.report();

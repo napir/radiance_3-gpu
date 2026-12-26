@@ -207,6 +207,14 @@ extern "C" int64_t rad_xp_behind(int device);
  * lists another way. */
 extern "C" int     rad_xp_after(int device, RadEvent ev);
 extern "C" void*   rad_dev_alloc_uncached(int64_t bytes);
+/* Opt-in (RADIANCE_HOST_POOL_COARSE=1, Pools::configure): while set on this thread, a pinned or
+ * mapped allocation is locked to the coarse-grained system pool instead of the fine-grained one,
+ * so a card may keep its lines in L2 and reads the range at the link's full rate. Only for memory
+ * the host does not rewrite while kernels may read it: the weight host pool under
+ * copyless-residents, whose slots are seeded once. Where the coarse lock is refused the
+ * fine-grained one is used, with one warning. */
+extern "C" void    rad_dev_pin_coarse(int on);
+extern "C" int     rad_dev_pin_coarse_on(void);
 extern "C" void    rad_dev_free_uncached(void* p);
 
 /* [foff, foff + bytes) of the open file `fd`, mapped MAP_SHARED and pinned for every card as a
