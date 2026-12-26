@@ -348,11 +348,12 @@ __host__ __device__ __forceinline__ uint32_t r2d_cliff_rows(uint32_t rows, uint3
 }
 
 // =================================================================================================
-// RDNA2 (gfx103x) Dot-Product & DPP16 Matrix Primitives
+// RDNA2 (gfx103x) Dot-Product & DPP Matrix Primitives
 // =================================================================================================
 // RDNA2 lacks gfx11/12 WMMA, v_dot4_i32_iu8 (sudot4), v_dot2_f32_bf16, and FP8 convert opcodes,
 // but executes wave32 natively with:
-//   - v_dot4c_i32_i8 (_dpp) : signed int8 4-element dot product (89% peak rate via DPP row_share)
+//   - v_dot4c_i32_i8 (_dpp) : signed int8 4-element dot product (full rate via dpp8, half via
+//                             row_share)
 //   - v_dot4_u32_u8         : unsigned uint8 4-element dot product
 //   - v_dot2c_f32_f16 (_dpp): fp16->fp32 2-element dot product
 //   - v_fmac_f32 (_dpp)     : fp32 fused accumulate (for exact bf16 range/mantissa via <<16)
@@ -464,6 +465,87 @@ __device__ __forceinline__ float r2d_fdot2_f32_bf16(BF162 a, BF162 b, float c) {
     return __builtin_fmaf(a1, b1, __builtin_fmaf(a0, b0, c));
 }
 
+// ---- where an emulated WMMA's A operand comes from ---------------------------------------------
+// Every emulator below computes D[2e + r][n] in lane L = 16r + n, as acc[e] += A row (2e + r) . B
+// column n, k by k. The A value it multiplies is a lane's own register, read through DPP. Those
+// emulators used to place A with v_mov_b32_dpp row_shl:1 row_mask:0x2 and read it with
+// row_share:2e, so lane L read a[2e] in row 0 and a[17 + 2e] in row 1 (the moved value in lane 31
+// is never read). row_share issues at HALF rate on gfx1030: a microbenchmark of back-to-back dots
+// (the same count each way) took 32.4-32.7 ms with row_share against 16.4-18.3 ms with dpp8, for
+// v_dot2c_f32_f16, v_dot4c_i32_i8 and v_fmac_f32 alike.
+//
+// So A is now placed once per k with two full-rate moves, and read with dpp8, which picks within
+// 8-lane groups at full rate:
+//   y = a, except row 1 takes quad_perm:[1,1,3,3] (row_mask 0x2): y[16 + 2m] = a[17 + 2m];
+//   x = v_permlane16 y (selects 0xECA86420), lane i of each row taking lane 2 * (i & 7) of the row:
+//       x[L] = y[16r + 2 * (L & 7)].
+// dpp8:[e,e,e,e,e,e,e,e] in lane L then reads x[(L & ~7) + e] = y[16r + 2e] = a[2e + 17r]: exactly
+// the lane row_shl:1 + row_share:2e read. Same operands into the same instructions in the same
+// order, so when all 32 lanes are active the results are bit-identical for any a (no replicated
+// halves assumed). Every caller runs them with all lanes active (a WMMA's precondition anyway;
+// with a partial EXEC the two forms read different lanes).
+//
+// A DPP or permlane read of a VGPR written within the last few instructions stalls (measured: a
+// dpp8 dot right after the permlane costs as much as the move it saves). So step k places step
+// k + 1's A and names it as an extra input of its own first dot (a "pin"), which keeps the
+// scheduler from sinking those moves next to their readers. Only one step is placed ahead, so A
+// holds two VGPRs (this step's and the next; bf16's split halves at most three): placing every k
+// up front held 8 to 24 and made some kernels spill.
+__device__ __forceinline__ uint32_t r2d_wmma_a_y(uint32_t a) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return (uint32_t)__builtin_amdgcn_update_dpp((int)a, (int)a, 0xF5 /* quad_perm:[1,1,3,3] */,
+                                                 0x2, 0xF, false);
+#else
+    return a;
+#endif
+}
+__device__ __forceinline__ uint32_t r2d_wmma_a_x(uint32_t y) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_permlane16(y, y, 0xECA86420u, 0xECA86420u, false, false);
+#else
+    return y;
+#endif
+}
+// a, placed for dpp8 reads (above). FRESH: the moves are volatile asm, so a call is never shared
+// with another call on the same A (the compiler otherwise keeps one placed copy live from the first
+// use to the last, e.g. a fragment reused across a tile's columns); for kernels at the VGPR limit.
+template <bool FRESH = false>
+__device__ __forceinline__ uint32_t r2d_wmma_place_a(uint32_t a) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (FRESH) {
+        uint32_t x = a;
+        /* One statement: the hazard recognizer cannot see into inline asm, and GFX10 needs a VALU
+         * between a v_cmpx and a v_permlane; here the dpp move always comes right before it. */
+        asm volatile("v_mov_b32_dpp %0, %1 quad_perm:[1,1,3,3] row_mask:0x2 bank_mask:0xf\n\t"
+                     "v_permlane16_b32 %0, %0, %2, %2"
+                     : "+v"(x) : "v"(a), "s"(0xECA86420u));
+        return x;
+    }
+#endif
+    return r2d_wmma_a_x(r2d_wmma_a_y(a));
+}
+#define R2D_DPP8(e) " dpp8:[" #e "," #e "," #e "," #e "," #e "," #e "," #e "," #e "]"
+// acc[e] += dot(lane (L & ~7) + e of x, b) for e = 0..7; the first carries the pins
+#define R2D_WMMA_DOTS8(OP, acc, xk, bk, ...)                                                       \
+    asm(OP " %0, %1, %2" R2D_DPP8(0) : "+v"(acc[0]) : "v"(xk), "v"(bk) __VA_ARGS__);               \
+    asm(OP " %0, %1, %2" R2D_DPP8(1) : "+v"(acc[1]) : "v"(xk), "v"(bk));                           \
+    asm(OP " %0, %1, %2" R2D_DPP8(2) : "+v"(acc[2]) : "v"(xk), "v"(bk));                           \
+    asm(OP " %0, %1, %2" R2D_DPP8(3) : "+v"(acc[3]) : "v"(xk), "v"(bk));                           \
+    asm(OP " %0, %1, %2" R2D_DPP8(4) : "+v"(acc[4]) : "v"(xk), "v"(bk));                           \
+    asm(OP " %0, %1, %2" R2D_DPP8(5) : "+v"(acc[5]) : "v"(xk), "v"(bk));                           \
+    asm(OP " %0, %1, %2" R2D_DPP8(6) : "+v"(acc[6]) : "v"(xk), "v"(bk));                           \
+    asm(OP " %0, %1, %2" R2D_DPP8(7) : "+v"(acc[7]) : "v"(xk), "v"(bk))
+// lane (L & ~7) + e of v, e = 0..7, into out[e] (the int8 forms whose dot has no DPP)
+#define R2D_WMMA_BCAST8(out, v, ...)                                                               \
+    asm("v_mov_b32_dpp %0, %1" R2D_DPP8(0) : "=v"(out[0]) : "v"(v) __VA_ARGS__);                   \
+    asm("v_mov_b32_dpp %0, %1" R2D_DPP8(1) : "=v"(out[1]) : "v"(v));                               \
+    asm("v_mov_b32_dpp %0, %1" R2D_DPP8(2) : "=v"(out[2]) : "v"(v));                               \
+    asm("v_mov_b32_dpp %0, %1" R2D_DPP8(3) : "=v"(out[3]) : "v"(v));                               \
+    asm("v_mov_b32_dpp %0, %1" R2D_DPP8(4) : "=v"(out[4]) : "v"(v));                               \
+    asm("v_mov_b32_dpp %0, %1" R2D_DPP8(5) : "=v"(out[5]) : "v"(v));                               \
+    asm("v_mov_b32_dpp %0, %1" R2D_DPP8(6) : "=v"(out[6]) : "v"(v));                               \
+    asm("v_mov_b32_dpp %0, %1" R2D_DPP8(7) : "=v"(out[7]) : "v"(v))
+
 template <bool ASIGN, bool BSIGN, typename V4I, typename V8I>
 __device__ __forceinline__ V8I r2d_wmma_iu8(V4I a, V4I b, V8I c) {
     int av[4], bv[4], acc[8];
@@ -471,86 +553,59 @@ __device__ __forceinline__ V8I r2d_wmma_iu8(V4I a, V4I b, V8I c) {
     __builtin_memcpy(bv, &b, 16);
     __builtin_memcpy(acc, &c, 32);
 #if defined(__HIP_DEVICE_COMPILE__)
+    // unsigned A times signed B is computed as (A ^ 0x80) . B + 128 * sum(B)
+    const uint32_t aflip = (!ASIGN && BSIGN) ? 0x80808080u : 0u;
+    uint32_t xk = r2d_wmma_place_a((uint32_t)av[0] ^ aflip);
     if constexpr (ASIGN && BSIGN) {
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const int ak = av[k], bk = bv[k];
-            int ash = ak;
-            asm("v_mov_b32_dpp %0, %1 row_shl:1 row_mask:0x2 bank_mask:0xf bound_ctrl:1"
-                : "+v"(ash) : "v"(ak));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:0  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[0]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:2  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[1]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:4  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[2]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:6  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[3]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:8  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[4]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[5]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[6]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[7]) : "v"(ash), "v"(bk));
+            const int bk = bv[k];
+            const uint32_t xn = k + 1 < 4 ? r2d_wmma_place_a((uint32_t)av[k + 1]) : xk;
+            R2D_WMMA_DOTS8("v_dot4c_i32_i8_dpp", acc, xk, bk, , "v"(xn));
+            xk = xn;
         }
     } else if constexpr (!ASIGN && !BSIGN) {
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const int ak = av[k], bk = bv[k];
-            int ash = ak;
-            asm("v_mov_b32_dpp %0, %1 row_shl:1 row_mask:0x2 bank_mask:0xf bound_ctrl:1"
-                : "+v"(ash) : "v"(ak));
-            acc[0] = r2d_udot4(__builtin_amdgcn_update_dpp(0, ash, 0x150, 0xf, 0xf, true), bk, acc[0]);
-            acc[1] = r2d_udot4(__builtin_amdgcn_update_dpp(0, ash, 0x152, 0xf, 0xf, true), bk, acc[1]);
-            acc[2] = r2d_udot4(__builtin_amdgcn_update_dpp(0, ash, 0x154, 0xf, 0xf, true), bk, acc[2]);
-            acc[3] = r2d_udot4(__builtin_amdgcn_update_dpp(0, ash, 0x156, 0xf, 0xf, true), bk, acc[3]);
-            acc[4] = r2d_udot4(__builtin_amdgcn_update_dpp(0, ash, 0x158, 0xf, 0xf, true), bk, acc[4]);
-            acc[5] = r2d_udot4(__builtin_amdgcn_update_dpp(0, ash, 0x15a, 0xf, 0xf, true), bk, acc[5]);
-            acc[6] = r2d_udot4(__builtin_amdgcn_update_dpp(0, ash, 0x15c, 0xf, 0xf, true), bk, acc[6]);
-            acc[7] = r2d_udot4(__builtin_amdgcn_update_dpp(0, ash, 0x15e, 0xf, 0xf, true), bk, acc[7]);
+            const int bk = bv[k];
+            const uint32_t xn = k + 1 < 4 ? r2d_wmma_place_a((uint32_t)av[k + 1]) : xk;
+            int ae[8];
+            R2D_WMMA_BCAST8(ae, xk, , "v"(xn));
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[e] = r2d_udot4(ae[e], bk, acc[e]);
+            xk = xn;
         }
     } else if constexpr (ASIGN && !BSIGN) {
+        // signed A times unsigned B is computed as A . (B ^ 0x80) + 128 * sum(A). 128 * sum(A) is
+        // read like A: the last step places it (pinned ahead of its reads), and each acc[e] adds
+        // it with one v_add_nc_u32 dpp8 (no temporaries, so nothing for the caller to keep live)
         int acorr = 0;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const int ak = av[k];
             const int bk = bv[k] ^ (int)0x80808080u;
-            acorr = r2d_sdot4(ak, 0x01010101, acorr);
-            int ash = ak;
-            asm("v_mov_b32_dpp %0, %1 row_shl:1 row_mask:0x2 bank_mask:0xf bound_ctrl:1"
-                : "+v"(ash) : "v"(ak));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:0  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[0]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:2  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[1]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:4  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[2]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:6  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[3]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:8  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[4]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[5]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[6]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[7]) : "v"(ash), "v"(bk));
+            acorr = r2d_sdot4(av[k], 0x01010101, acorr);
+            const uint32_t xn =
+                r2d_wmma_place_a(k + 1 < 4 ? (uint32_t)av[k + 1] : (uint32_t)acorr << 7);
+            R2D_WMMA_DOTS8("v_dot4c_i32_i8_dpp", acc, xk, bk, , "v"(xn));
+            xk = xn;
         }
-        int ac_sh = acorr;
-        asm("v_mov_b32_dpp %0, %1 row_shl:1 row_mask:0x2 bank_mask:0xf bound_ctrl:1"
-            : "+v"(ac_sh) : "v"(acorr));
-        acc[0] += __builtin_amdgcn_update_dpp(0, ac_sh, 0x150, 0xf, 0xf, true) << 7;
-        acc[1] += __builtin_amdgcn_update_dpp(0, ac_sh, 0x152, 0xf, 0xf, true) << 7;
-        acc[2] += __builtin_amdgcn_update_dpp(0, ac_sh, 0x154, 0xf, 0xf, true) << 7;
-        acc[3] += __builtin_amdgcn_update_dpp(0, ac_sh, 0x156, 0xf, 0xf, true) << 7;
-        acc[4] += __builtin_amdgcn_update_dpp(0, ac_sh, 0x158, 0xf, 0xf, true) << 7;
-        acc[5] += __builtin_amdgcn_update_dpp(0, ac_sh, 0x15a, 0xf, 0xf, true) << 7;
-        acc[6] += __builtin_amdgcn_update_dpp(0, ac_sh, 0x15c, 0xf, 0xf, true) << 7;
-        acc[7] += __builtin_amdgcn_update_dpp(0, ac_sh, 0x15e, 0xf, 0xf, true) << 7;
+        asm("v_add_nc_u32_dpp %0, %1, %0" R2D_DPP8(0) : "+v"(acc[0]) : "v"(xk));
+        asm("v_add_nc_u32_dpp %0, %1, %0" R2D_DPP8(1) : "+v"(acc[1]) : "v"(xk));
+        asm("v_add_nc_u32_dpp %0, %1, %0" R2D_DPP8(2) : "+v"(acc[2]) : "v"(xk));
+        asm("v_add_nc_u32_dpp %0, %1, %0" R2D_DPP8(3) : "+v"(acc[3]) : "v"(xk));
+        asm("v_add_nc_u32_dpp %0, %1, %0" R2D_DPP8(4) : "+v"(acc[4]) : "v"(xk));
+        asm("v_add_nc_u32_dpp %0, %1, %0" R2D_DPP8(5) : "+v"(acc[5]) : "v"(xk));
+        asm("v_add_nc_u32_dpp %0, %1, %0" R2D_DPP8(6) : "+v"(acc[6]) : "v"(xk));
+        asm("v_add_nc_u32_dpp %0, %1, %0" R2D_DPP8(7) : "+v"(acc[7]) : "v"(xk));
     } else {
         int bcorr = 0;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const int ak = av[k] ^ (int)0x80808080u;
             const int bk = bv[k];
             bcorr = r2d_sdot4(0x01010101, bk, bcorr);
-            int ash = ak;
-            asm("v_mov_b32_dpp %0, %1 row_shl:1 row_mask:0x2 bank_mask:0xf bound_ctrl:1"
-                : "+v"(ash) : "v"(ak));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:0  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[0]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:2  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[1]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:4  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[2]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:6  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[3]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:8  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[4]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[5]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[6]) : "v"(ash), "v"(bk));
-            asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[7]) : "v"(ash), "v"(bk));
+            const uint32_t xn = k + 1 < 4 ? r2d_wmma_place_a((uint32_t)av[k + 1] ^ aflip) : xk;
+            R2D_WMMA_DOTS8("v_dot4c_i32_i8_dpp", acc, xk, bk, , "v"(xn));
+            xk = xn;
         }
 #pragma unroll
         for (int e = 0; e < 8; ++e) acc[e] += (bcorr << 7);
@@ -571,20 +626,13 @@ __device__ __forceinline__ V8F r2d_wmma_f16(V16H a, V16H b, V8F c) {
     __builtin_memcpy(bu, &b, 32);
     __builtin_memcpy(acc, &c, 32);
 #if defined(__HIP_DEVICE_COMPILE__)
+    uint32_t xk = r2d_wmma_place_a(au[0]);
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        const uint32_t ak = au[k], bk = bu[k];
-        uint32_t ash = ak;
-        asm("v_mov_b32_dpp %0, %1 row_shl:1 row_mask:0x2 bank_mask:0xf bound_ctrl:1"
-            : "+v"(ash) : "v"(ak));
-        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:0  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[0]) : "v"(ash), "v"(bk));
-        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:2  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[1]) : "v"(ash), "v"(bk));
-        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:4  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[2]) : "v"(ash), "v"(bk));
-        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:6  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[3]) : "v"(ash), "v"(bk));
-        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:8  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[4]) : "v"(ash), "v"(bk));
-        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[5]) : "v"(ash), "v"(bk));
-        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[6]) : "v"(ash), "v"(bk));
-        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[7]) : "v"(ash), "v"(bk));
+        const uint32_t bk = bu[k];
+        const uint32_t xn = k + 1 < 8 ? r2d_wmma_place_a(au[k + 1]) : xk;
+        R2D_WMMA_DOTS8("v_dot2c_f32_f16_dpp", acc, xk, bk, , "v"(xn));
+        xk = xn;
     }
 #endif
     V8F out;
@@ -592,7 +640,7 @@ __device__ __forceinline__ V8F r2d_wmma_f16(V16H a, V16H b, V8F c) {
     return out;
 }
 
-/* Half-height f16 WMMA for M <= 8: computes only rows 0..7 (acc[0..3], row_share 0/2/4/6).
+/* Half-height f16 WMMA for M <= 8: computes only rows 0..7 (acc[0..3], dpp8 selectors 0..3).
  * Bit-identical on rows 0..7 to r2d_wmma_f16 while halving the dot instructions. */
 template <typename V16H, typename V8F>
 __device__ __forceinline__ V8F r2d_wmma_f16_m8(V16H a, V16H b, V8F c) {
@@ -602,16 +650,17 @@ __device__ __forceinline__ V8F r2d_wmma_f16_m8(V16H a, V16H b, V8F c) {
     __builtin_memcpy(bu, &b, 32);
     __builtin_memcpy(acc, &c, 32);
 #if defined(__HIP_DEVICE_COMPILE__)
+    uint32_t xk = r2d_wmma_place_a(au[0]);
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        const uint32_t ak = au[k], bk = bu[k];
-        uint32_t ash = ak;
-        asm("v_mov_b32_dpp %0, %1 row_shl:1 row_mask:0x2 bank_mask:0xf bound_ctrl:1"
-            : "+v"(ash) : "v"(ak));
-        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:0  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[0]) : "v"(ash), "v"(bk));
-        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:2  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[1]) : "v"(ash), "v"(bk));
-        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:4  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[2]) : "v"(ash), "v"(bk));
-        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:6  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[3]) : "v"(ash), "v"(bk));
+        const uint32_t bk = bu[k];
+        const uint32_t xn = k + 1 < 8 ? r2d_wmma_place_a(au[k + 1]) : xk;
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2" R2D_DPP8(0)
+            : "+v"(acc[0]) : "v"(xk), "v"(bk), "v"(xn));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2" R2D_DPP8(1) : "+v"(acc[1]) : "v"(xk), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2" R2D_DPP8(2) : "+v"(acc[2]) : "v"(xk), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2" R2D_DPP8(3) : "+v"(acc[3]) : "v"(xk), "v"(bk));
+        xk = xn;
     }
 #endif
     V8F out;
@@ -619,7 +668,7 @@ __device__ __forceinline__ V8F r2d_wmma_f16_m8(V16H a, V16H b, V8F c) {
     return out;
 }
 
-template <typename V16BF, typename V8F>
+template <bool FRESH = false, typename V16BF, typename V8F>
 __device__ __forceinline__ V8F r2d_wmma_bf16(V16BF a, V16BF b, V8F c) {
     uint32_t au[8], bu[8];
     float acc[8];
@@ -627,35 +676,29 @@ __device__ __forceinline__ V8F r2d_wmma_bf16(V16BF a, V16BF b, V8F c) {
     __builtin_memcpy(bu, &b, 32);
     __builtin_memcpy(acc, &c, 32);
 #if defined(__HIP_DEVICE_COMPILE__)
+    /* bf16 is fp32's top half, so each placed A splits into two fp32 values, VALU results that are
+     * read through DPP. Each is made half a step (8 fmacs) ahead and pinned there: step k's a1
+     * during its a0 half, step k + 1's placed A and a0 during step k's a1 half. */
+    uint32_t x = r2d_wmma_place_a<FRESH>(au[0]);
+    float a0 = __uint_as_float(x << 16), a1 = __uint_as_float(x & 0xFFFF0000u);
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        const uint32_t ak = au[k], bk = bu[k];
-        uint32_t ash = ak;
-        asm("v_mov_b32_dpp %0, %1 row_shl:1 row_mask:0x2 bank_mask:0xf bound_ctrl:1"
-            : "+v"(ash) : "v"(ak));
-        const float a0 = __uint_as_float(ash << 16);
-        const float a1 = __uint_as_float(ash & 0xFFFF0000u);
+        const uint32_t bk = bu[k];
         const float b0 = __uint_as_float(bk << 16);
         const float b1 = __uint_as_float(bk & 0xFFFF0000u);
-        asm("v_fmac_f32_dpp %0, %1, %2 row_share:0  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[0]) : "v"(a0), "v"(b0));
-        asm("v_fmac_f32_dpp %0, %1, %2 row_share:2  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[1]) : "v"(a0), "v"(b0));
-        asm("v_fmac_f32_dpp %0, %1, %2 row_share:4  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[2]) : "v"(a0), "v"(b0));
-        asm("v_fmac_f32_dpp %0, %1, %2 row_share:6  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[3]) : "v"(a0), "v"(b0));
-        asm("v_fmac_f32_dpp %0, %1, %2 row_share:8  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[4]) : "v"(a0), "v"(b0));
-        asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[5]) : "v"(a0), "v"(b0));
-        asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[6]) : "v"(a0), "v"(b0));
-        asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[7]) : "v"(a0), "v"(b0));
-        asm("v_fmac_f32_dpp %0, %1, %2 row_share:0  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[0]) : "v"(a1), "v"(b1));
-        asm("v_fmac_f32_dpp %0, %1, %2 row_share:2  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[1]) : "v"(a1), "v"(b1));
-        asm("v_fmac_f32_dpp %0, %1, %2 row_share:4  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[2]) : "v"(a1), "v"(b1));
-        asm("v_fmac_f32_dpp %0, %1, %2 row_share:6  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[3]) : "v"(a1), "v"(b1));
-        asm("v_fmac_f32_dpp %0, %1, %2 row_share:8  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[4]) : "v"(a1), "v"(b1));
-        asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[5]) : "v"(a1), "v"(b1));
-        asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[6]) : "v"(a1), "v"(b1));
-        asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[7]) : "v"(a1), "v"(b1));
+        if (k > 0) a1 = __uint_as_float(x & 0xFFFF0000u);
+        R2D_WMMA_DOTS8("v_fmac_f32_dpp", acc, a0, b0, , "v"(a1));
+        if (k + 1 < 8) {
+            x = r2d_wmma_place_a<FRESH>(au[k + 1]);
+            a0 = __uint_as_float(x << 16);
+        }
+        R2D_WMMA_DOTS8("v_fmac_f32_dpp", acc, a1, b1, , "v"(a0));
     }
 #endif
     V8F out;
     __builtin_memcpy(&out, acc, 32);
     return out;
 }
+#undef R2D_WMMA_BCAST8
+#undef R2D_WMMA_DOTS8
+#undef R2D_DPP8

@@ -676,7 +676,7 @@ void r2d_attn_ps_kernel(const uint16_t* __restrict__ gq, const uint16_t* __restr
 }
 
 // Full-rate non-DPP v_dot4c_i32_i8 attention kernel for gfx1030 (HD=128, GQA=1, qk=i8, pv=bf16).
-// Eliminates RDNA2's half-rate DPP16 WMMA overhead on both Q.K and P.V:
+// Avoids the emulated WMMA's cross-lane (DPP) moves on both Q.K and P.V:
 //   * 8 waves (256 threads, BQ=128 queries/WG, TILE=64 keys/tile), 43.75 KiB LDS
 //   * Each lane owns a 4x8 outer-product tile (32 non-DPP r2d_sdot4 per 3 ds_read_b128)
 //   * V is quantized on the fly to per-(dim, 32-key half-tile) int8 (0 cross-lane shuffles)
