@@ -588,6 +588,10 @@ public:
     /* Retire an uncommitted reservation whose step save was skipped (request cancelled, missing
      * drafter window, or disk staging backpressure). Leaves already-valid snapshots untouched. */
     void abort_checkpoint(const BlockHash& prefix);
+    /* The snapshot for `prefix` may hold stale upper-layer windows (prompt-tail prefill,
+     * rad_prefill_tail_register): deepest_ckpt offers it only to a prompt that ends at least the
+     * registered rows past it. */
+    void mark_partial(const BlockHash& prefix);
     /* Every checkpoint of a session, ascending. */
     std::vector<int64_t> checkpoints(uint64_t session) const;
     /* Apply the retention policy to one session now, keeping also what a lookup resumed from
@@ -654,6 +658,11 @@ private:
          * planned and the copy after the step that computes it; in between the slot still holds
          * the previous tenant's state and must not be handed out. */
         bool      valid = false;
+        /* Written by a prompt-tail prefill below the point its upper layers were exact
+         * (mark_partial). */
+        bool      partial = false;
+        bool      partial_next = false;   /* the save in flight is partial: becomes `partial` at
+                                           * commit, dropped at abort (the slot keeps its old flag) */
         /* Marked for retirement by clear() / drop_vram() while pinned in handed_ or reserved_:
          * invisible to lookups and retired as soon as the pin clears (commit/abort or begin_step). */
         bool      doomed = false;
@@ -706,7 +715,8 @@ private:
      * distinct snapshot positions deepest-first (ck_positions_) rather than either every snapshot
      * or every block of the chain. */
     std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator
-    deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit) const;
+    deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit,
+                 int64_t n_tokens = INT64_MAX) const;
     static double idle_s(uint64_t used_ns);
 
     KVManager*  kv_ = nullptr;

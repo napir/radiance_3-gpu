@@ -199,6 +199,12 @@ struct SchedReq {
     uint32_t export_gen = 0;
     uint32_t export_copy_gen = 0;      /* generation that owns export_copy */
     uint32_t export_snap_gen = 0;      /* generation that owns export_snap_copy */
+    /* Prompt-tail prefill (rad_prefill_tail_register): `ptail_dirty` once a chunk of this
+     * sequence may have skipped the upper layers, or it resumed from a snapshot that may have;
+     * `ptail_from` is then the first row of the first chunk that ran every layer (-1 before one).
+     * Upper-layer windows are exact only from ptail_from + rows on (Scheduler::ptail_mark). */
+    bool     ptail_dirty = false;
+    int64_t  ptail_from = -1;
     int64_t  export_cursor = -1;     /* next entry index to stream out (-1 -> parcel.first_entry()) */
 
     /* The whole sequence is prompt ++ output; n_computed indexes into it. */
@@ -1247,6 +1253,9 @@ private:
     void close_request(SchedReq& s, ReqState st, const char* reason, bool defer_free = false,
                        bool publish = true, int status = RAD_OK, const char* why = nullptr);
     void reserve_ckpt(StepEntry& e, const Request& r, int64_t pos, int32_t tok);
+    /* After planning: track each prefill's prompt-tail state and mark the window snapshots this
+     * step writes where its upper layers may be stale as partial (rad_prefill_tail_register). */
+    void ptail_mark();
     /* What reap() does once nothing points at the slot: give the blocks back, forget the id,
      * destroy the Request and return the slot. Called by reap() directly, or by the sweep in
      * commit() for a request whose reap arrived while something still pointed at it. */

@@ -1060,6 +1060,28 @@ int rad_lane_join(RadCtx* c, int from, int to);
  * the status it set, so a helper can `return rad_step_fail(...)`. */
 int rad_step_fail(RadCtx* c, const char* what);
 
+/* Prompt-tail prefill (opt-in, an architecture asks for it). Some models keep no per-row state of
+ * their own above a layer `cut` beyond a short sliding window: their upper layers read the cache a
+ * lower layer wrote (DeepSeek-V4.1's YOCO layers 21-39 read layer 20's). A prompt row far enough
+ * before the end of its prefill then influences neither the final state nor the next token through
+ * those layers, and a prefill chunk made only of such rows can stop after `cut`.
+ *
+ * rad_prefill_tail_register(rows, cone): the plugin declares, once at declare time, its window
+ * cone -- with every layer run from row S on, the rows from S + cone on are exact in every layer's
+ * window and the drafter's -- and `rows` >= cone, how far before the end of a prefill a chunk must
+ * end to skip (0 turns the mode off). The core then marks each trunk prefill step whose chunk ends
+ * at least that far before its sequence's prefill target as skippable (further under --prefix-resume
+ * exact, so the prompt's tail snapshot stays exact), marks window snapshots below S + cone as
+ * partial (a hit resumes from one only for a prompt at least `cone` past it), and keeps such steps
+ * out of recorded passes.
+ *
+ * rad_prefill_tail_skip(step): nonzero when the trunk step `step` (RadBatch::step) is a single
+ * prefill sequence whose rows all lie at least `rows` before its prefill target, so the plugin may
+ * stop after `cut`. Valid while the batch is. Older engines lack both symbols; a plugin binds them
+ * weakly and runs every layer when they are absent. */
+void rad_prefill_tail_register(int64_t rows, int64_t cone);
+int  rad_prefill_tail_skip(int64_t step);
+
 /* A step with a checkpoint inside it (RadBatch::ckpt_cut): copy layer `layer`'s state of the
  * stateful KV group `group` -- the sequence's committed slot as the issue stands -- into the
  * engine's checkpoint stage, on the current lane's stream. Called between the two pieces of the

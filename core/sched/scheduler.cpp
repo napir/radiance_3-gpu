@@ -1,6 +1,7 @@
 /* scheduler.cpp -- one decision per step. See scheduler.h for the shape and spec §7.1 for why.
  */
 #include "scheduler.h"
+#include "ptail.h"
 #include "rad_gdn_anchor.h"
 #include "mem/parcel.h"
 #include "mm/processor.h"
@@ -1258,6 +1259,67 @@ void Scheduler::reserve_ckpt(StepEntry& e, const Request& r, int64_t pos, int32_
     if (r.history_end > 0 && pos == r.history_end / geo_.quantum * geo_.quantum)
         RAD_DEBUG("request %llu: a snapshot at %lld, where its chat history ends (%lld)",
                   (unsigned long long)r.id, (long long)pos, (long long)r.history_end);
+}
+
+/* Prompt-tail prefill (rad_runtime.h, rad_prefill_tail_register). A trunk chunk ending `skip` or
+ * more rows before its sequence's prefill target may run without the architecture's upper layers
+ * (the batch builder decides per step, ptail_step_skippable). Those layers' windows then hold stale
+ * rows below the first chunk that ran them (ptail_from), and only from ptail_from + cone on are
+ * they exact again: a window snapshot below that does not describe the upper layers. It is marked
+ * partial, and a later prompt resumes from it only when that prompt ends at least `cone` past it,
+ * so its own rows re-derive the windows first (PrefixCache::deepest_ckpt).
+ *
+ * `skip` is the plugin's rows, or under --prefix-resume exact cone + one interval and a block, so
+ * the tail snapshot (at the last chunk's start, up to an interval and a block before the end) is
+ * always past ptail_from + cone and the next turn resumes from it as it would without the mode.
+ * Conservative throughout: a chunk counts as skipped when it is eligible, whether or not the step
+ * it lands in (mixed, several sequences) lets the plugin skip. */
+void Scheduler::ptail_mark() {
+    const int64_t cone = ptail::cone(), reg = ptail::registered_rows();
+    if (cone <= 0 || reg <= 0) {
+        ptail::set_skip_rows(0);
+        return;
+    }
+    int64_t skip = reg;
+    if (geo_.exact && geo_.window_ckpt && geo_.checkpoint_interval > 0)
+        skip = std::max<int64_t>(skip, cone + geo_.checkpoint_interval + 2 * std::max<int64_t>(geo_.quantum, 16));
+    if (ptail::skip_rows() != skip) {
+        RAD_INFO("prompt-tail prefill: prefill chunks ending %lld or more tokens before their end "
+                 "skip the upper layers (cone %lld); snapshots below a skip's cone are partial",
+                 (long long)skip, (long long)cone);
+        ptail::set_skip_rows(skip);
+    }
+    for (StepEntry& e : plan_.e) {
+        if (!e.req || e.slot < 0) continue;
+        SchedReq& s = *reqs_[(size_t)e.slot];
+        const int64_t c0 = e.ctx_len, c1 = c0 + e.n_tokens, target = s.seq_len();
+        if (e.is_prefill) {
+            if (e.ckpt_restore >= 0) {
+                /* A resume: the snapshot may be partial when it lies a cone or more before this
+                 * prompt's end (the only place one is handed out). */
+                s.ptail_dirty = target - c0 >= cone;
+                s.ptail_from = -1;
+            } else if (c0 == 0) {
+                s.ptail_dirty = false;       /* a cold start: no stale window behind it */
+                s.ptail_from = -1;
+            }
+            const bool eligible = !e.produces_token && e.n_spec == 0 && target - c1 >= skip;
+            if (eligible) {
+                s.ptail_dirty = true;
+                s.ptail_from = -1;
+            } else if (s.ptail_dirty && s.ptail_from < 0) {
+                s.ptail_from = c0;
+            }
+        }
+        if (e.ckpt_slot < 0 || e.ckpt_tok < 0 || !s.ptail_dirty) continue;
+        const int64_t pos = c0 + e.ckpt_tok + 1;
+        if (s.ptail_from < 0 || pos < s.ptail_from + cone) {
+            pc_->mark_checkpoint_partial(*e.req, pos);
+            RAD_DEBUG("request %llu: snapshot at %lld marked partial (prompt-tail prefill, upper "
+                      "layers exact from %lld)", (unsigned long long)e.req->id, (long long)pos,
+                      (long long)(s.ptail_from < 0 ? -1 : s.ptail_from + cone));
+        }
+    }
 }
 
 int Scheduler::fail_prefilling(const char* why) {
@@ -3682,6 +3744,7 @@ const RadBatch* Scheduler::step(int* status) {
     }
 
     if (plan_.e.empty()) { interleave_left_ = 0; held_prefill_ = 0; held_decode_ = 0; return nullptr; }
+    ptail_mark();
 
     /* Decode rows first, so each half is contiguous. The running loop walks `running_` in
      * priority order, interleaving the two kinds; sorted, a block can issue the recurrent path

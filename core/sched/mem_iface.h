@@ -335,6 +335,10 @@ struct IPrefixCache {
      * computes the state, so lookup does not offer the slot until this is called. */
     virtual void commit_checkpoint(const Request& r, int64_t pos) = 0;
     virtual void abort_checkpoint(const Request&, int64_t) {}
+    /* The snapshot reserved at `pos` will not describe the layers a prompt-tail prefill skipped
+     * (rad_prefill_tail_register): lookup hands it out only for a prompt that skips them there
+     * too. Scheduler::ptail_mark calls it after the reservation, before the step commits it. */
+    virtual void mark_checkpoint_partial(const Request&, int64_t) {}
 };
 
 /* ------------------------------------------------------------------ block geometry */
@@ -782,6 +786,10 @@ struct PCBinding final : IPrefixCache {
 
     void abort_checkpoint(const Request& r, int64_t pos) override {
         m->abort_checkpoint(prefix_hash(r, pos));
+    }
+
+    void mark_checkpoint_partial(const Request& r, int64_t pos) override {
+        m->mark_partial(prefix_hash(r, pos));
     }
 
 private:

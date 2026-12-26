@@ -281,8 +281,8 @@ __device__ __forceinline__ const uint16_t* ds_iptr(const DsScoreArgs& a, long bl
  * q then uniform, read through scalar loads). A thread holds its key as 128 floats. CH: the
  * chained form (r2d_chain.h), launched at decode heights when the row's `chain` is set; so for
  * every kernel below that takes it. */
-template <int HS, bool KF8, class CH>
-__global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
+template <int HS, bool KF8, class CH, bool Slice>
+__device__ __forceinline__ void ds41_index_score_exact(DsScoreArgs a, int col0, int global_c) {
     if (CH::on) r2d_chain_wait();
     constexpr int DM = 128, EPB = 256 / HS;
     float* part = (float*)r2d_ds41_sparse_dyn;       /* [H][EPB], HS > 1 */
@@ -291,18 +291,19 @@ __global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
     const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
     const int grp = wave / HS, sub = wave % HS;
     const int e = grp * 32 + lane;
-    const long jb = (long)blockIdx.x * EPB, j = jb + e;
+    const long lb = (long)blockIdx.x * EPB, local_j = lb + e;
+    const long jb = lb + (Slice ? (long)col0 : 0L), j = jb + e;
     const int hp = (a.H + HS - 1) / HS, h0 = sub * hp, h1 = min(a.H, h0 + hp);
     for (long m = blockIdx.y; m < a.M; m += gridDim.y) {
         float* srow = a.sc + m * a.sr;
         const long reach = m < a.Mv ? ((long)a.pos[m * a.ps] + 1) / a.ratio : 0;
         if (jb >= reach) {                           /* block-uniform: no key in this block */
-            if (sub == 0 && j < a.C) srow[j * a.scs] = -kDsInf;
+            if (sub == 0 && local_j < a.C) srow[local_j * a.scs] = -kDsInf;
             continue;
         }
         const int s = ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
         const uint16_t* kp = nullptr;
-        if (j < a.C && j < reach) {
+        if (local_j < a.C && (!Slice || j < global_c) && j < reach) {
             const long col = (j * a.ratio) / a.cbs;
             if (col < a.nbt) {
                 const long blk = a.bt[(long)s * a.btr + col * a.btc];
@@ -381,9 +382,18 @@ __global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
             }
             __syncthreads();
         }
-        if (sub == 0 && j < a.C) srow[j * a.scs] = kp ? ds_round_bf16(acc) : -kDsInf;
+        if (sub == 0 && local_j < a.C) srow[local_j * a.scs] = kp ? ds_round_bf16(acc) : -kDsInf;
     }
     if (CH::on) r2d_chain_done();
+}
+
+template <int HS, bool KF8, class CH>
+__global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
+    ds41_index_score_exact<HS, KF8, CH, false>(a, 0, a.C);
+}
+template <int HS, class CH>
+__global__ __launch_bounds__(256) void ds41_index_score_pos_kernel(DsScoreArgs a, int col0, int global_c) {
+    ds41_index_score_exact<HS, true, CH, true>(a, col0, global_c);
 }
 
 /* Prefill/multi-row tiled index_score for HS == 1, S == 1: 8 waves co-load & decode 32 keys into
@@ -922,6 +932,89 @@ __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_split2_kernel(D
                 });
         __syncthreads();
     }
+    if (CH::on) r2d_chain_done();
+}
+
+/* A single decode row, equal padded position ranges on each of four ranks.
+ * The score tensor is local; the cache and candidate block mask retain global coordinates. */
+constexpr int kDsPosK = 512;
+struct DsPosPairsArgs {
+    const float* score;
+    const int* keep;
+    const int* pos;
+    unsigned long long* out;
+    unsigned long long* scratch;
+    long scs, kcs;
+    int local_c, global_c, col0, ratio, nch;
+};
+struct DsPosKey {
+    const float* row;
+    const int* keep;
+    long scs, kcs;
+    int local0, global0;
+    __device__ __forceinline__ uint32_t operator()(uint32_t i) const {
+        const int j = global0 + (int)i;
+        if (keep && !(((uint32_t)keep[(long)(j >> 8) * kcs] >> ((j >> 3) & 31)) & 1u)) return 0u;
+        const float v = row[(long)(local0 + (int)i) * scs];
+        return v > -kDsInf ? ds_key(v) : 0u;
+    }
+};
+struct DsPackedKey {
+    const unsigned long long* p;
+    __device__ __forceinline__ uint32_t operator()(uint32_t i) const { return (uint32_t)(p[i] >> 32); }
+};
+constexpr int kDsPosChunk = 8192;
+template <class CH>
+__global__ __launch_bounds__(kDsSelThreads) void ds41_index_pos_pairs_kernel(DsPosPairsArgs a) {
+    __shared__ DsSelShared s;
+    __shared__ uint32_t cache[kDsCache];
+    if (CH::on) r2d_chain_wait();
+    const int local0 = (int)blockIdx.x * kDsPosChunk;
+    const int global0 = a.col0 + local0;
+    const long reach = min((long)a.global_c, max(0L, ((long)*a.pos + 1) / a.ratio));
+    const long n = max(0L, min(min((long)kDsPosChunk, (long)a.local_c - local0), reach - global0));
+    const DsPosKey get{a.score, a.keep, a.scs, a.kcs, local0, global0};
+    unsigned long long* out = a.nch == 1 ? a.out : a.scratch + (long)blockIdx.x * kDsPosK;
+    ds_select(get, (uint32_t)n, kDsPosK, cache, &s);
+    ds_emit(get, (uint32_t)n, cache, &s,
+            [&](uint32_t i, bool take, uint32_t o) {
+                if (take) out[o] = ((unsigned long long)cache[i] << 32) | (uint32_t)(global0 + (int)i);
+            },
+            [&](uint32_t tot) {
+                for (uint32_t t = tot + threadIdx.x; t < kDsPosK; t += kDsSelThreads) out[t] = 0ull;
+            });
+    if (CH::on) r2d_chain_done();
+}
+/* The packed list is in global position order with zero padding after each contiguous interval.
+ * The original selector's tie-to-lower-index rule is thus still tie-to-lower-global-position.
+ * Keep actual selected keys for the local merge; emit I32 IDs for the final TP4 merge. */
+struct DsPosMergeArgs {
+    const unsigned long long* input;
+    unsigned long long* pairs;
+    int* sel;
+    int n;
+};
+template <bool Pairs, class CH>
+__global__ __launch_bounds__(kDsSelThreads) void ds41_index_pos_merge_kernel(DsPosMergeArgs a) {
+    __shared__ DsSelShared s;
+    __shared__ uint32_t cache[kDsCache];
+    if (CH::on) r2d_chain_wait();
+    const DsPackedKey get{a.input};
+    uint32_t* c = a.n <= kDsCacheUse ? cache : nullptr;
+    ds_select(get, (uint32_t)a.n, kDsPosK, c, &s);
+    ds_emit(get, (uint32_t)a.n, c, &s,
+            [&](uint32_t i, bool take, uint32_t o) {
+                if (take) {
+                    if constexpr (Pairs) a.pairs[o] = a.input[i];
+                    else a.sel[o] = (int)(uint32_t)a.input[i];
+                }
+            },
+            [&](uint32_t tot) {
+                for (uint32_t t = tot + threadIdx.x; t < kDsPosK; t += kDsSelThreads) {
+                    if constexpr (Pairs) a.pairs[t] = 0ull;
+                    else a.sel[t] = -1;
+                }
+            });
     if (CH::on) r2d_chain_done();
 }
 
@@ -2038,7 +2131,36 @@ int index_score_emit(RadStream stream, const DsScoreArgs& s, int HS, bool kf8, d
     }
 }
 
-int index_score_body(const RadArgs* a, RadStream stream) {
+/* Four rank-major local slices, each a 16-byte multiple for the native f32 gather. */
+bool ds_pos_range(const RadArgs* a, long local, int* col0, int* global_c) {
+    if (!a || a->world_size != 4 || a->rank < 0 || a->rank >= 4) return false;
+    long long g = r2d_geti_or(a, "global_width", 0), start = r2d_geti_or(a, "position0", -1);
+    /* Registered graph: the local view contains L=4*ceil(live/16) words. All
+     * padded positions are past the one row's causal reach. The global mask's
+     * ceil(live/256) words equal ceil(4*L/256), including an odd last page. */
+    if (g == 0 && start == -1) {
+        if (local < 4 || local % 4 || local > INT_MAX / 8) return false;
+        g = 4ll * local;
+        start = (long long)a->rank * local;
+    }
+    if (g < 1 || g > INT_MAX / 2 || local != (g + 15) / 16 * 4 || start != (long long)a->rank * local)
+        return false;
+    *col0 = (int)start; *global_c = (int)g;
+    return true;
+}
+
+template <class CH>
+int index_score_pos_emit(RadStream stream, const DsScoreArgs& s, int HS, dim3 grid, uint32_t lds,
+                         int col0, int global_c) {
+    switch (HS) {
+        case 1: return R2D_EMIT(stream, (ds41_index_score_pos_kernel<1, CH>), grid, dim3(256), lds, s, col0, global_c);
+        case 2: return R2D_EMIT(stream, (ds41_index_score_pos_kernel<2, CH>), grid, dim3(256), lds, s, col0, global_c);
+        case 4: return R2D_EMIT(stream, (ds41_index_score_pos_kernel<4, CH>), grid, dim3(256), lds, s, col0, global_c);
+        default: return R2D_EMIT(stream, (ds41_index_score_pos_kernel<8, CH>), grid, dim3(256), lds, s, col0, global_c);
+    }
+}
+
+int index_score_body(const RadArgs* a, RadStream stream, bool slice = false) {
     if (!a || a->n_t < 7 || !a->t) return RAD_E_INVAL;
     const RadTensor &q = a->t[0], &w = a->t[1], &kc = a->t[2], &bt = a->t[3];
     const RadTensor &pos = a->t[4], &cu = a->t[5], &sc = a->t[6];
@@ -2117,6 +2239,17 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     while (HS < 8 && HS * 2 <= H && ((long)s.C * HS * 2 + 255) / 256 * s.M <= 1024 &&
            (long)H * (256 / (HS * 2)) * 4 <= 32768)
         HS *= 2;
+    if (slice) {
+        int col0 = 0, global_c = 0;
+        if (!kf8 || H != 32 || (ratio != 1 && ratio != 2) || s.M != 1 || s.Mv != 1 || s.S != 1 ||
+            q.shape[0] != 1 || part > 0 || sc.stride[1] != 1 || sc.stride[0] < s.C ||
+            !ds_pos_range(a, s.C, &col0, &global_c)) return R2D_NO(RAD_E_UNSUPPORTED);
+        const int epb = 256 / HS;
+        const dim3 grid((unsigned)((s.C + epb - 1) / epb), 1);
+        const uint32_t lds = HS > 1 ? (uint32_t)(H * epb * 4) : 0u;
+        return ds_chain(a, 1) ? index_score_pos_emit<r4dchain>(stream, s, HS, grid, lds, col0, global_c)
+                              : index_score_pos_emit<R2dUnchained>(stream, s, HS, grid, lds, col0, global_c);
+    }
     if (HS == 1 && s.S == 1 && s.Mv >= 8 && s.M >= 8) {
         const dim3 gt((unsigned)((s.C + 31) / 32),
                       (unsigned)(((s.M + 7) / 8) < 65535 ? ((s.M + 7) / 8) : 65535));
@@ -2251,6 +2384,57 @@ int index_topk_body(const RadArgs* a, RadStream stream) {
     const unsigned g = (unsigned)(t.M < 65535 ? t.M : 65535);
     if (chain) return R2D_EMIT(stream, ds41_index_topk_kernel<r4dchain>, dim3(g), dim3(kDsSelThreads), 0, t);
     return R2D_EMIT(stream, ds41_index_topk_kernel<R2dUnchained>, dim3(g), dim3(kDsSelThreads), 0, t);
+}
+
+int64_t index_pos_pairs_bytes(long local) {
+    if (local <= kDsPosChunk) return 0;
+    return ((local + kDsPosChunk - 1) / kDsPosChunk) * (int64_t)kDsPosK * 8;
+}
+int index_pos_pairs_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t != 4 || !a->t) return RAD_E_INVAL;
+    const RadTensor &sc = a->t[0], &keep = a->t[1], &pos = a->t[2], &out = a->t[3];
+    int col0 = 0, global_c = 0;
+    const long ratio = r2d_geti_or(a, "ratio", 0);
+    if (!sc.data || !pos.data || !out.data || sc.dtype != RAD_F32 || pos.dtype != RAD_I32 ||
+        (out.dtype != RAD_I64 && out.dtype != RAD_I32) ||
+        sc.rank != 2 || sc.shape[0] != 1 || sc.stride[1] != 1 || sc.stride[0] < sc.shape[1] ||
+        !ds_pos_range(a, sc.shape[1], &col0, &global_c) || (ratio != 1 && ratio != 2) ||
+        r2d_numel(&pos) != 1 || out.rank != 2 || out.shape[0] != 1 || out.shape[1] != (out.dtype == RAD_I64 ? kDsPosK : 2 * kDsPosK) ||
+        !rad_tensor_is_contiguous(&out) || !aligned(out.data, 8) || r2d_geti_or(a, "topk", 0) != kDsPosK)
+        return R2D_NO(RAD_E_SHAPE);
+    if (keep.data && (r2d_geti_or(a, "block", 0) != 8 || keep.dtype != RAD_I32 || keep.rank != 2 ||
+        keep.shape[0] != 1 || keep.shape[1] != keep_words(global_c, 8) || keep.stride[1] != 1))
+        return R2D_NO(RAD_E_SHAPE);
+    const long local = sc.shape[1];
+    const int64_t need = index_pos_pairs_bytes(local);
+    if (need && (!a->scratch || a->scratch_bytes < need || !aligned(a->scratch, 8))) return R2D_NO(RAD_E_SHAPE);
+    DsPosPairsArgs p{};
+    p.score = (const float*)sc.data; p.keep = keep.data ? (const int*)keep.data : nullptr; p.pos = (const int*)pos.data;
+    p.out = (unsigned long long*)out.data; p.scratch = (unsigned long long*)a->scratch;
+    p.scs = sc.stride[1]; p.kcs = keep.stride[1]; p.local_c = (int)local; p.global_c = global_c; p.col0 = col0;
+    p.ratio = (int)ratio; p.nch = (int)((local + kDsPosChunk - 1) / kDsPosChunk);
+    const bool chain = ds_chain(a, 1);
+    const dim3 grid((unsigned)p.nch), block(kDsSelThreads);
+    int rc = chain ? R2D_EMIT(stream, ds41_index_pos_pairs_kernel<r4dchain>, grid, block, 0, p)
+                   : R2D_EMIT(stream, ds41_index_pos_pairs_kernel<R2dUnchained>, grid, block, 0, p);
+    if (rc != RAD_OK || p.nch == 1) return rc;
+    const DsPosMergeArgs m{p.scratch, p.out, nullptr, p.nch * kDsPosK};
+    return chain ? R2D_EMIT(stream, (ds41_index_pos_merge_kernel<true, r4dchain>), dim3(1), block, 0, m)
+                 : R2D_EMIT(stream, (ds41_index_pos_merge_kernel<true, R2dUnchained>), dim3(1), block, 0, m);
+}
+int index_pos_merge_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t != 2 || !a->t || a->world_size != 4) return RAD_E_INVAL;
+    const RadTensor &p = a->t[0], &sel = a->t[1];
+    const bool packed = p.rank == 2 &&
+        ((p.dtype == RAD_I64 && p.shape[0] == 4 && p.shape[1] == kDsPosK) ||
+         (p.dtype == RAD_I32 && p.shape[0] == 1 && p.shape[1] == 8 * kDsPosK));
+    if (!p.data || !sel.data || !packed || sel.dtype != RAD_I32 ||
+        !rad_tensor_is_contiguous(&p) || !aligned(p.data, 8) ||
+        sel.rank != 2 || sel.shape[0] != 1 || sel.shape[1] != kDsPosK || sel.stride[1] != 1)
+        return R2D_NO(RAD_E_SHAPE);
+    const DsPosMergeArgs m{(const unsigned long long*)p.data, nullptr, (int*)sel.data, 4 * kDsPosK};
+    return ds_chain(a, 1) ? R2D_EMIT(stream, (ds41_index_pos_merge_kernel<false, r4dchain>), dim3(1), dim3(kDsSelThreads), 0, m)
+                          : R2D_EMIT(stream, (ds41_index_pos_merge_kernel<false, R2dUnchained>), dim3(1), dim3(kDsSelThreads), 0, m);
 }
 
 template <int HG, int DS, bool LF8, class CH>
@@ -2547,6 +2731,13 @@ extern "C" int r2d_rad_ds41_attn_sparse_sink(const RadArgs* a, RadStream stream)
     return attn_body(a, stream);
 }
 
+/* Position-sharded index attention launches, also used by the isolated direct fixture. */
+extern "C" int r2d_rad_ds41_index_score_pos(const RadArgs* a, RadStream stream) { return index_score_body(a, stream, true); }
+extern "C" int r2d_rad_ds41_index_pos_pairs(const RadArgs* a, RadStream stream) { return index_pos_pairs_body(a, stream); }
+extern "C" int64_t r2d_rad_ds41_index_pos_pairs_scratch(const RadArgs* a) {
+    return index_pos_pairs_bytes(r2d_geti_or(a, "width", 0));
+}
+extern "C" int r2d_rad_ds41_index_pos_merge(const RadArgs* a, RadStream stream) { return index_pos_merge_body(a, stream); }
 /* Isolated exact gather export; no registered serving row in this component. */
 extern "C" int r2d_rad_ds41_attn_materialize(const RadArgs* a, RadStream stream) {
     return attn_materialize_body(a, stream);

@@ -190,6 +190,7 @@ int PrefixCache::prepare_save(const std::string& identity, HostArena* ck_store, 
         std::vector<SaveSnapshot::Ck> cks;
         for (const auto& [h, c] : ck_by_prefix_) {
             if (!c.valid || c.slot < 0 || !want.count(h)) continue;
+            if (c.partial) continue;   /* prompt-tail prefill: upper windows stale; the flag is not on file */
             if (reserved(h)) continue;
             if (skip_ck_slots && skip_ck_slots->count(c.slot)) continue;
             const void* ptr = ck_store->at(c.slot);
@@ -370,6 +371,7 @@ int PrefixCache::save(const std::string& path, const std::string& identity,
     if (ck_bytes > 0 && ck_store) {
         for (const auto& [h, c] : ck_by_prefix_) {
             if (!c.valid || c.slot < 0 || !want.count(h)) continue;
+            if (c.partial) continue;   /* prompt-tail prefill: upper windows stale; the flag is not on file */
             const void* ptr = ck_store->at(c.slot);
             if (!ptr) continue;
             SaveSnapshot::Ck ck;

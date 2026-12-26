@@ -1083,6 +1083,9 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
     /* A step with a checkpoint inside it copies from addresses the engine armed for it
      * (Ctx::set_ckpt_snap), which no recording could replay. */
     if (b->ckpt_cut > 0) return 0;
+    /* A prompt-tail step (rad_prefill_tail_skip) issues a cut model under the same shape as a full
+     * step, which no key below tells apart: it runs live. */
+    if (b->draft_pass == 0 && rad_prefill_tail_skip(b->step)) return 0;
     uint64_t h = 0x9e3779b97f4a7c15ull;
     auto mix = [&](uint64_t v) {
         h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);

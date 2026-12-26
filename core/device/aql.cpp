@@ -5871,17 +5871,65 @@ void* pin_whole(int64_t bytes, const std::vector<hsa_agent_t>& cards) {
 /* Locks [p, p + len) in pieces of at most kPinPiece for every card, each mapped on the cards at
  * its host address. On failure sets the device error for `who` (asked for `bytes`), unlocks what
  * was locked and returns false; the mapping stays the caller's to unmap. */
+/* The CPU agent's coarse-grained global pool, for hsa_amd_memory_lock_to_pool (what HIP's
+ * hipExtHostRegisterCoarseGrained locks to); null where the runtime lists none. */
+hsa_amd_memory_pool_t* host_coarse_lock_pool() {
+    static hsa_amd_memory_pool_t pool{};
+    static bool have = false;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        auto cb = [](hsa_amd_memory_pool_t p, void* data) -> hsa_status_t {
+            auto* out = static_cast<std::pair<hsa_amd_memory_pool_t*, bool*>*>(data);
+            if (!*out->second &&
+                allocatable_global_pool(p, HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED)) {
+                *out->first = p;
+                *out->second = true;
+            }
+            return HSA_STATUS_SUCCESS;
+        };
+        std::pair<hsa_amd_memory_pool_t*, bool*> out{ &pool, &have };
+        hsa_amd_agent_iterate_memory_pools(G().cpu, cb, &out);
+    });
+    return have ? &pool : nullptr;
+}
+
 bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& cards,
                  const char* who) {
     const int pieces = (int)((len + kPinPiece - 1) / kPinPiece);
     int done = 0;
+    hsa_amd_memory_pool_t* coarse = rad_dev_pin_coarse_on() ? host_coarse_lock_pool() : nullptr;
+    if (rad_dev_pin_coarse_on() && !coarse) {
+        static std::once_flag warned;
+        std::call_once(warned, [] {
+            RAD_WARN("RADIANCE_HOST_POOL_COARSE: the runtime lists no coarse-grained host pool; "
+                     "the host pool stays fine-grained");
+        });
+    }
+    int coarse_pieces = 0;
     for (; done < pieces; ++done) {
         const int64_t off = (int64_t)done * kPinPiece;
         const int64_t n = std::min(kPinPiece, len - off);
         void* on_card = nullptr;
-        const hsa_status_t st = hsa_amd_memory_lock_to_pool(p + off, (size_t)n, cards.data(),
-                                                            (int)cards.size(), G().host_fine, 0,
-                                                            &on_card);
+        hsa_status_t st = HSA_STATUS_ERROR;
+        if (coarse) {
+            st = hsa_amd_memory_lock_to_pool(p + off, (size_t)n, cards.data(), (int)cards.size(),
+                                             *coarse, 0, &on_card);
+            if (st == HSA_STATUS_SUCCESS) {
+                ++coarse_pieces;
+            } else {
+                static std::once_flag warned;
+                const hsa_status_t why = st;
+                std::call_once(warned, [why] {
+                    RAD_WARN("RADIANCE_HOST_POOL_COARSE: the coarse-grained lock was refused (%s); "
+                             "the rest of the host pool stays fine-grained", hsa_why(why));
+                });
+                coarse = nullptr;
+                on_card = nullptr;
+            }
+        }
+        if (st != HSA_STATUS_SUCCESS)
+            st = hsa_amd_memory_lock_to_pool(p + off, (size_t)n, cards.data(), (int)cards.size(),
+                                             G().host_fine, 0, &on_card);
         if (st != HSA_STATUS_SUCCESS) {
             device_set_error("%s(%s): locking piece %d of %d (%s at +%s): %s", who,
                              humanb(bytes).c_str(), done + 1, pieces, humanb(n).c_str(),
@@ -5902,6 +5950,9 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
         for (int i = 0; i < done; ++i) (void)hsa_amd_memory_unlock(p + (int64_t)i * kPinPiece);
         return false;
     }
+    if (coarse_pieces > 0)
+        RAD_INFO("host pool: %d of %d pinned piece(s) (%s) locked coarse-grained "
+                 "(RADIANCE_HOST_POOL_COARSE)", coarse_pieces, pieces, humanb(len).c_str());
     return true;
 }
 

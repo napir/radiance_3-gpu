@@ -1,5 +1,6 @@
 /* prefix.cpp -- see prefix.h. */
 #include "mem/prefix.h"
+#include "sched/ptail.h"
 
 #include "mem/kvtier.h"
 
@@ -350,9 +351,16 @@ std::vector<BlockHash> PrefixCache::chain_all(const std::vector<int32_t>& tokens
  * few (the checkpoint interval's multiples and prompt tails) beside either the snapshot count or
  * a long chain's blocks, and the resumed snapshot is normally at or near the limit. */
 std::unordered_map<BlockHash, PrefixCache::Ckpt, BlockHashHash>::iterator
-PrefixCache::deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit) const {
+PrefixCache::deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit,
+                          int64_t n_tokens) const {
     if (block_size_ <= 0 || limit <= 0 || hs.empty() || ck_positions_.empty())
         return ck_by_prefix_.end();
+    /* A partial snapshot (prompt-tail prefill) holds stale upper-layer windows: it resumes only a
+     * prompt that ends at least the cone past it, whose own rows from there on make those windows
+     * exact again before anything reads them (Scheduler::ptail_mark). */
+    const int64_t ptail = ptail::cone();
+    const int64_t partial_max = ptail > 0 && n_tokens < INT64_MAX - ptail ? n_tokens - ptail
+                                                                           : INT64_MAX;
     const int64_t max_pos = std::min(limit, (int64_t)hs.size() * block_size_);
     for (auto pit = ck_positions_.upper_bound(max_pos); pit != ck_positions_.begin();) {
         --pit;
@@ -361,6 +369,7 @@ PrefixCache::deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit) const
         auto it = ck_by_prefix_.find(hs[(size_t)(pos / block_size_ - 1)]);
         if (it == ck_by_prefix_.end()) continue;
         const Ckpt& c = it->second;
+        if (c.partial && pos > partial_max) continue;
         if (!c.doomed && c.valid && c.slot >= 0 && c.pos == pos && (!kv_ || kv_->checkpoint_held(c.slot)))
             return it;
     }
@@ -413,7 +422,7 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     /* Back a full hit off by one entry so one token remains to compute a logit from. */
     if (matched * block_size_ >= (int64_t)tokens.size() && matched > 0) --matched;
 
-    auto deepest = [&](int64_t limit) { return deepest_ckpt(hs, limit); };
+    auto deepest = [&](int64_t limit) { return deepest_ckpt(hs, limit, (int64_t)tokens.size()); };
     /* Tokens a hit of `m` blocks lets a sequence skip: all of them, or with recurrent state only
      * up to the deepest checkpoint (Scheduler::admit_one resumes there). */
     auto reusable = [&](int64_t m) -> int64_t {
@@ -507,7 +516,7 @@ CacheHit PrefixCache::probe_hit(const std::vector<int32_t>& tokens,
 
     auto reusable = [&](int64_t m) -> int64_t {
         if (!has_linear_) return m * block_size_;
-        const auto b = deepest_ckpt(hs, m * block_size_);
+        const auto b = deepest_ckpt(hs, m * block_size_, (int64_t)tokens.size());
         return b == ck_by_prefix_.end() ? 0 : b->second.pos;
     };
     if (cap && matched > cap->tokens / block_size_) {
@@ -527,7 +536,7 @@ CacheHit PrefixCache::probe_hit(const std::vector<int32_t>& tokens,
         hit.n_linear_tokens = hit.n_attn_tokens;
         return hit;
     }
-    const auto best = deepest_ckpt(hs, hit.n_attn_tokens);
+    const auto best = deepest_ckpt(hs, hit.n_attn_tokens, (int64_t)tokens.size());
     if (best == ck_by_prefix_.end()) return hit;
     hit.n_linear_tokens = (int32_t)best->second.pos;
     hit.checkpoint_slot = best->second.slot;
@@ -727,7 +736,7 @@ int64_t PrefixCache::probe(const std::vector<int32_t>& tokens,
     }
     if (held) *held = m * block_size_;
     if (!has_linear_) return m * block_size_;
-    const auto best = deepest_ckpt(hs, m * block_size_);
+    const auto best = deepest_ckpt(hs, m * block_size_, (int64_t)tokens.size());
     return best == ck_by_prefix_.end() ? 0 : best->second.pos;
 }
 
@@ -816,7 +825,7 @@ std::vector<BlockHash> PrefixCache::restorable_from(const std::vector<int32_t>& 
     if (cut) *cut = true;
     int64_t keep = std::max<int64_t>(0, fit);
     if (has_linear_) {
-        const auto best = deepest_ckpt(hs, at[(size_t)keep] * block_size_);
+        const auto best = deepest_ckpt(hs, at[(size_t)keep] * block_size_, (int64_t)tokens.size());
         const int64_t upto = best == ck_by_prefix_.end() ? 0 : best->second.pos / block_size_;
         keep = std::lower_bound(at.begin(), at.begin() + keep, upto) - at.begin();
     }
@@ -1643,14 +1652,22 @@ void PrefixCache::commit_checkpoint(const BlockHash& prefix) {
     /* One that lost its slot since the reservation holds nothing to serve. */
     if (it->second.slot < 0) return;
     it->second.valid = true;
+    it->second.partial = it->second.partial_next;
+    it->second.partial_next = false;
     /* Tell the tiers (for the session view) only now that the slot holds this state. */
     if (tiers_) tiers_->note_snapshot(prefix, it->second.slot, it->second.pos);
+}
+
+void PrefixCache::mark_partial(const BlockHash& prefix) {
+    auto it = ck_by_prefix_.find(prefix);
+    if (it != ck_by_prefix_.end()) it->second.partial_next = true;
 }
 
 void PrefixCache::abort_checkpoint(const BlockHash& prefix) {
     reserved_.erase(std::remove(reserved_.begin(), reserved_.end(), prefix), reserved_.end());
     auto it = ck_by_prefix_.find(prefix);
     if (it == ck_by_prefix_.end()) return;
+    it->second.partial_next = false;
     if (it->second.doomed) {
         if (!handed(prefix)) {
             const uint64_t session = it->second.session;

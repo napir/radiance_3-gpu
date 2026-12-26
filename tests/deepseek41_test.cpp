@@ -1760,6 +1760,121 @@ TEST(ds41_vision_patch_weight_declares_column_pad_to_multiple_of_eight) {
     CHECK_EQ(patch_w->d.shape[1], (int64_t)592);
 }
 
+/* M1 position shard: actual dimension/range, global source mask, packed I32 gather.
+ * The fake model has one compression ratio and source layer1; source20 receives the
+ * same exclusion through c.cand in the real model. */
+TEST(ds41_index_position_shard_exact_graph) {
+    struct Env {
+        std::string prior, chain;
+        bool had=false, had_chain=false;
+        Env() {
+            if (const char* p=std::getenv("RADIANCE_DS41_INDEX_POS_SHARD")) { prior=p; had=true; }
+            if (const char* p=std::getenv("RADIANCE_DS41_CHAIN")) { chain=p; had_chain=true; }
+            unsetenv("RADIANCE_DS41_CHAIN");
+        }
+        ~Env() {
+            if (had) setenv("RADIANCE_DS41_INDEX_POS_SHARD",prior.c_str(),1);
+            else unsetenv("RADIANCE_DS41_INDEX_POS_SHARD");
+            if (had_chain) setenv("RADIANCE_DS41_CHAIN",chain.c_str(),1);
+            else unsetenv("RADIANCE_DS41_CHAIN");
+        }
+    } env;
+    for (int ratio : {1,2}) for (int rank=0;rank<4;++rank) {
+        Ds41Meta dm(ratio,false,false,4);
+        MetaKV mk(dm.meta);
+        mk.set("deepseek41.attention.output_group_count","4");
+        mk.set("deepseek41.expert_count","16"); mk.m.n_expert=16;
+        mk.set("deepseek41.attention.indexer.head_count","32");
+        mk.set("deepseek41.attention.indexer.source_layers","1,2,3");
+        mk.set("deepseek41.attention.indexer.top_k","512");
+        mk.set("deepseek41.attention.indexer.candidate_source_layer","1");
+        mk.set("deepseek41.attention.indexer.candidate_top_k_blocks","2048");
+        mk.set("deepseek41.attention.indexer.candidate_block_size","8");
+        RadBuildCtx build=ds41_ctx(RAD_F8E4M3,rank,4);
+        build.max_ctx=450560;
+        build.max_tok=2048;
+        auto configure=[&](RadBuilder& b){b.kv_block=ratio;ds41_encs(b);};
+        unsetenv("RADIANCE_DS41_INDEX_POS_SHARD");
+        RadBuilder off;configure(off);
+        REQUIRE_EQ(deepseek41::declare(&off,mk.meta(),&build),RAD_OK);
+        const auto off_hash=rad_fake::graph_hash(off);
+        CHECK(!deepseek41::models[rank]->index_pos);
+        CHECK_EQ(deepseek41::models[rank]->pos_pairs,rad_buf(0));
+        setenv("RADIANCE_DS41_INDEX_POS_SHARD","0",1);
+        RadBuilder zero;configure(zero);
+        REQUIRE_EQ(deepseek41::declare(&zero,mk.meta(),&build),RAD_OK);
+        CHECK_EQ(rad_fake::graph_hash(zero),off_hash);
+
+        setenv("RADIANCE_DS41_INDEX_POS_SHARD","1",1);
+        setenv("RADIANCE_DS41_CHAIN","1",1);
+        RadBuilder chain;configure(chain);
+        REQUIRE_EQ(deepseek41::declare(&chain,mk.meta(),&build),RAD_OK);
+        CHECK_EQ(rad_fake::graph_hash(chain),off_hash);
+        unsetenv("RADIANCE_DS41_CHAIN");
+
+        RadBuilder missing;configure(missing);missing.refuse.insert("index_score_pos");
+        REQUIRE_EQ(deepseek41::declare(&missing,mk.meta(),&build),RAD_OK);
+        CHECK_EQ(deepseek41::models[rank]->layers[2].i_pos_gather,rad_op(0));
+        RadBuilder b;configure(b);
+        REQUIRE_EQ(deepseek41::declare(&b,mk.meta(),&build),RAD_OK);
+        const auto& m=*deepseek41::models[rank];
+        REQUIRE(m.index_pos);
+        CHECK(m.layers[1].i_cand != 0);
+        CHECK_EQ(m.layers[1].i_pos_score,rad_op(0));
+        CHECK_EQ(m.layers[1].i_pos_gather,rad_op(0));
+        CHECK_EQ(b.bufs[m.pos_pairs-1].d.shape[1],1024);
+        CHECK_EQ(b.bufs[m.pos_allpairs-1].d.shape[1],4096);
+        auto long_decode=[&](int ctx) {
+            auto k=kit(b,{1},{});
+            k->pos[0]=ctx-1;k->ctxl[0]=ctx-1;k->used[0]=ctx;k->b.max_ctx_len=ctx;
+            return k;
+        };
+        auto long1=long_decode(204801),long2=long_decode(450003),short1=long_decode(199999);
+        auto prefill=kit(b,{}, {1},204800),multi=kit(b,{1,1},{}), mixed=kit(b,{1},{1},204800);
+        multi->b.max_ctx_len=204801;
+        auto verification=kit(b,{2},{});
+        verification->b.max_ctx_len=204801;
+        auto passes=run_passes(b,deepseek41::step,{long1.get(),long2.get(),short1.get(),prefill.get(),multi.get(),mixed.get(),verification.get()},rank,4);
+        REQUIRE(steps_ok(passes));
+        for (size_t i=0;i<passes.size();++i) {
+            const auto& calls=passes[i]->issues;
+            for (int l : {2,3}) {
+                const auto& L=m.layers[l];
+                REQUIRE(L.i_pos_score && L.i_pos_pairs && L.i_pos_gather && L.i_pos_merge);
+                int count=0;
+                for (size_t j=0;j<calls.size();++j) if (calls[j].op==L.i_pos_score) {
+                    ++count;REQUIRE(j+3<calls.size());
+                    CHECK_EQ(calls[j+1].op,L.i_pos_pairs);
+                    CHECK_EQ(calls[j+2].op,L.i_pos_gather);
+                    CHECK_EQ(calls[j+3].op,L.i_pos_merge);
+                    REQUIRE(i<2);
+                    const int64_t ctx=i==0?204801:450003;
+                    const int64_t live=(ctx+1)/ratio+1;
+                    const int64_t width=4*((live+15)/16);
+                    CHECK_EQ(calls[j].n,1);
+                    CHECK_EQ(calls[j].opd[6].rows,1);
+                    CHECK_EQ(calls[j].opd[6].cols,width);
+                    CHECK_EQ(calls[j+1].opd[1].handle,m.keep);
+                    CHECK_EQ(calls[j+1].opd[1].cols,(live+255)/256);
+                    CHECK_EQ(calls[j+2].n,1024);
+                    CHECK_EQ(calls[j+2].opd[0].handle,m.pos_pairs);
+                    CHECK_EQ(calls[j+2].opd[1].handle,m.pos_allpairs);
+                    CHECK_EQ(calls[j+3].opd[1].handle,m.sel);
+                }
+                CHECK_EQ(count,i<2?1:0);
+            }
+            int producer=0;
+            for (const auto& c:calls) if (c.op==m.layers[1].i_cand) ++producer;
+            CHECK_EQ(producer,1);
+        }
+        RadBuildCtx probe=build;probe.max_tok=256;probe.shape_probe=1;
+        RadBuilder small;configure(small);
+        REQUIRE_EQ(deepseek41::declare(&small,mk.meta(),&probe),RAD_OK);
+        CHECK_EQ(ops_differing(b,small,256),0);
+        CHECK_EQ(small.bufs[m.pos_pairs-1].d.shape[1],1024);
+    }
+}
+
 TEST(ds41_decode_index_shardq_exact_row_mapping) {
     struct Env {
         std::string prior;

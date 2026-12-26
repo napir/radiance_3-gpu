@@ -27,6 +27,16 @@ static const RadConstraint cDs41IndexTopk[] = {
     C_LE("topk", 1073741823), C_GE("ratio", 1),
 };
 
+static const RadConstraint cDs41IndexScorePos[] = {
+    C_P2P, C_EQ("M", 1), C_EQ("heads", 32), C_EQ("dim", 128), C_GE("ratio", 1), C_LE("ratio", 2),
+    C_GE("width", 4), C_LE("width", 268435452), C_DIV("width", 4),
+    C_IN("dtype", "bf16"), C_IN("key_format", "e4m3_ue8m0_32"),
+};
+static const RadConstraint cDs41IndexPosPairs[] = {
+    C_P2P, C_EQ("M", 1), C_EQ("topk", 512), C_GE("ratio", 1), C_LE("ratio", 2),
+    C_GE("width", 4), C_LE("width", 268435452), C_DIV("width", 4),
+};
+static const RadConstraint cDs41IndexPosMerge[] = { C_P2P, C_EQ("M", 1), C_EQ("topk", 512) };
 static const RadConstraint cDs41AttnMaterialize[] = {
     C_P2P, C_EQ("M", 5), C_EQ("dim", 512), C_EQ("topk", 512),
     C_GE("ratio", 1), C_LE("ratio", 2), C_GE("width", 1), C_LE("width", 1073741823),
@@ -72,6 +82,27 @@ static const RadConstraint cDs41AttnMaterialize[] = {
   nullptr, nullptr, r2d_rad_ds41_index_topk, r2d_rad_ds41_index_topk_scratch, nullptr, nullptr,
   r2d_shape_index_topk },
 
+{ "ds41_index_score_pos_d128", "index_score_pos", "attn",
+  "exact M1 index score over a rank's contiguous quarter of global positions",
+  "TP4 P2P; 32 heads, dim128, ratio1 or2; width is padded local score width",
+  "bf16 q, w; E4M3 UE8M0 keys; f32 scores",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cDs41IndexScorePos), NOTUNE,
+  nullptr, nullptr, r2d_rad_ds41_index_score_pos, nullptr, nullptr, nullptr,
+  r2d_shape_index_score_pos },
+{ "ds41_index_pos_pairs", "index_pos_pairs", "select",
+  "local exact top512 pairs: score key and global position, ascending position",
+  "TP4 P2P; M1, optional global block8 keep, local score width multiple of4",
+  "f32 scores, i32 mask and positions, 1024 i32 packed words",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cDs41IndexPosPairs), NOTUNE,
+  nullptr, nullptr, r2d_rad_ds41_index_pos_pairs, r2d_rad_ds41_index_pos_pairs_scratch, nullptr, nullptr,
+  r2d_shape_index_pos_pairs },
+{ "ds41_index_pos_merge", "index_pos_merge", "select",
+  "exact global top512 from four rank-major local top512 packed pair lists",
+  "TP4 P2P; M1, lower global ID tie wins, ascending selection, -1 padding",
+  "4096 i32 packed words, 512 i32 global position IDs",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cDs41IndexPosMerge), NOTUNE,
+  nullptr, nullptr, r2d_rad_ds41_index_pos_merge, nullptr, nullptr, nullptr,
+  r2d_shape_index_pos_merge },
 { "ds41_attn_materialize_fp8_bf16", "attn_sparse_materialize_fp8_bf16", "attn",
   "exact selected latent FP8 to canonical BF16 rows and identity/remapped I32 slots",
   "M5 S1 top512 dim512 original ratio1 or2, one wave per selected slot",

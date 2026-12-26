@@ -14764,6 +14764,104 @@ TEST(vision_inflight_handles_leader_cancel_follower_cancel_requeue_and_guards) {
            fo.sch.find(bid2)->state != ReqState::Finished) fo.step_commit();
 }
 
+/* ================================================================== prompt-tail prefill */
+/* rad_prefill_tail_register (rad_runtime.h): a prefill chunk ending `rows` or more before its
+ * prompt's end is flagged for the plugin to skip its upper layers; a window snapshot below the
+ * first full chunk's start + cone is marked partial, and the prompt's tail snapshot never is. */
+#include "sched/ptail.h"
+
+struct PtailRun {
+    struct Step { int64_t c0, n; int skip; int64_t snap; };
+    std::vector<Step> steps;
+};
+static PtailRun ptail_run(Fixture& f, int prompt) {
+    PtailRun run;
+    f.submit(prompt, 2);
+    for (int i = 0; i < 64; ++i) {
+        const RadBatch* b = f.sch.step();
+        if (!b) break;
+        const StepEntry& e = f.sch.plan().e[0];
+        if (!e.is_prefill) { f.commit_plain(); break; }
+        run.steps.push_back({ e.ctx_len, e.n_tokens, rad_prefill_tail_skip(b->step),
+                              e.ckpt_slot >= 0 && e.ckpt_tok >= 0 ? e.ctx_len + e.ckpt_tok + 1 : -1 });
+        f.commit_plain();
+    }
+    return run;
+}
+static void ptail_window_fixture(Fixture& f, bool exact) {
+    f.build(8192, 64, /*max_tok=*/512, 8192, /*windowed=*/true, /*linear=*/false);
+    f.cfg.checkpoint_interval = 256;
+    f.cfg.prefix_exact = exact;
+}
+
+TEST(prompt_tail_prefill_is_off_until_a_plugin_registers_it) {
+    rad_prefill_tail_register(0, 0);
+    Fixture f;
+    ptail_window_fixture(f, false);
+    CHECK_OK(f.start());
+    const PtailRun run = ptail_run(f, 3000);
+    REQUIRE(!run.steps.empty());
+    for (const auto& s : run.steps) CHECK_EQ(s.skip, 0);
+    CHECK(f.pc.partial.empty());
+    CHECK_EQ(rad::ptail::skip_rows(), (int64_t)0);
+}
+
+TEST(prompt_tail_prefill_flags_far_chunks_and_marks_their_snapshots_partial) {
+    for (const bool exact : { false, true }) {
+        const int64_t rows = 640, cone = 520, L = 3000;
+        rad_prefill_tail_register(rows, cone);
+        Fixture f;
+        ptail_window_fixture(f, exact);
+        CHECK_OK(f.start());
+        const PtailRun run = ptail_run(f, (int)L);
+        const ChunkGeometry& g = f.sch.geometry();
+        const int64_t skip = exact && g.exact && g.window_ckpt
+            ? std::max<int64_t>(rows, cone + g.checkpoint_interval + 2 * std::max<int64_t>(g.quantum, 16))
+            : rows;
+        CHECK_EQ(rad::ptail::skip_rows(), skip);
+        REQUIRE(!run.steps.empty());
+        int64_t from = -1, end = 0;
+        int n_skip = 0;
+        for (const auto& s : run.steps) {
+            CHECK_EQ(s.c0, end);                       /* one prompt, chunks in order */
+            end = s.c0 + s.n;
+            const int want = L - end >= skip ? 1 : 0;
+            CHECK_EQ(s.skip, want);
+            n_skip += s.skip;
+            if (s.skip) CHECK_EQ(from, (int64_t)-1);   /* skipped chunks come first */
+            else if (from < 0) from = s.c0;
+        }
+        CHECK_EQ(end, L);
+        CHECK(n_skip > 0);
+        REQUIRE(from > 0);
+        CHECK(L - from >= cone);                       /* the full chunks cover the cone */
+        std::vector<int64_t> want_partial;
+        int64_t tail = -1;
+        for (const auto& s : run.steps)
+            if (s.snap > 0) {
+                tail = s.snap;
+                if (s.snap < from + cone) want_partial.push_back(s.snap);
+            }
+        CHECK(f.pc.partial == want_partial);
+        CHECK(!want_partial.empty());
+        REQUIRE(tail > 0);
+        CHECK(tail >= from + cone);                    /* the next turn resumes as without it */
+        CHECK(std::find(f.pc.partial.begin(), f.pc.partial.end(), tail) == f.pc.partial.end());
+        rad_prefill_tail_register(0, 0);
+    }
+}
+
+TEST(prompt_tail_prefill_leaves_a_short_prompt_alone) {
+    rad_prefill_tail_register(640, 520);
+    Fixture f;
+    ptail_window_fixture(f, false);
+    CHECK_OK(f.start());
+    const PtailRun run = ptail_run(f, 600);
+    for (const auto& s : run.steps) CHECK_EQ(s.skip, 0);
+    CHECK(f.pc.partial.empty());
+    rad_prefill_tail_register(0, 0);
+}
+
 TEST(prefix_cache_skips_covered_media_and_encodes_uncovered_items) {
     /* Pure paged model (linear=false) with prefix cache seeded at 64 tokens. */
     Fixture f(4096, 64, 512, 4096, /*windowed=*/false, /*linear=*/false);

@@ -6,6 +6,7 @@
 #include "device/device.h"
 #include "kvstream/bind.h"
 #include "util/simd.h"
+#include "ptail.h"
 
 #include <algorithm>
 #include <atomic>
@@ -13,7 +14,61 @@
 #include <cstring>
 #include <cstdlib>
 
+/* ------------------------------------------------------------------ prompt-tail prefill
+ * (rad_runtime.h, rad_prefill_tail_register). The rows threshold the architecture declared, and
+ * per recent trunk step whether it may stop after its cut layer. A ring keyed by the step number:
+ * the builder runs ahead of the rank threads by up to kOut builds, so one flag would not do. A
+ * slot whose step does not match reads as "run every layer". */
+namespace {
+std::atomic<int64_t> g_ptail_rows{0}, g_ptail_cone{0}, g_ptail_skip{0};
+constexpr int kPtailRing = 64;
+struct PtailSlot {
+    std::atomic<int64_t> step{-1};
+    std::atomic<int32_t> skip{0};
+};
+PtailSlot g_ptail_ring[kPtailRing];
+}  /* namespace */
+
+extern "C" void rad_prefill_tail_register(int64_t rows, int64_t cone) {
+    if (rows <= 0 || cone <= 0 || cone > rows) rows = cone = 0;
+    g_ptail_cone.store(cone, std::memory_order_relaxed);
+    g_ptail_rows.store(rows, std::memory_order_relaxed);
+}
+extern "C" int rad_prefill_tail_skip(int64_t step) {
+    if (step < 0) return 0;
+    const PtailSlot& s = g_ptail_ring[step % kPtailRing];
+    const int32_t skip = s.skip.load(std::memory_order_acquire);
+    return s.step.load(std::memory_order_acquire) == step ? skip : 0;
+}
+namespace rad::ptail {
+int64_t registered_rows() { return g_ptail_rows.load(std::memory_order_relaxed); }
+int64_t cone() { return g_ptail_cone.load(std::memory_order_relaxed); }
+int64_t skip_rows() { return g_ptail_skip.load(std::memory_order_relaxed); }
+void set_skip_rows(int64_t rows) { g_ptail_skip.store(rows > 0 ? rows : 0, std::memory_order_relaxed); }
+}  /* namespace rad::ptail */
+
 namespace rad {
+
+/* Whether a trunk step of `plan` may stop after the architecture's cut layer: one prefill
+ * sequence, no decode rows, no row the sampler reads, and every row at least the declared rows
+ * before the sequence's prefill target (prompt ++ output: a preempted request recomputes both). */
+static int ptail_step_skippable(const StepPlan& plan) {
+    const int64_t rows = g_ptail_skip.load(std::memory_order_relaxed);
+    if (rows <= 0 || plan.draft_pass != 0 || plan.e.size() != 1 || plan.n_seq_decode != 0)
+        return 0;
+    const StepEntry& e = plan.e[0];
+    if (!e.is_prefill || e.produces_token || e.n_spec != 0 || !e.req) return 0;
+    const int64_t target = (int64_t)e.req->prompt.size() + (int64_t)e.req->output.size();
+    const int64_t end = (int64_t)e.ctx_len + (int64_t)e.n_tokens;
+    return target - end >= rows ? 1 : 0;
+}
+static void ptail_note_step(const StepPlan& plan, int step) {
+    if (plan.draft_pass != 0 || step < 0) return;
+    PtailSlot& s = g_ptail_ring[step % kPtailRing];
+    s.step.store(-1, std::memory_order_release);
+    s.skip.store(ptail_step_skippable(plan), std::memory_order_release);
+    s.step.store(step, std::memory_order_release);
+}
 
 /* Steps of the following prompt a prefill batch carries for the PLE read-ahead queue
  * (RadBatch::n_ahead), whose rows the arch's reader thread prefetches off the step path. Two: the
@@ -1625,6 +1680,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         score_only = scored == n_out;
     }
 
+    ptail_note_step(plan, step);
     /* ---------------------------------------------------------- the batch, one per rank */
     for (size_t r = 0; r < ranks_.size(); ++r) {
         void* const base = s.dev[r];
