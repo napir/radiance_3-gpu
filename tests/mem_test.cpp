@@ -970,7 +970,7 @@ TEST(the_report_shows_one_line_per_card_when_they_differ) {
  * the common KV pool, so the operator can give it that in --expert-split without trial and error. Its
  * experts fit, two more would not, and it is at least the routed-expert GEMM's floor. */
 TEST(a_suggested_expert_count_is_even_and_fits_the_smaller_card) {
-    constexpr int64_t MiB = 1ll << 20, GiB = 1ll << 30;
+    constexpr int64_t MiB = 1ll << 20;
     Config c = per_card_config();
     const std::vector<VramFacts> pair = uneven_capacity_pair();
     VramBudget b = resolve_budget(c, pair);
@@ -1037,7 +1037,6 @@ TEST(equal_cards_print_no_suggested_split) {
  * fits, tiered for its peer), and neither the per-rank prefill ring nor the overflow host-pool
  * re-split runs, so the same world under `placement: auto` stays on the common split. */
 TEST(the_per_card_budget_engages_only_under_expert_tiered) {
-    constexpr int64_t GiB = 1ll << 30;
     Config tiered = per_card_config();
     VramBudget bt = resolve_budget(tiered, uneven_capacity_pair());
     CHECK_EQ(bt.per_card.size(), 2u);

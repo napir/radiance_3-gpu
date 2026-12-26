@@ -1938,8 +1938,8 @@ const char* q4_vals[] = {
     "4", "4", "320", "8",
     "silu", "2048", "4", "128",
     "4",
-    "linear_attention linear_attention linear_attention full_attention "
-    "linear_attention linear_attention linear_attention full_attention",
+    ("linear_attention linear_attention linear_attention full_attention "
+     "linear_attention linear_attention linear_attention full_attention"),
     "4", "128",
     "16", "48", "128", "128",
     "640", "1", "3", "20000000",
@@ -7669,8 +7669,8 @@ const char* k_g4moe_vals[] = {
     "2816", "16", "8", "256", "512",
     "2", "true", "262144", "2112",
     "1e-06", "1024", "30.0", "gelu_pytorch_tanh",
-    "[\"sliding_attention\", \"sliding_attention\", \"sliding_attention\", \"sliding_attention\", "
-    "\"sliding_attention\", \"full_attention\"]",
+    ("[\"sliding_attention\", \"sliding_attention\", \"sliding_attention\", \"sliding_attention\", "
+     "\"sliding_attention\", \"full_attention\"]"),
     "10000.0", "default",
     "1000000.0", "proportional",
     "0.25", "true", "128",
@@ -11744,7 +11744,7 @@ TEST(qwen35_fp8_dflash2_drafter_grows_a_tree_over_its_trained_block) {
             n_tree += o.op == "attn_paged_tree" || o.op == "gdn_conv_recurrent_update_tree" ||
                       o.op == "dflash_tree";
         CHECK_EQ(n_tree, 0);
-        CHECK_EQ(b.drafter_parents, 0);
+        CHECK_EQ(b.drafter_parents, 0u);
         CHECK_EQ(b.drafter.depth, 7);
     }
     {   /* The probe asks for trees; RADIANCE_QWEN_TREE=0 is the way out. */
@@ -16265,7 +16265,6 @@ struct OrderedRig {
 TEST(moe_serves_a_layer_of_two_rates_under_the_order_its_caller_gave) {
     RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
     rad_enc_copy_str(w4.transform, "fwht128");
-    const RadEncoding tq = iqr_v4(RAD_U4);
     const RadEncoding tq3 = iqr_v4(RAD_U3);
     const int32_t rate_first[8] = { 0, 1, 3, 4, 6, 7, 2, 5 };   /* u4s first, the u3 pair last */
     RadBuilder b;

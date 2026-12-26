@@ -171,7 +171,6 @@ TEST(tensor_parallel_splits_heads_experts_and_the_dense_ffn) {
             CHECK_EQ(o->d.shard, (int)RAD_SHARD_COL);
             CHECK_EQ(gu->d.shard, (int)RAD_SHARD_ROW);
             CHECK_EQ(gu->d.n_row_parts, 2);
-            const rad::arch::Geom& g = laguna::models[rank].g;
             CHECK_EQ(q->d.shape[0], 48 / world * 128);
             CHECK_EQ(gu->d.shape[0], 2 * 12288 / world);
             if (world == 1) CHECK_EQ(count_op(b, "all_reduce"), 0);

@@ -116,7 +116,6 @@ __global__ __launch_bounds__(R2D_MX_BOUNDS(MT, NPW)) void r2d_gemm_mxfp4a8_nt_m6
     for (int j = 0; j < NPW; j++)
 #pragma unroll
       for (int i = 0; i < MT; i++) tmp[j][i] = (v8f)(0.f);
-#pragma unroll
     for (int u = 0; u < 2; ++u) {
       const int kg = k + u * 16, kstep = kg / 16;
       v16hf af[MT];

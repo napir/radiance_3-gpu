@@ -56,7 +56,7 @@ TEST(spechub_wiring_the_device_rows_are_production_and_the_oracle_rows_are_refer
     Plugin p;
     REQUIRE(p.open(RAD_SPECHUB_LIB));
 
-    CHECK_EQ(p.info()->kind, (int)RAD_PLUGIN_KERNEL);
+    CHECK_EQ(p.info()->kind, (uint32_t)RAD_PLUGIN_KERNEL);
     CHECK_EQ(std::string(p.info()->name), std::string("spechub"));
 
     /* The per-row answer must exist: without it the loader falls back to the library answer, which

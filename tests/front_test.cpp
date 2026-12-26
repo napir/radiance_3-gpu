@@ -608,7 +608,7 @@ TEST(discovery_keeps_declared_limits_after_parking_and_unloading) {
             }
         }
         CHECK(demands.empty());
-        CHECK_EQ(front.activity("painter").uses, 0);
+        CHECK_EQ(front.activity("painter").uses, 0u);
     };
     check("cold", nullptr);
     front.attach("painter", {}, model.srv.get());

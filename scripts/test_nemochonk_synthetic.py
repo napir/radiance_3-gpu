@@ -110,6 +110,8 @@ def write_tekken_v15(path, vocab_size=1271):
         {"rank": 4, "token_str": "[/INST]", "is_control": True},
         {"rank": 10, "token_str": "[IMG]", "is_control": True},
         {"rank": 11, "token_str": "<pad>", "is_control": True},
+        {"rank": 12, "token_str": "[IMG_BREAK]", "is_control": True},
+        {"rank": 13, "token_str": "[IMG_END]", "is_control": True},
         {"rank": 34, "token_str": "[THINK]", "is_control": False},
         {"rank": 35, "token_str": "[/THINK]", "is_control": False},
         {"rank": 36, "token_str": "[MODEL_SETTINGS]", "is_control": True},
@@ -146,7 +148,7 @@ def generate_synthetic_checkpoint(out_dir, flash_mode=False):
     D = 128
     V = 1271
     H_q = 4
-    HD = 64
+    HD = 256
     H_ff = 256
     H_gdp = 2
     dk = 64
@@ -154,7 +156,7 @@ def generate_synthetic_checkpoint(out_dir, flash_mode=False):
     conv_k = 4
     nh = 3
     H_idx = 4
-    D_idx = 64
+    D_idx = 128
     E = 4
     top_k = 2
     D_lat = 128
@@ -175,7 +177,7 @@ def generate_synthetic_checkpoint(out_dir, flash_mode=False):
         "max_position_embeddings": 4096,
         "nope": "nope",
         "dsa": {
-            "topk": 16,
+            "topk": 2048,
             "n_heads": H_idx,
             "head_dim": D_idx,
             "rope_head_dim": 0,
@@ -201,6 +203,8 @@ def generate_synthetic_checkpoint(out_dir, flash_mode=False):
         },
         "vision_encoder": {
             "image_token_id": 10,
+            "image_break_token_id": 12,
+            "image_end_token_id": 13,
             "num_hidden_layers": 1,
             "hidden_size": 64,
             "intermediate_size": 128,
@@ -220,7 +224,7 @@ def generate_synthetic_checkpoint(out_dir, flash_mode=False):
             "depth": 3,
             "is_moe": True,
             "shortcut_moe": not flash_mode,
-            "dsa": {"topk": 16, "n_heads": H_idx, "head_dim": D_idx, "norm_eps": 1e-6},
+            "dsa": {"topk": 2048, "n_heads": H_idx, "head_dim": D_idx, "norm_eps": 1e-6},
         },
         "hybrid_layer_pattern": "M-*E",
         "layer_naming_convention": "megatron",

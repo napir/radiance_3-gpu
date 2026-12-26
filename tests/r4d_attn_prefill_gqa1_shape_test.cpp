@@ -77,7 +77,7 @@ TEST(the_h256_gqa1_row_declare_accepts_the_bench_shape) {
             RadOpdDesc d{};
             REQUIRE_EQ(r4d_shape_attn_paged(p, n, op, &d), RAD_OK);
             CHECK_EQ(d.dtype, RAD_BF16);
-            CHECK_EQ(d.rank, 3);
+            CHECK_EQ(d.rank, 3u);
             CHECK_EQ(d.shape[0], kQueryLen);
             CHECK_EQ(d.shape[1], kHeads);
             CHECK_EQ(d.shape[2], kHeadDim);
@@ -87,7 +87,7 @@ TEST(the_h256_gqa1_row_declare_accepts_the_bench_shape) {
             RadOpdDesc d{};
             REQUIRE_EQ(r4d_shape_attn_paged(p, n, 1, &d), RAD_OK);
             CHECK_EQ(d.dtype, RAD_BF16);
-            CHECK_EQ(d.rank, 4);
+            CHECK_EQ(d.rank, 4u);
             CHECK_EQ(d.shape[0], pages);
             CHECK_EQ(d.shape[1], kHeads);  /* gqa 1: one q head per kv head */
             CHECK_EQ(d.shape[2], kBlockSize);
@@ -98,7 +98,7 @@ TEST(the_h256_gqa1_row_declare_accepts_the_bench_shape) {
             RadOpdDesc d{};
             REQUIRE_EQ(r4d_shape_attn_paged(p, n, 2, &d), RAD_OK);
             CHECK_EQ(d.dtype, RAD_I32);
-            CHECK_EQ(d.rank, 2);
+            CHECK_EQ(d.rank, 2u);
             CHECK_EQ(d.shape[0], 1);
             CHECK_EQ(d.shape[1], pages);
             CHECK_EQ(d.idx_max, pages);
@@ -108,7 +108,7 @@ TEST(the_h256_gqa1_row_declare_accepts_the_bench_shape) {
             RadOpdDesc d{};
             REQUIRE_EQ(r4d_shape_attn_paged(p, n, 3, &d), RAD_OK);
             CHECK_EQ(d.dtype, RAD_I32);
-            CHECK_EQ(d.rank, 1);
+            CHECK_EQ(d.rank, 1u);
             CHECK_EQ(d.shape[0], 1);
             CHECK_EQ(d.idx_const, history);
         }

@@ -138,7 +138,6 @@ __device__ __forceinline__ void logits_kernel_body(const uint16_t* __restrict__ 
                     wh[2 * d + 1] = __builtin_bit_cast(uint32_t,
                         ( __attribute__((ext_vector_type(2))) _Float16 )__builtin_amdgcn_cvt_pkrtz(f2, f3));
                 }
-#pragma unroll
                 for (int m = 0; m < MT; ++m) {
                     if (m >= mt) break;
                     const uint16_t* xr = x + (long)(m0 + m) * a_ld + k0;
@@ -175,7 +174,6 @@ __device__ __forceinline__ void logits_kernel_body(const uint16_t* __restrict__ 
                 wv[4 * d + 2] = whi.x; wv[4 * d + 3] = whi.y;
             }
         }
-#pragma unroll
         for (int m = 0; m < MT; ++m) {
             if (m >= mt) break;
             const uint16_t* xr = x + (long)(m0 + m) * a_ld + k0;

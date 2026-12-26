@@ -33,9 +33,12 @@
 //            it from LDS, so a decode step issues no map. A wave takes a tile and a block four
 //            tiles; under twenty routed rows four waves share a wide-K tile (gate_up), and through
 //            the middle of the band a narrow-K wave (down) takes two tiles in turn.
-//   map      above it (a prefill chunk). x is an entry of the run map moe_blockmap_kernel builds in
-//            the op's scratch, (expert, first row) at 64 rows an entry: a block decodes its
-//            expert's tiles once for up to four token tiles, a wave a weight tile down all of K.
+//   map      above it (a prefill chunk). For unchained TrellisMad+kRowF32 shapes with N/parts a
+//            multiple of 128, moe_iqr_pf_i8_{16,32,128}_kernel runs run-aligned non-DPP
+//            v_dot4c_i32_i8 tiles (up to 128x128x128, decoding inline straight into LDS).
+//            Otherwise x is an entry of the 64-row run map moe_blockmap_kernel builds in scratch:
+//            a block decodes its expert's tiles once for up to four token tiles, a wave a weight
+//            tile down all of K.
 //
 // The forms built are the computed trellis under one f32 scale a row (TrellisMad, kRowF32), IQR-V4's
 // form for a feed-forward weight: the fold is the block's factor times the activation's scale, one
@@ -2000,8 +2003,8 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         /* A tile of r rows holds at most r runs, so T slots serve every tile: slot x is run
          * x % 16 of tile x / 16, and the last tile's slots end with its rows. */
         g.gx = (uint32_t)T;
-        g.dot_only = (T <= 16u * top_k);
-        g.low_t = (T <= 8u * (uint64_t)top_k);
+        g.dot_only = (T <= 16LL * top_k);
+        g.low_t = (T <= 8LL * top_k);
         /* The band's one launch has a chained form; the run map's two launches stay plain. */
         g.chain = r2d_geti_or(a, "chain", 0) != 0;
     } else {

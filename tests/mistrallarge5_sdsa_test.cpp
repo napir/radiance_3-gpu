@@ -340,7 +340,7 @@ TEST(sdsa_slices_scoring_past_the_plane) {
     Built& B = *x;
     const RecBuf* sbuf = find_b(B.b, "sdsa.scores");
     REQUIRE(sbuf);
-    CHECK_EQ(sbuf->d.rank, 1);
+    CHECK_EQ(sbuf->d.rank, 1u);
     CHECK_EQ(sbuf->d.shape[0], (int64_t)128 * 524288);
     std::vector<std::string> ops;
     run_step(B, {}, { 256, 256 }, 512, &ops, 2500);
