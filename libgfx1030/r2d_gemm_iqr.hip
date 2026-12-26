@@ -10,7 +10,9 @@
 //   M <= 4     iqr_gemv_kernel: a block a 16-row tile, its waves across K, each lane's decoded
 //              values one dot product against the activation (no matrix instruction).
 //   M = 5..32  iqr_tile_kernel: each 128-K unit is decoded once into LDS and reused across up to
-//              eight 16-token tiles (four on narrow weights) with wave32 dot/fragment ops.
+//              eight 16-token tiles (four on narrow weights) with wave32 dot/fragment ops. Also
+//              handles M >= 33 as fallback when N % 128 != 0 or scratch is smaller than
+//              align256(128 * K).
 //   M >= 33    (including chained M = 33..64 and all prefill chunks): when N is a multiple of 128
 //              and K is a multiple of kFK, reads a persistent per-rank pre-tiled INT8 cache in
 //              VRAM (IqrWCacheInst) or decodes once into scratch via iqr_decode_to_i8_kernel, then

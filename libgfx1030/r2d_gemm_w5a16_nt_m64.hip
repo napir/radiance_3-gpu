@@ -173,6 +173,7 @@ __global__ __launch_bounds__(R2D_W5A16_BOUNDS(NPW)) void r2d_gemm_w5a16_nt_m64_k
 
       // The first WMMA of a group takes an inline zero for C, so no clear is needed.
       v8f g_acc[NPW][MT];
+#pragma unroll
       for (int b = 0; b < bpg; b++) {
         uint4v wv[NPW];
         unsigned hv[NPW];
@@ -182,6 +183,7 @@ __global__ __launch_bounds__(R2D_W5A16_BOUNDS(NPW)) void r2d_gemm_w5a16_nt_m64_k
           wv[j] = NT ? __builtin_nontemporal_load(&pw[j][o]) : pw[j][o];
           hv[j] = HI ? (NT ? __builtin_nontemporal_load(&ph[j][o]) : ph[j][o]) : 0u;
         }
+#pragma unroll
         for (int s = 0; s < 4; s++) {
           const int u = b * 4 + s;
           v16h afrag[MT];

@@ -34,8 +34,9 @@
 //            tiles; under twenty routed rows four waves share a wide-K tile (gate_up), and through
 //            the middle of the band a narrow-K wave (down) takes two tiles in turn.
 //   map      above it (a prefill chunk). For unchained TrellisMad+kRowF32 shapes with N/parts a
-//            multiple of 128, moe_iqr_pf_i8_{16,32,128}_kernel runs run-aligned non-DPP
-//            v_dot4c_i32_i8 tiles (up to 128x128x128, decoding inline straight into LDS).
+//            multiple of 128, moe_iqr_pf_i8_16_kernel, moe_iqr_pf_i8_32_kernel, and
+//            moe_iqr_pf_i8_kernel run run-aligned non-DPP v_dot4c_i32_i8 tiles (up to 128x128x128,
+//            decoding inline straight into LDS).
 //            Otherwise x is an entry of the 64-row run map moe_blockmap_kernel builds in scratch:
 //            a block decodes its expert's tiles once for up to four token tiles, a wave a weight
 //            tile down all of K.

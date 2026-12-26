@@ -188,6 +188,7 @@ __device__ __forceinline__ void r2d_gemm_w4a8_nt_m64_body(
       }
 
       v8i g_acc[NPW][MT];
+#pragma unroll
       for (int b = 0; b < bpg; b++) {
         uint4v wv[NPW];
 #pragma unroll
@@ -195,6 +196,7 @@ __device__ __forceinline__ void r2d_gemm_w4a8_nt_m64_body(
           const size_t o = (size_t)(g * bpg + b) * WAVE32;
           wv[j] = NT ? __builtin_nontemporal_load(&pw[j][o]) : pw[j][o];
         }
+#pragma unroll
         for (int s = 0; s < 4; s++) {
           const int u = b * 4 + s;
           v4i afrag[MT];
