@@ -899,10 +899,10 @@ TEST(a_converted_container_is_bit_for_bit_its_gguf_source) {
     size_t unexpected = 0;
     for (const std::string& s : pv.pre_unmatched)
         if (!s.starts_with("mtp.") && !s.starts_with("v.")) ++unexpected;
-    CHECK_EQ(unexpected, 0);
+    CHECK_EQ(unexpected, 0u);
     if (unexpected) return;
     if (!pv.pre_mismatch.empty()) {
-        CHECK_EQ(pv.pre_mismatch.size(), 0);
+        CHECK_EQ(pv.pre_mismatch.size(), 0u);
         return;
     }
 

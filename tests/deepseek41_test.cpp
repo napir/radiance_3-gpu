@@ -2147,7 +2147,7 @@ TEST(ds41_materialized_source_runs_exact_graph){
         REQUIRE(model.attn_materialize_ready);
         REQUIRE_EQ(model.g.n_head,16);
         const auto& mg=b.bufs[model.mat_latent-1].d;
-        CHECK_EQ(mg.dtype,(uint32_t)RAD_BF16);CHECK_EQ(mg.rank,4);
+        CHECK_EQ(mg.dtype,(uint32_t)RAD_BF16);CHECK_EQ(mg.rank,4u);
         CHECK_EQ(mg.shape[0],2560);CHECK_EQ(mg.shape[1],1);CHECK_EQ(mg.shape[2],1);CHECK_EQ(mg.shape[3],512);
         CHECK_EQ(b.bufs[model.mat_table-1].d.shape[1],2560);
         CHECK_EQ(b.bufs[model.mat_sel-1].d.shape[0],5);CHECK_EQ(b.bufs[model.mat_sel-1].d.shape[1],512);

@@ -598,7 +598,7 @@ TEST(gptq_chooses_the_codes_of_textbook_gptq) {
         return c;
     };
     auto scale_of = [&](const Quantised& q) {
-        return [&q, K](int64_t r, int64_t j) {
+        return [&q](int64_t r, int64_t j) {
             float s;
             std::memcpy(&s, q.planes[1].data() + (r * (K / 32) + j / 32) * 4, 4);
             return (double)s;

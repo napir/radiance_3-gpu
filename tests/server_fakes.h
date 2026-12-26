@@ -1141,7 +1141,7 @@ struct FakeCvecSlots {
             tune = t;
             return answer("retune", n, why);
         };
-        c.remove = [this, answer](const std::string& n, std::string* why) {
+        c.remove = [answer](const std::string& n, std::string* why) {
             return answer("remove", n, why);
         };
     }

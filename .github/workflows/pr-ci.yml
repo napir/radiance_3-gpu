@@ -63,12 +63,6 @@ jobs:
           sys.path.insert(0, "tests")
           import gpu_kernel_audit as g
 
-          legacy_files = {
-              "libgfx1030/r2d_attn_rel.hip",
-              "libgfx1030/r2d_gemm_fp8a8.hip",
-              "libgfx1030/r2d_mtp_enter.hip",
-              "libgfx1030/r2d_ple_conv_bf16.hip",
-          }
           changed = sys.argv[1:]
           g.KERNEL_DIRS = ("libgfx1030",)
           g.collect_files = lambda root: [root / f for f in changed if (root / f).is_file()]
@@ -84,18 +78,13 @@ jobs:
               if line.startswith("FAIL "):
                   body = line[5:]
                   path = body.split(":", 1)[0]
-                  if path in legacy_files:
-                      print(f"::warning file={path}::{body}")
-                  else:
-                      print(f"::error file={path}::{body}", file=sys.stderr)
-                      hard_fails.append(line)
+                  print(f"::error file={path}::{body}", file=sys.stderr)
+                  hard_fails.append(line)
               elif line.startswith("gpu_kernel_audit:"):
                   print(line)
 
-          if hard_fails:
+          if hard_fails or rc != 0:
               sys.exit(1)
-          if rc != 0:
-              print("Legacy libgfx1030 audit warnings emitted; no new-file violations.")
           PY
 
   host-build-test:

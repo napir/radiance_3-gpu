@@ -144,7 +144,7 @@ rad_buf buf(const RadBuilder& b, const char* n) {
 /* graph_hash with the name maps in declared-name order (stable, so maps that extend one name keep
  * theirs): where among the other declarations a map is made (the trunk probe maps layer 0's
  * q|k|v ahead of the buffers) is not part of what the core builds from it. */
-uint64_t graph_hash_maps_by_name(const RadBuilder& b0) {
+[[maybe_unused]] uint64_t graph_hash_maps_by_name(const RadBuilder& b0) {
     RadBuilder b = b0;
     std::stable_sort(b.maps.begin(), b.maps.end(),
                      [](const RecMap& x, const RecMap& y) { return x.declared < y.declared; });

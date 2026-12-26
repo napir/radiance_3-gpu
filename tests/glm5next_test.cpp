@@ -2170,7 +2170,7 @@ namespace {
 
 /* GLM-5.3-Flash's container keys with its vision_config, the tower cut to two blocks at the real
  * widths, enough to see a block repeat. */
-MetaKV glm53_vl_meta() {
+[[maybe_unused]] MetaKV glm53_vl_meta() {
     RadModelMeta m{};
     m.n_layers = 45;
     m.n_embd = 4096;
@@ -2197,14 +2197,12 @@ MetaKV glm53_vl_meta() {
     return k;
 }
 
-void glm53_encs(RadBuilder& b) {
-    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
-    const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
+[[maybe_unused]] void glm53_encs(RadBuilder& b) {
     b.kv_block = 4;
     b.encs = glm_mx_encs();
 }
 
-RadBuildCtx glm53_vl_ctx(int rank, int world, int64_t patches, int max_spec = 3) {
+[[maybe_unused]] RadBuildCtx glm53_vl_ctx(int rank, int world, int64_t patches, int max_spec = 3) {
     RadBuildCtx c = spec_ctx(rank, world, max_spec);
     c.max_tok = 512;
     c.max_seqs = 4;
@@ -2545,7 +2543,7 @@ struct Glm53Container {
     std::map<std::string, std::string> enc;
     std::vector<std::pair<std::string, RadEncoding>> encs;
 };
-const Glm53Container& glm53_container() {
+[[maybe_unused]] const Glm53Container& glm53_container() {
     static Glm53Container c;
     static bool built = false;
     if (built) return c;
@@ -2586,7 +2584,7 @@ const Glm53Container& glm53_container() {
 }
 
 /* An expert's entry stands for its siblings: any index reads as expert 0's. */
-std::string as_expert_zero(std::string n) {
+[[maybe_unused]] std::string as_expert_zero(std::string n) {
     const size_t ex = n.find("_exps.");
     if (ex == std::string::npos) return n;
     const size_t dot = n.find('.', ex + 6);

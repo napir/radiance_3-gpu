@@ -1114,7 +1114,7 @@ TEST(fleet_validation_targets_the_parsed_model_or_alias_without_waking_a_cold_mo
     CHECK_EQ(validate(R"({"model":"cold","model":"image","loras":["style"]})"), 200);
     CHECK_EQ(validate(R"({"model":"cold","loras":["style"]})"), 409);
     CHECK_EQ(validate(R"({"model":"image:missing","loras":["style"]})"), 404);
-    CHECK_EQ(front.activity("image").uses, 0);
+    CHECK_EQ(front.activity("image").uses, 0u);
 }
 
 

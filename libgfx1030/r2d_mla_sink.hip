@@ -119,10 +119,6 @@ constexpr int kShiftWindow = 6, kShiftFull = 7, kMaxSplits = 20;
 constexpr long kRowsWindow = 16, kRowsFull = 32, kRowsStableWindow = 48, kRowsStableFull = 48;
 /* Table entries a split reads through LDS: a selection split of 128 tokens at block size 1. */
 constexpr int kSpanPages = 160;
-/* Fuse merge_sink into the last-arriving split block for M <= 6 (at most 6 * 4 = 24
- * (row, head-group) counters <= kMaxMlaSinkCtr). */
-constexpr int kMaxMlaSinkRows = 6;
-constexpr int kMaxMlaSinkCtr  = 64;
 
 struct SinkMeta {
     long qr, qh, rr, rh, kp, kt, bp, bc, lp, orr, oh, ss;

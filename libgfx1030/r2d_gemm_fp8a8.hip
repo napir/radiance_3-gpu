@@ -935,12 +935,7 @@ __global__ __launch_bounds__(BW * 32) void r2d_gemm_i8a8_kernel(
 #define I8V_BLOCK_WAVES 4     /* a block's waves */
 
 __device__ __forceinline__ int i8v_dot4(int a, int b, int c) {
-#if defined(__HIP__)
     return r2d_sudot4<true, true>(a, b, c);
-#else
-    for (int i = 0; i < 4; ++i) c += (int)(int8_t)(a >> (8 * i)) * (int)(int8_t)(b >> (8 * i));
-    return c;
-#endif
 }
 
 template <int MR, int D, int SB>

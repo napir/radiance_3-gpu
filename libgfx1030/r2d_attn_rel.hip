@@ -106,33 +106,15 @@ __device__ __forceinline__ float ld_bf_or_f(const void* p, bool f32, long long i
 }
 
 __device__ __forceinline__ uint32_t ld_u32(const void* p) {
-#ifdef __HIP__
     return *(const uint32_t*)p;
-#else
-    uint32_t v;
-    __builtin_memcpy(&v, p, sizeof v);
-    return v;
-#endif
 }
 
 __device__ __forceinline__ uint2 ld_u2(const void* p) {
-#ifdef __HIP__
     return *(const uint2*)p;
-#else
-    uint2 v;
-    __builtin_memcpy(&v, p, sizeof v);
-    return v;
-#endif
 }
 
 __device__ __forceinline__ uint4 ld_u4(const void* p) {
-#ifdef __HIP__
     return *(const uint4*)p;
-#else
-    uint4 v;
-    __builtin_memcpy(&v, p, sizeof v);
-    return v;
-#endif
 }
 
 struct RelArgs {

@@ -2821,7 +2821,7 @@ TEST(a_preempted_prefill_waits_for_the_whole_prompt_and_running_headroom) {
 
     /* A takes 287 tokens (18 blocks), B 128 (8): the pool is full. */
     CHECK(f.sch.step() != nullptr);
-    CHECK_EQ(f.sch.plan().e.size(), 2);
+    CHECK_EQ(f.sch.plan().e.size(), 2u);
     f.commit_plain();
 
     /* B's next token needs a new block; it is the lowest-priority victim and is reset. */
@@ -2877,7 +2877,7 @@ TEST(a_fresh_prefill_waits_for_its_whole_prompt_and_running_headroom) {
      * one for A's next position: 12 > the 10 free, so B waits instead of starting a prefill it
      * would have to throw away. */
     REQUIRE(f.sch.step() != nullptr);
-    CHECK_EQ(f.sch.plan().e.size(), 1);
+    CHECK_EQ(f.sch.plan().e.size(), 1u);
     CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
     CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
     CHECK_EQ(f.sch.metrics().preemptions, 0);
@@ -2942,7 +2942,7 @@ TEST(a_lone_long_prefill_is_not_capped_by_the_long_prefill_threshold) {
 
     const uint64_t a = f.submit(3000, /*max_tokens=*/64);
     REQUIRE(f.sch.step() != nullptr);
-    CHECK_EQ(f.sch.plan().e.size(), 1);
+    CHECK_EQ(f.sch.plan().e.size(), 1u);
     CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
     CHECK(f.sch.plan().e[0].n_tokens > 1024);
 }
@@ -3257,7 +3257,7 @@ TEST(a_preempted_prefill_ignores_a_kv_group_that_holds_no_blocks) {
     uint64_t a = f.submit(287, 64, /*priority=*/5);
     uint64_t b = f.submit(128, 64, /*priority=*/0);
     CHECK(f.sch.step() != nullptr);
-    CHECK_EQ(f.sch.plan().e.size(), 2);
+    CHECK_EQ(f.sch.plan().e.size(), 2u);
     f.commit_plain();
     CHECK(f.sch.step() != nullptr);                /* B's next block: B is preempted */
     CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
@@ -3326,7 +3326,7 @@ TEST(a_preempted_prefill_falls_back_to_a_running_victim_after_the_wait) {
 
     /* A and B fill the pool; B's next token needs a block and B is the victim. */
     CHECK(f.sch.step() != nullptr);
-    CHECK_EQ(f.sch.plan().e.size(), 2);
+    CHECK_EQ(f.sch.plan().e.size(), 2u);
     f.commit_plain();
     CHECK(f.sch.step() != nullptr);
     CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
@@ -7058,7 +7058,6 @@ TEST(conv_state_index_keeps_ahead_off_until_the_commit_can_advance_it) {
     CHECK_OK(f.start());
     auto r = f.request(8, 64);
     r->speculation_fixed = true;
-    const uint64_t id = r->id;
     CHECK_OK(f.sch.add(std::move(r)));
     f.step_req();
     f.commit_plain(11);
@@ -10462,7 +10461,7 @@ TEST(an_embedding_input_longer_than_the_checkpoint_interval_is_admitted_whole) {
     const uint64_t e = f.add(std::move(r));
     const uint64_t n = f.submit(40, 4);
     REQUIRE(e != 0);
-    const RadBatch* b = f.step_req();
+    (void)f.step_req();
     CHECK_EQ((int)f.sch.find(e)->state, (int)ReqState::Running);
     CHECK_EQ((int)f.sch.find(n)->state, (int)ReqState::Running);
     bool whole = false;
@@ -12332,7 +12331,7 @@ TEST(a_draft_of_another_depth_than_the_step_issued_ahead_was_planned_with_is_ref
     Fixture f;
     std::vector<uint64_t> ids;
     ahead_setup(f, 5, ids);
-    const RadBatch* b = f.step_req();
+    (void)f.step_req();
     for (uint64_t id : ids) f.sch.expect_draft(id, 2);
     const RadBatch* nb = f.sch.step_next();
     REQUIRE(nb != nullptr);

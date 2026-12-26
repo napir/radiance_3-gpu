@@ -58,7 +58,6 @@ static __device__ __forceinline__ void _hy4_place_a(uint32_t v, int half,
 template <typename FragT>
 static __device__ __forceinline__ v8f r2d_wmma_bf16_f32_gfx12_emu(
     FragT a_in, const float blo[8], const float bhi[8], v8f c) {
-    const int half = __lane_id() >> 4;
     union { FragT f; uint32_t u[4]; } au;
     au.f = a_in;
     float acc[8];
@@ -66,6 +65,7 @@ static __device__ __forceinline__ v8f r2d_wmma_bf16_f32_gfx12_emu(
     for (int e = 0; e < 8; ++e) acc[e] = c[e];
 
 #if defined(__HIP_DEVICE_COMPILE__)
+    const int half = __lane_id() >> 4;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         uint32_t xlo, xhi;

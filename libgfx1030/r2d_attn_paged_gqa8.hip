@@ -511,6 +511,7 @@ static int64_t g8_union_scratch(const RadArgs* a) {
 }
 
 /* 1 when the launch is not the union form's (the per-row form takes it), else 0 or the error. */
+#if G8_GQA != 3
 static int g8_union_launch(const R2dArgs* a, long long scratch_bytes, RadStream stream,
                            const R2dGateQuant* gq) {
     if (a->cu_q || a->q_len != 1 || a->num_seqs < kG8UnionMinRows || a->k_descale ||
@@ -560,6 +561,7 @@ static int g8_union_launch(const R2dArgs* a, long long scratch_bytes, RadStream 
     CHK8();
     return 0;
 }
+#endif
 
 #if (G8_GQA == 6 || G8_GQA == 4 || G8_GQA == 3) && G8_BLOCK_SIZE == 4
 /* Phase 4 toggle: RDNA2-native v_dot8_i32_i4 (sdot8, i4r) and v_dot4c_i32_i8 (sdot4, i6r) QK

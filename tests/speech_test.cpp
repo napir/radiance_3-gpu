@@ -870,7 +870,7 @@ TEST(a_library_voice_is_the_reference_of_every_piece) {
         if (inst) b["instructions"] = "calm";
         const int64_t n0 = s.gen.n_got();
         CHECK_EQ(s.post(b).status, 200);
-        REQUIRE(s.gen.n_got() == n0 + 2);
+        REQUIRE(s.gen.n_got() == (size_t)(n0 + 2));
         for (int64_t i = n0; i < n0 + 2; ++i) {
             CHECK(s.gen.got[(size_t)i]->ref_len == std::vector<int32_t>({ 5 }));
             CHECK(s.gen.prompt_of(i).find("[1:one]") != std::string::npos);

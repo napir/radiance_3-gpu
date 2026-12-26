@@ -6,20 +6,19 @@
 //   gemm_iqr_nt_m64   M <= 64 (decode and speculative verify)
 //   gemm_iqr_tiled    any M (prefill)
 //
-// Both run one launcher. At one token (two for 2- and 3-bit codes) a GEMV, libr4d's unchanged: a
-// block a 16-row tile, its waves across K, each lane's decoded values one sudot4 against the
-// activation -- no matrix instruction, so it ports as it is. Above, the 16-token tile, libr4d's
-// iqr_m16_kernel moved to gfx11's fragments (r2d_wmma.h): each 128-K unit is decoded once, written
-// row by row into the wave's LDS tile and read back as eight A fragments (a lane's sixteen
-// consecutive k of row lane & 15, one 16-byte read); the activation's B fragment is a lane's token's
-// sixteen consecutive bytes, read from global memory where the M x K activation sits in L2; and
-// accumulator slot t is weight row 2t + (lane >> 4) of token lane & 15. A block serves up to four
-// token tiles (64 tokens) against its decoded unit, and grid.y takes further groups of 64 tokens,
-// so the prefill row is the same kernel over more groups: each group decodes the weight again,
-// which at a 2048-token chunk is 32 decodes a unit -- the cost libr4d's int8 prefill tile avoids
-// by decoding into a scratch plane once. Not ported (yet): that tile, the 16 < M <= 64 narrow tile
-// and the gated fold; libr2d's minimal IQR-V4 port serves the computed trellis under one f32 scale
-// a row (r2d_iqr.h's R2D_IQR_FORMS), the trunk form of IQR-V4.
+// Both run one launcher across three tiers (r2d_gemm_iqr_impl.h):
+//   M <= 4     iqr_gemv_kernel: a block a 16-row tile, its waves across K, each lane's decoded
+//              values one dot product against the activation (no matrix instruction).
+//   M = 5..32  iqr_tile_kernel: each 128-K unit is decoded once into LDS and reused across up to
+//              eight 16-token tiles (four on narrow weights) with wave32 dot/fragment ops. Also
+//              handles M >= 33 as fallback when N % 128 != 0 or scratch is smaller than
+//              align256(128 * K).
+//   M >= 33    (including chained M = 33..64 and all prefill chunks): when N is a multiple of 128
+//              and K is a multiple of kFK, reads a persistent per-rank pre-tiled INT8 cache in
+//              VRAM (IqrWCacheInst) or decodes once into scratch via iqr_decode_to_i8_kernel, then
+//              runs non-DPP v_dot4c_i32_i8 tiles (iqr_pf_dot4_kernel, iqr_pf_dot4_128_kernel,
+//              iqr_pf_dot4_k128_kernel) and split-K fused gated quant
+//              (iqr_pf_splitk_reduce_gated_kernel).
 //
 // Every product is the one libr4d's tiles compute from the same int8 values (the unit's int32 sums
 // biased so one fma folds them, flushed every kRbFlush units, the waves' partials summed through LDS
